@@ -179,3 +179,33 @@ test('文件名：去掉路径危险字符，带模型与主机', () => {
   assert.doesNotMatch(weird, /\.\.\//);
   assert.doesNotMatch(weird, /\//);
 });
+
+test('报告：鹈鹕题用沙箱 iframe 跑完整 HTML，并标人工审核', () => {
+  const modelHtml = '<html><body><script>parent.alert(1)<\/script><svg></svg></body></html>';
+  const html = renderReportHtml(sampleRun({
+    capability: {
+      summary: { total: 1, passed: 0, passRate: 0, manual: 1 },
+      results: [
+        {
+          id: 'vis-pelican',
+          type: 'visual',
+          label: '鹈鹕骑自行车',
+          prompt: '请用 HTML 和 SVG 制作一只鹈鹕骑自行车的循环动画。',
+          answer: modelHtml,
+          html: modelHtml,
+          manual: true,
+          pass: null,
+          elapsed: 1200
+        }
+      ]
+    }
+  }));
+
+  assert.match(html, /sandbox="allow-scripts"/);
+  assert.doesNotMatch(html, /allow-same-origin/, '不能给同源权限，否则模型脚本能读父页面');
+  assert.match(html, /人工审核/, '人工审核题不能标成通过/未过');
+  assert.match(html, /1 张图人工审核/);
+  // srcdoc 必须整体转义，不能提前闭合属性把标签注进报告
+  assert.doesNotMatch(html, /srcdoc="<html>/);
+  assert.match(html, /srcdoc="&lt;html&gt;/);
+});

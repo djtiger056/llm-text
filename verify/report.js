@@ -274,18 +274,36 @@ function renderSvgFigure(svg, label) {
   }
 }
 
+/**
+ * 把模型生成的完整 HTML 原样跑起来。
+ *
+ * sandbox="allow-scripts" 但**不给 allow-same-origin**：
+ * 脚本可以跑（模型常用 JS 驱动动画），但 iframe 拿到的是不透明源，
+ * 读不到父页面、cookie 和 localStorage，也改不了报告本身。
+ */
+function renderHtmlFrame(html, label) {
+  if (!html) return '';
+  return `
+      <div class="svg-box">
+        <iframe sandbox="allow-scripts" title="${esc(label || '模型生成的动画')}" srcdoc="${esc(html)}"></iframe>
+      </div>`;
+}
+
 function renderCapability(cap) {
   const results = (cap && Array.isArray(cap.results)) ? cap.results : [];
   if (!results.length) return '';
-  const passed = results.filter(r => r.pass).length;
+  const scored = results.filter(r => !r.manual);
+  const passed = scored.filter(r => r.pass).length;
+  const manualCount = results.length - scored.length;
+  const sub = `${passed}/${scored.length} 通过` + (manualCount ? ` · ${manualCount} 张图人工审核` : '');
   return `
   <section class="card">
-    <h2>能力抽检 <span class="sub">${passed}/${results.length} 通过</span></h2>
+    <h2>能力抽检 <span class="sub">${sub}</span></h2>
     <table class="tbl compact">
-      <thead><tr><th style="width:34px">#</th><th style="width:88px">类型</th><th>题目</th><th style="width:62px">结果</th><th style="width:72px">耗时</th></tr></thead>
+      <thead><tr><th style="width:34px">#</th><th style="width:88px">类型</th><th>题目</th><th style="width:72px">结果</th><th style="width:72px">耗时</th></tr></thead>
       <tbody>
         ${results.map((r, i) => `
-        <tr class="${r.pass ? '' : 'row-fail'}">
+        <tr class="${r.manual ? '' : (r.pass ? '' : 'row-fail')}">
           <td class="mono">${i + 1}</td>
           <td>${esc(r.label || r.type || '')}</td>
           <td class="q-cell">
@@ -294,7 +312,9 @@ function renderCapability(cap) {
               <div class="detail-block">
                 <div class="detail-label">完整题面</div>
                 <pre>${esc(r.prompt || '')}</pre>
-                ${r.svg ? `<div class="detail-label">渲染效果（模型生成的 SVG）</div>${renderSvgFigure(r.svg, r.label)}` : ''}
+                ${r.html
+                  ? `<div class="detail-label">真实渲染效果（模型生成的 HTML，沙箱运行）</div>${renderHtmlFrame(r.html, r.label)}`
+                  : (r.svg ? `<div class="detail-label">渲染效果（模型生成的 SVG）</div>${renderSvgFigure(r.svg, r.label)}` : '')}
                 <div class="detail-label">模型回答</div>
                 <pre>${esc(r.answer || '（空）')}</pre>
                 ${r.error ? `<div class="detail-label">判分说明</div><pre class="err">${esc(r.error)}</pre>` : ''}
@@ -302,7 +322,9 @@ function renderCapability(cap) {
               </div>
             </details>
           </td>
-          <td><span class="tag ${r.pass ? 'ok' : 'bad'}">${r.pass ? '通过' : '未过'}</span></td>
+          <td>${r.manual
+            ? '<span class="tag info">人工审核</span>'
+            : `<span class="tag ${r.pass ? 'ok' : 'bad'}">${r.pass ? '通过' : '未过'}</span>`}</td>
           <td class="mono">${fmtMs(r.elapsed)}</td>
         </tr>`).join('')}
       </tbody>
@@ -452,6 +474,7 @@ export function renderReportHtml(run) {
     border-radius: 8px; text-align: center;
   }
   .svg-box img { max-width: 100%; max-height: 420px; height: auto; display: inline-block; }
+  .svg-box iframe { width: 100%; height: 420px; border: 0; display: block; background: #fff; border-radius: 6px; }
   footer { color: var(--muted); font-size: 0.76rem; text-align: center; margin-top: 26px; line-height: 1.8; }
   @media print {
     :root { --bg: #fff; --panel: #fff; --border: #ddd; --text: #111; --muted: #666; }

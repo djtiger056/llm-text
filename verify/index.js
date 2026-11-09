@@ -480,6 +480,7 @@ export async function runVerification(params, { onEvent, signal } = {}) {
             type: item.type,
             label: item.label,
             pass: item.pass,
+            manual: !!item.manual,
             partial: item.partial,
             score: item.score,
             elapsed: item.elapsed,
@@ -606,10 +607,11 @@ export async function runVerification(params, { onEvent, signal } = {}) {
         total: capability.summary.total,
         passed: capability.summary.passed,
         passRate: capability.summary.passRate,
+        manual: capability.summary.manual || 0,
         byType: capability.summary.byType,
         thinking: capability.thinking,
         truncation: capability.truncation,
-        // 逐题明细给页面用（answer 已截断到 1200，svg 单独存），报告另有一份
+        // 逐题明细给页面用（answer 已截断到 1200，html / svg 单独存），报告另有一份
         results: capability.results
       },
       context: {

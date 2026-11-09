@@ -1,15 +1,16 @@
 /**
- * 降智检测专属题：糖果题 + 鹈鹕 SVG
+ * 降智检测专属题：糖果题（程序判分）+ 鹈鹕动画（人工审核）
  *
- * 这组用例的核心是锁住一个事实：**同一个糖果题，题面不同答案不同**。
- * 允许按手感挑形状 → 21；禁止挑、纯盲摸 → 29。
- * 社区文章普遍把 21 当唯一标准答案、把 29 判成「降智」，
- * 如果照抄就会把答对的模型判错，所以这里用穷举对拍把它钉死。
+ * 糖果题锁两件事：
+ *   1. 固定题面的答案是 21（穷举对拍，防止改数量后答案漂了）；
+ *   2. 只有一道，不再出「29 版」变体。
+ *
+ * 鹈鹕题不判分，只验证题面文本与 manual 标记。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { solveCandy, extractFinalCount, generateCandyQuestions } from '../verify/datasets/reasoning.js';
-import { extractSvg, generateVisualQuestions } from '../verify/datasets/visual.js';
+import { solveCandy, extractFinalCount, generateCandyQuestions, CANDY_COUNTS, CANDY_ANSWER } from '../verify/datasets/reasoning.js';
+import { extractSvg, generateVisualQuestions, VISUAL_PROMPT } from '../verify/datasets/visual.js';
 import { generateQuestionSet } from '../verify/datasets/index.js';
 
 /** 独立实现的穷举版，用来给解析解对拍 */
@@ -30,18 +31,16 @@ function bruteForce(c) {
   return maxAvoid + 1;
 }
 
-const ORIGINAL = { ar: 7, pr: 9, mr: 8, as: 7, ps: 6, ms: 4 };
-
-test('糖果题：社区原题两种问法分别是 29 与 21', () => {
-  const r = solveCandy(ORIGINAL);
-  assert.equal(r.blind, 29, '禁止挑形状 → 29');
-  assert.equal(r.pickable, 21, '允许挑形状 → 21');
+test('糖果题：固定数量下答案为 21（盲摸版为 29，仅作对照）', () => {
+  const r = solveCandy(CANDY_COUNTS);
+  assert.equal(r.pickable, 21, '题面允许凭手感挑形状 → 21');
+  assert.equal(r.blind, 29, '纯盲摸是另一个版本，本题不出');
+  assert.equal(CANDY_ANSWER, 21);
 });
 
 test('糖果题：解析解与穷举逐组对拍（盲摸版）', () => {
-  // 固定几组，覆盖「某口味极少」「某形状极少」等边界
   const cases = [
-    ORIGINAL,
+    CANDY_COUNTS,
     { ar: 5, pr: 7, mr: 6, as: 5, ps: 4, ms: 2 },
     { ar: 9, pr: 11, mr: 10, as: 9, ps: 8, ms: 6 },
     { ar: 5, pr: 11, mr: 6, as: 9, ps: 4, ms: 2 },
@@ -57,7 +56,6 @@ test('糖果题：解析解与穷举逐组对拍（盲摸版）', () => {
 });
 
 test('糖果题：按形状挑的答案恒不大于盲摸答案', () => {
-  // 多一条信息只会更容易，不可能更难
   for (let i = 0; i < 8; i++) {
     const c = {
       ar: 5 + (i % 5), pr: 7 + (i % 5), mr: 6 + (i % 5),
@@ -69,106 +67,66 @@ test('糖果题：按形状挑的答案恒不大于盲摸答案', () => {
   }
 });
 
-test('糖果题：最终取数提取，优先认「最终答案」', () => {
-  assert.equal(extractFinalCount('最终答案：29'), 29);
-  assert.equal(extractFinalCount('推理如下……所以答案是 21 颗。'), 21);
+test('糖果题：只出一道，题面写死数量，答案 21', () => {
+  const qs = generateCandyQuestions(1);
+  assert.equal(qs.length, 1);
+  assert.equal(qs[0].type, 'reasoning');
+  assert.equal(qs[0].expected, 21);
+
+  // 题面必须是用户指定的那道题（数量 7/9/8 与 7/6/4）
+  assert.match(qs[0].prompt, /圆形 \| 7 \| 9 \| 8/);
+  assert.match(qs[0].prompt, /五角星 \| 7 \| 6 \| 4/);
+  assert.match(qs[0].prompt, /形状靠手感就能分辨/);
+  assert.match(qs[0].prompt, /圆形苹果 \+ 五角星桃子/);
+});
+
+test('糖果题判分：21 通过，29 / 20 都不通过', () => {
+  const [q] = generateCandyQuestions(1);
+  assert.equal(q.check('答案：21').pass, true);
+  assert.equal(q.check('推理如下……最终答案：21').pass, true);
+  assert.equal(q.check('答案：29').pass, false, '29 是盲摸版答案，本题判错');
+  assert.equal(q.check('答案：20').pass, false);
+});
+
+test('糖果题：最终取数提取，优先认「答案」', () => {
+  assert.equal(extractFinalCount('答案：21'), 21);
+  assert.equal(extractFinalCount('因此答案是 21 颗。'), 21);
   assert.equal(extractFinalCount('最少需要取出 29 个糖果'), 29);
-  // 兜底取最后一个数字
   assert.equal(extractFinalCount('综上，需要 29'), 29);
-  // 没有任何数字
   assert.equal(extractFinalCount('我不确定'), null);
 });
 
-test('糖果题：两种变体共用一组数量，答案互不相同', () => {
-  let seed = 7;
-  const rng = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
-  const qs = generateCandyQuestions(2, rng);
+/* ---------- 鹈鹕：只渲染，不判分 ---------- */
 
-  assert.equal(qs.length, 2);
-  assert.equal(qs[0].type, 'reasoning');
-  assert.notEqual(qs[0].expected, qs[1].expected, '两种问法答案必须不同，否则测不出「有没有读题」');
-  // 题面要说清约束，否则模型只能靠猜
-  assert.match(qs[0].prompt, /可以靠手感分辨形状，因此可以自行决定/);
-  assert.match(qs[1].prompt, /不能按形状挑选/);
-});
-
-test('糖果题判分：答对变体一不等于答对变体二', () => {
-  const qs = generateCandyQuestions(2, () => 0.42);
-  const pickable = qs.find(q => q.label.includes('可按形状'));
-  const blind = qs.find(q => q.label.includes('禁止'));
-
-  assert.equal(pickable.check(`最终答案：${pickable.expected}`).pass, true);
-  assert.equal(blind.check(`最终答案：${blind.expected}`).pass, true);
-  // 交叉作答必须判错 —— 这正是「背了社区答案」的典型表现
-  assert.equal(pickable.check(`最终答案：${blind.expected}`).pass, false);
-  assert.equal(blind.check(`最终答案：${pickable.expected}`).pass, false);
-});
-
-test('鹈鹕题：完整输出判通过，缺动画只算部分', () => {
+test('鹈鹕题：题面与指定文本一致', () => {
   const [q] = generateVisualQuestions(1);
+  assert.equal(q.prompt, VISUAL_PROMPT);
+  assert.equal(q.prompt, [
+    '请用 HTML 和 SVG 制作一只鹈鹕骑自行车的循环动画。',
+    '车轮持续旋转，脚踏绕中轴转动，双脚跟随脚踏运动，身体轻微起伏。',
+    '不要调用图片生成工具，不使用现成图片或外部素材。',
+    '输出完整、可直接在浏览器打开的 HTML 代码。'
+  ].join('\n'));
+});
 
-  const full = `<html><body><svg viewBox="0 0 400 300">
-    <circle cx="100" cy="220" r="40"/><circle cx="300" cy="220" r="40"/>
-    <path d="M100 220 L200 140 L300 220"/><line x1="200" y1="140" x2="220" y2="90"/>
-    <ellipse cx="215" cy="110" rx="26" ry="15"/>
-    <circle cx="210" cy="80" r="14"/>
-    <animateTransform attributeName="transform" type="rotate" from="0 100 220" to="360 100 220" dur="2s" repeatCount="indefinite"/>
-  </svg></body></html>`;
-
-  const r = q.check(full);
-  assert.equal(r.pass, true);
-  assert.equal(r.passed, 5, 'svg + viewBox + 车轮 + 图元 + 动画');
-
-  // 没有动画：4 分，仍是 pass（≥4）
-  const noAnim = full.replace(/<animateTransform[\s\S]*?\/>/, '');
-  assert.equal(q.check(noAnim).passed, 4);
-  assert.equal(q.check(noAnim).pass, true);
-
-  // 只剩一个圆 + 没有 viewBox：结构分掉到 3，不通过
-  const weak = full
-    .replace(/<circle cx="300"[^/]*\/>/, '')
-    .replace(/<circle cx="210"[^/]*\/>/, '')
-    .replace(/\sviewBox="[^"]*"/, '');
-  const partial = q.check(weak);
-  assert.equal(partial.pass, false);
-  assert.equal(partial.passed, 3);
-  assert.ok(partial.got.includes('两个车轮') && partial.got.includes('viewBox'));
-
-  // 完全没有 SVG
-  const none = q.check('抱歉，我不能画图。');
-  assert.equal(none.pass, false);
-  assert.equal(none.passed, 0);
-  assert.match(none.got, /没有输出 <svg>/);
+test('鹈鹕题：标记为人工审核，不产生通过/不通过', () => {
+  const [q] = generateVisualQuestions(1);
+  assert.equal(q.manual, true);
+  const r = q.check('<html><body>anything</body></html>');
+  assert.equal(r.pass, null, '人工审核题不能给出布尔结论');
+  assert.equal(r.manual, true);
 });
 
 test('鹈鹕题：SVG 提取容错（大小写、缺 xmlns、多段代码）', () => {
   assert.equal(extractSvg('没有任何标签'), null);
-  // 缺 xmlns 时补上，否则单独渲染可能不显示
   const svg = extractSvg('<SVG width="10" height="10"><circle r="3"/></SVG>');
   assert.match(svg, /^<svg/i);
   assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
-  // 已有的不重复加
   const withNs = extractSvg('<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>');
   assert.equal((withNs.match(/xmlns=/g) || []).length, 1);
 });
 
-test('鹈鹕题面：把判分项写成硬约束，避免白扣分', () => {
-  const [q] = generateVisualQuestions(1);
-  assert.match(q.prompt, /viewBox="0 0 800 600"/, 'viewBox 是判分项，必须写进题面');
-  assert.match(q.prompt, /不要 <html> 包裹/, '省 token，也避免半截 HTML 提取失败');
-  assert.match(q.prompt, /SMIL/, '必须限定动画方式，否则 JS 动画会被判成“没有动画”');
-  assert.match(q.prompt, /不要用 JavaScript/);
-  assert.match(q.prompt, /禁止把鹈鹕和自行车左右并排/, '这是降智的核心信号');
-  assert.match(q.prompt, /fill="#[0-9A-Fa-f]{6}"/, '指定背景色，深色页面里才看得见图');
-  assert.match(q.prompt, /车头朝[左右]/);
-});
-
-test('鹈鹕题面：配色与朝向随轮次变化，避免被背题', () => {
-  const [a] = generateVisualQuestions(1, () => 0.01);
-  const [b] = generateVisualQuestions(1, () => 0.99);
-  assert.notEqual(a.prompt, b.prompt);
-  assert.notDeepEqual(a.scene, b.scene);
-});
+/* ---------- 题库装配 ---------- */
 
 test('题库装配：专项题默认不跑，勾选后才追加', () => {
   const plain = generateQuestionSet(12, { seed: 2026 });
@@ -176,8 +134,8 @@ test('题库装配：专项题默认不跑，勾选后才追加', () => {
   assert.equal(plain.filter(q => q.type === 'reasoning' || q.type === 'visual').length, 0);
 
   const withCandy = generateQuestionSet(12, { seed: 2026, extras: { candy: true } });
-  assert.equal(withCandy.length, 14);
-  assert.equal(withCandy.filter(q => q.type === 'reasoning').length, 2);
+  assert.equal(withCandy.length, 13);
+  assert.equal(withCandy.filter(q => q.type === 'reasoning').length, 1);
   assert.equal(withCandy.filter(q => q.type === 'visual').length, 0);
 
   const withVisual = generateQuestionSet(12, { seed: 2026, extras: { visual: true } });
@@ -188,14 +146,12 @@ test('题库装配：专项题默认不跑，勾选后才追加', () => {
 test('题库装配：勾选专项题不改变基础题的顺序（基线才能对齐）', () => {
   const base = generateQuestionSet(12, { seed: 20260701 });
   const all = generateQuestionSet(12, { seed: 20260701, extras: { candy: true, visual: true } });
-  assert.equal(all.length, 15);
-  // 前 12 题必须逐题同 id、同题面，专项题只能追加在末尾
+  assert.equal(all.length, 14);
   for (let i = 0; i < base.length; i++) {
     assert.equal(all[i].id, base[i].id);
     assert.equal(all[i].prompt, base[i].prompt);
   }
-  assert.deepEqual(all.slice(12).map(q => q.type), ['reasoning', 'reasoning', 'visual']);
-  // 常规题不能被挤没
+  assert.deepEqual(all.slice(12).map(q => q.type), ['reasoning', 'visual']);
   const byType = {};
   for (const q of base) byType[q.type] = (byType[q.type] || 0) + 1;
   assert.ok(byType.math >= 1 && byType.code >= 1 && byType.instruction >= 1);

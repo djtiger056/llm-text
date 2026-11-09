@@ -100,7 +100,9 @@ export function scoreVerification(input) {
     return { passed: p, total: t };
   };
   const BASE_TYPES = ['math', 'instruction', 'code'];
-  const EXTRA_TYPES = ['reasoning', 'visual'];
+  // 只有程序判分的专项题参与统计；visual 是人工审核题，不进分母
+  const EXTRA_TYPES = ['reasoning'];
+  const manualCount = (cap.summary && cap.summary.manual) || 0;
 
   // 老报告 / 手工构造的输入没有 byType，退回整体口径
   const baseStats = byType ? sumTypes(BASE_TYPES) : { passed, total };
@@ -152,15 +154,24 @@ export function scoreVerification(input) {
   }
   dimensions.push(dim('capability', '能力抽检', capVerdict, capDetail, baseRate));
 
-  // 专项题单独一行：只作证据，不参与结论推导（题量少、且可视化题偏主观）
-  if (extrasStats && extrasStats.total > 0) {
-    const er = extrasStats.passed / extrasStats.total;
-    const ev = er >= 0.66 ? 'pass' : (er > 0 ? 'warn' : 'fail');
+  // 专项题单独一行：只作证据，不参与结论推导（题量少、且可视化题是人工审核）
+  if ((extrasStats && extrasStats.total > 0) || manualCount > 0) {
+    const parts = [];
+    let ev = 'info';
+    let er = null;
+    if (extrasStats && extrasStats.total > 0) {
+      er = extrasStats.passed / extrasStats.total;
+      ev = er >= 0.66 ? 'pass' : (er > 0 ? 'warn' : 'fail');
+      parts.push(`糖果题 ${extrasStats.passed}/${extrasStats.total}`);
+    }
+    if (manualCount > 0) {
+      parts.push(`${manualCount} 张图待人工审核`);
+    }
     dimensions.push(dim(
       'extras',
       '降智专项题',
       ev,
-      `${extrasStats.passed}/${extrasStats.total} 通过（可选加项，供人工判断，不改结论）`,
+      `${parts.join('，')}（可选加项，不改结论）`,
       er
     ));
   }

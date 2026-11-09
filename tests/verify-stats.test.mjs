@@ -129,4 +129,18 @@ test('能力汇总：按类型统计通过率与平均分', () => {
   assert.equal(s.byType.math.total, 2);
   assert.equal(s.byType.math.passed, 1);
   assert.ok(Math.abs(s.score - 0.5) < 1e-9);
+  assert.equal(s.manual, 0);
+});
+
+test('能力汇总：人工审核题不进分母，单独计数', () => {
+  const s = summarizeCapability([
+    { type: 'math', pass: true, score: 1 },
+    { type: 'reasoning', pass: false, score: 0 },
+    { type: 'visual', pass: null, manual: true, score: 0 }
+  ]);
+  assert.equal(s.total, 2, '人工审核题不计入通过率分母');
+  assert.equal(s.passed, 1);
+  assert.ok(Math.abs(s.passRate - 0.5) < 1e-9);
+  assert.equal(s.manual, 1);
+  assert.equal(s.byType.visual, undefined, '人工审核题不进 byType');
 });

@@ -69,8 +69,13 @@ export async function runCapability(ctx, questions, onResult) {
     }
 
     const answer = contentOf(r.json);
-    let checkRes = { pass: false, got: null };
-    if (r.ok && answer) {
+    const isManual = q.manual === true;
+
+    // 人工审核题（鹈鹕图）不判分：pass 保持 null，既不进通过率也不进分母
+    let checkRes = isManual
+      ? { pass: null, manual: true, got: '人工审核' }
+      : { pass: false, got: null };
+    if (!isManual && r.ok && answer) {
       try {
         checkRes = q.check(answer) || checkRes;
       } catch (err) {
@@ -78,17 +83,20 @@ export async function runCapability(ctx, questions, onResult) {
       }
     }
 
-    const partial = !checkRes.pass
+    const partial = !isManual && !checkRes.pass
       && (q.type === 'code' || q.type === 'visual')
       && Number(checkRes.passed) > 0;
-    const score = checkRes.pass ? 1 : (partial ? 0.5 : 0);
+    const score = isManual ? 0 : (checkRes.pass ? 1 : (partial ? 0.5 : 0));
 
     /*
-     * 可视化题的正文是整段 HTML/SVG，answer 只留 1200 字会把图截断，
-     * 报告里就没法渲染了。所以单独存一份提取后的 SVG（限制 240KB 防止畸形输出撑爆报告）。
+     * 可视化题的正文是整段 HTML（可能带 <style> / <script>），answer 只留 1200 字就渲染不了。
+     * 所以单独存一份完整 HTML，报告里用沙箱 iframe 原样跑；同时留一份提取后的 SVG 作为旧报告兜底。
+     * 限制 240KB，防止畸形输出撑爆报告。
      */
     let svg = null;
+    let html = null;
     if (q.type === 'visual') {
+      if (answer && answer.length <= 240_000) html = answer;
       try {
         const raw = extractSvg(answer);
         if (raw) svg = raw.length > 240_000 ? null : raw;
@@ -115,9 +123,11 @@ export async function runCapability(ctx, questions, onResult) {
       // 糖果题这类题面带表格，300 字会被截断，放宽到 1200
       prompt: q.prompt.slice(0, 1200),
       answer: answer.slice(0, 1200),
-      // 可视化题单独的完整 SVG（报告里直接渲染）
+      // 可视化题：完整 HTML（沙箱渲染）与提取后的 SVG（旧报告兜底）
+      html: html || undefined,
       svg: svg || undefined,
-      pass: !!checkRes.pass,
+      manual: isManual || undefined,
+      pass: isManual ? null : !!checkRes.pass,
       partial: !!partial,
       score,
       got: checkRes.got == null ? null : checkRes.got,

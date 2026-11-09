@@ -21,18 +21,18 @@ export const EXTRA_SUITES = {
   candy: {
     id: 'candy',
     label: '糖果题',
-    count: 2,
-    tokens: 3000,
-    ms: 40000,
-    hint: '同组数量出两道变体（可挑形状 / 禁止挑选），两道都对才算真读题'
+    count: 1,
+    tokens: 1500,
+    ms: 30000,
+    hint: '黑袋取糖，固定数量，答案 21；程序判分'
   },
   visual: {
     id: 'visual',
     label: '鹈鹕骑自行车',
     count: 1,
     tokens: 6000,
-    ms: 30000,
-    hint: '生成 SVG 动画，程序查结构分，画得好不好要人看'
+    ms: 45000,
+    hint: '生成完整 HTML 动画，只渲染真实效果，由人判断，不计分'
   }
 };
 

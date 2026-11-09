@@ -132,19 +132,25 @@ export function summarizeCapability(results) {
   const byType = {};
   let passed = 0;
   let score = 0;
+  let counted = 0;
+  let manual = 0;
   for (const r of list) {
+    // 人工审核题（鹈鹕图）不判分：不进通过率、不进分母，单独计数
+    if (r.manual) { manual++; continue; }
     const t = byType[r.type] || { total: 0, passed: 0, score: 0 };
     t.total++;
     if (r.pass) { t.passed++; passed++; }
     t.score += Number(r.score) || 0;
     score += Number(r.score) || 0;
     byType[r.type] = t;
+    counted++;
   }
   return {
-    total: list.length,
+    total: counted,
     passed,
-    passRate: list.length ? passed / list.length : 0,
-    score: list.length ? score / list.length : 0,
+    passRate: counted ? passed / counted : 0,
+    score: counted ? score / counted : 0,
+    manual,
     byType
   };
 }

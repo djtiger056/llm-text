@@ -371,8 +371,13 @@
     }
     if (ev.type === 'question') {
       var item = ev.item || {};
-      setProbe('baseline', item.pass ? 'pass' : 'fail', '基线采集',
-        ev.index + '/' + ev.total + ' · ' + item.label + (item.pass ? ' ✓' : ' ✗'));
+      if (item.manual) {
+        setProbe('baseline', 'info', '基线采集',
+          ev.index + '/' + ev.total + ' · ' + item.label + ' · 人工审核');
+      } else {
+        setProbe('baseline', item.pass ? 'pass' : 'fail', '基线采集',
+          ev.index + '/' + ev.total + ' · ' + item.label + (item.pass ? ' ✓' : ' ✗'));
+      }
       $('progressHint').textContent = '基线题 ' + ev.index + '/' + ev.total;
       return;
     }
@@ -536,8 +541,9 @@
     box.innerHTML = '';
 
     results.forEach(function (r, i) {
-      var tone = r.pass ? 'ok' : (r.partial ? 'warn' : 'bad');
-      var flag = r.pass ? '通过' : (r.partial ? '部分' : '未过');
+      var manual = !!r.manual;
+      var tone = manual ? 'info' : (r.pass ? 'ok' : (r.partial ? 'warn' : 'bad'));
+      var flag = manual ? '人工审核' : (r.pass ? '通过' : (r.partial ? '部分' : '未过'));
 
       var item = document.createElement('div');
       // 可视化题默认展开：图本身就是结论，折叠起来等于没展示
@@ -557,8 +563,14 @@
       var html = '';
       html += '<div class="cap-block-label">题面</div><pre class="cap-pre">' + esc(r.prompt || '') + '</pre>';
 
-      if (r.svg) {
-        // img 上下文里的 SVG 不执行脚本，模型输出带 <script> 也安全
+      if (r.html) {
+        // 沙箱 iframe 跑模型的完整 HTML：给 allow-scripts 是为了让动画动起来，
+        // 不给 allow-same-origin，iframe 读不到本页的 localStorage 和 DOM。
+        html += '<div class="cap-block-label">真实渲染效果（沙箱运行）</div>' +
+          '<div class="cap-svg"><iframe sandbox="allow-scripts" title="' +
+          esc(r.label || '模型生成的动画') + '" srcdoc="' + esc(r.html) + '"></iframe></div>';
+      } else if (r.svg) {
+        // 旧报告只有 SVG：img 上下文里的 SVG 不执行脚本
         var b64 = '';
         try { b64 = btoa(unescape(encodeURIComponent(r.svg))); } catch (e) { b64 = ''; }
         if (b64) {
@@ -722,8 +734,9 @@
 
     if (ev.type === 'question') {
       var item = ev.item || {};
-      var mark = item.pass ? 'pass' : (item.partial ? 'warn' : 'fail');
-      setProbe('cap', mark, '能力抽检', ev.index + '/' + ev.total + ' · ' + item.label + (item.pass ? ' ✓' : ' ✗'));
+      var mark = item.manual ? 'info' : (item.pass ? 'pass' : (item.partial ? 'warn' : 'fail'));
+      var tail = item.manual ? ' · 人工审核' : (item.pass ? ' ✓' : ' ✗');
+      setProbe('cap', mark, '能力抽检', ev.index + '/' + ev.total + ' · ' + item.label + tail);
       $('progressHint').textContent = '能力题 ' + ev.index + '/' + ev.total;
       return;
     }

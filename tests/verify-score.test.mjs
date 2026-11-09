@@ -143,19 +143,19 @@ test('结论：有基线但差距不大 → 一致', () => {
   assert.ok(r.capabilityCompare.delta > -0.15);
 });
 
-test('专项题不计入基线对比：基础题持平但专项题全错，结论仍是一致', () => {
+test('专项题不计入基线对比：基础题持平但糖果题答错，结论仍是一致', () => {
   const input = baseInput();
-  // 15 题 = 12 道基础 + 3 道专项；基础题 10/12 与基线持平，专项 0/3
+  // 13 道计分题 = 12 基础 + 1 糖果；另有 1 张鹈鹕图人工审核
   input.capability.summary = {
-    total: 15,
+    total: 13,
     passed: 10,
-    passRate: 10 / 15,
+    passRate: 10 / 13,
+    manual: 1,
     byType: {
       math: { total: 6, passed: 5, score: 5 },
       instruction: { total: 3, passed: 3, score: 3 },
       code: { total: 3, passed: 2, score: 2 },
-      reasoning: { total: 2, passed: 0, score: 0 },
-      visual: { total: 1, passed: 0, score: 0 }
+      reasoning: { total: 1, passed: 0, score: 0 }
     }
   };
   input.baseline = { id: 'bl-1', name: '官方直连', declaredModel: 'claude-opus-4.8', passed: 10, total: 12 };
@@ -167,20 +167,23 @@ test('专项题不计入基线对比：基础题持平但专项题全错，结�
   assert.equal(r.verdict, 'consistent', '专项题不参与结论推导');
   assert.equal(Math.round(r.capabilityCompare.delta), 0, '对比只用基础题');
   assert.match(cap.detail, /基础题 10\/12/);
-  assert.match(cap.detail, /专项题 0\/3/);
-  assert.equal(extras.verdict, 'fail', '专项题自己单独标红，供人工判断');
+  assert.match(cap.detail, /专项题 0\/1/);
+  assert.equal(extras.verdict, 'fail', '糖果题自己单独标红，供人工判断');
+  assert.match(extras.detail, /糖果题 0\/1/);
+  assert.match(extras.detail, /1 张图待人工审核/);
   assert.equal(extras.detail.includes('不改结论'), true);
 });
 
 test('只勾专项题、不跑基础题时，专项题仍然单独归类', () => {
   const input = baseInput();
+  // 只勾了糖果题与鹈鹕图：糖果答错，图不计分
   input.capability.summary = {
-    total: 3,
-    passed: 1,
-    passRate: 1 / 3,
+    total: 1,
+    passed: 0,
+    passRate: 0,
+    manual: 1,
     byType: {
-      reasoning: { total: 2, passed: 0, score: 0 },
-      visual: { total: 1, passed: 1, score: 1 }
+      reasoning: { total: 1, passed: 0, score: 0 }
     }
   };
   const r = scoreVerification(input);
@@ -189,8 +192,25 @@ test('只勾专项题、不跑基础题时，专项题仍然单独归类', () =>
   // 没跑基础题：能力维度不应把专项题算成基础题
   assert.equal(cap.verdict, 'skipped');
   assert.match(cap.detail, /未运行基础题/);
-  assert.equal(extras.verdict, 'warn');
-  assert.match(extras.detail, /1\/3/);
+  assert.equal(extras.verdict, 'fail');
+  assert.match(extras.detail, /糖果题 0\/1/);
+});
+
+test('只勾鹈鹕图（不判分）时，专项题维度只提示人工审核', () => {
+  const input = baseInput();
+  input.capability.summary = {
+    total: 0,
+    passed: 0,
+    passRate: 0,
+    manual: 1,
+    byType: {}
+  };
+  const r = scoreVerification(input);
+  const extras = r.dimensions.find(d => d.id === 'extras');
+  assert.equal(extras.verdict, 'info');
+  assert.match(extras.detail, /1 张图待人工审核/);
+  // 没有可判分的能力题时，结论只由指纹决定（与快检档一致）
+  assert.equal(r.verdict, 'consistent');
 });
 
 test('没有勾选专项题时不出现「降智专项题」维度', () => {
