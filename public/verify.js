@@ -24,6 +24,19 @@
       .replace(/"/g, '&quot;');
   }
 
+  /**
+   * 把 SDK 的英文原文翻成人话（旧版报告里存的是 `Received 0/3 valid samples...`）。
+   * 新报告在探针里就翻译过了，这里只给历史数据兜底。
+   */
+  function humanize(text) {
+    var s = String(text == null ? '' : text);
+    if (!/valid samples/i.test(s)) return s;
+    return s.replace(
+      /Received\s+\d+\/\d+\s+valid samples\.?\s*(Three valid samples are required\.?)?/i,
+      '三个样本都没达到可归因的长度（输出被截断或没按要求生成）'
+    );
+  }
+
   function fmtTime(ts) {
     var d = new Date(ts || Date.now());
     var p = function (n) { return String(n).padStart(2, '0'); };
@@ -379,7 +392,7 @@
       el.className = 'dim';
       el.innerHTML =
         '<div class="dim-head"><span class="dot ' + esc(d.verdict) + '"></span>' + esc(d.label) + '</div>' +
-        '<div class="dim-detail">' + esc(d.detail) + '</div>';
+        '<div class="dim-detail">' + esc(humanize(d.detail)) + '</div>';
       dims.appendChild(el);
     });
 
@@ -401,7 +414,7 @@
         bars.appendChild(row);
       });
     }
-    $('fpNote').textContent = dist.length ? (fp.note || '') : (fp.failureReason || fp.note || '');
+    $('fpNote').textContent = dist.length ? (fp.note || '') : humanize(fp.failureReason || fp.note || '');
 
     var sug = $('suggestions');
     sug.innerHTML = '';

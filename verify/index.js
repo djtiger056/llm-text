@@ -164,7 +164,10 @@ function baseCtx(p, endpoint, signal) {
     thinking: p.thinking || { enabled: false },
     timeoutMs: Math.max(15000, Math.min(300000, Number(p.timeoutMs) || 90000)),
     fingerprintTimeoutMs: Math.max(30000, Math.min(300000, Number(p.fingerprintTimeoutMs) || 120000)),
-    fingerprintMaxTokens: Math.max(1024, Math.min(8192, Number(p.fingerprintMaxTokens) || 2048)),
+    // 指纹要求输出约 300 个数字（≈600-900 tokens），思考模型还会额外吃掉配额，
+    // 2048 实测不够（gemini-3.8-flash 只写出 17 个数字就截断）。默认抬到 4096，
+    // 探针内部仍会在有效数字不足时自动翻倍重试一次。
+    fingerprintMaxTokens: Math.max(1024, Math.min(16384, Number(p.fingerprintMaxTokens) || 4096)),
     signal
   };
 }

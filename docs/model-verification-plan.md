@@ -343,3 +343,38 @@ POST /api/verify/run
 同批新增 `tests/llm-endpoint.test.mjs`（7 项），专门锁住「版本演进」行为：`glm-6` / `kimi-k4` / `gpt-7` / `deepseek-v5` 必须继续判定成立。测试总数 121 项。
 
 **剩余的人工维护点**只有两处，都在 `llm-endpoint.js`（连同 `public/shared.js` 同改）：厂商改思考参数协议、厂商改模型名前缀。题库难度靠「官方直连通过率长期 ≥95%」这个信号判断，不涉及代码结构。
+
+### P4：指纹截断重试 + 可读归因（2026-11-09）
+
+现场问题：`gemini-3.8-flash`（经 moeapi.cloud）检测后只显示
+`指纹探针未产生有效样本：Received 0/3 valid samples. Three valid samples are required.`
+
+查报告样本明细发现三个挑战全部 `state=truncated`：
+
+| 期望数字数 | 实际输出 | finish_reason | 首字节 |
+|---|---|---|---|
+| 303 | 17 | length | 10.4s |
+| 308 | 14 | length | 10.8s |
+| 305 | 18 | length | 7.4s |
+
+**不是模型不配合，是 max_tokens 被思考吃光了。** 挑战要求输出约 300 个数字（≈600-900 tokens），
+思考模型的思考内容同样计入配额；首字节 7-10 秒说明它确实在思考。
+
+修复：
+
+1. `fingerprintMaxTokens` 默认 2048 → **4096**，上限 8192 → 16384。
+2. **有效数字不足要求的 80% 时自动翻倍重试一次**（最多 16384）。
+   之所以不只调大默认值：不同模型思考开销差异很大，固定值总有一边不合适（太小截断、太大浪费）。
+   重试只在「请求成功但产出不够」时发生，400 / 超时不重试。
+3. 「有效数字」改用 **SDK 的 `parseNumbers()`** 计算，而不是自己正则数个数。
+   模型输出 300 个超出 1-355 的数时，自己数会以为合格，SDK 却认为一个都不可用。
+4. **归因说明中文化**：新增 `explainNoValidSamples()`，按「全部失败 / 被截断 / 超范围 / 没输出数字」
+   四类给出原因和下一步，不再把 SDK 英文原文甩给用户。
+5. 样本落盘补 `valid_numbers` / `preview`（前 200 字）/ `attempts` / `max_tokens` / `finish_reason` /
+   `reasoning_chars`，报告新增「指纹样本明细」表格。
+6. 老报告渲染时兜底翻译英文错误（`humanize()`），档位名也改成中文。
+
+验证：`tests/verify-fingerprint.test.mjs` 7 项，用本地 SSE mock 复现「第一次截断 → 第二次拿满」，
+断言请求的 `max_tokens` 序列为 `[1024, 2048]`、`attempts=2`、`upgraded=true`。
+端到端用 mock 把 `max_tokens < 8192` 全设为截断，quick 档跑通：三个样本 `attempts=2`、
+`max_tokens=8192`、`valid=300`。测试总数 128 → 135。

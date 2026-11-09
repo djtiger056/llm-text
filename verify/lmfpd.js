@@ -175,6 +175,17 @@ export async function makeChallenges(count = 3) {
   return sdk.generateChallenges(count);
 }
 
+/**
+ * 按 SDK 的规则解析数字（只取 1-355 范围内最长的一段连续 run）。
+ *
+ * 用它而不是自己正则数数字：模型可能输出 300 个超出范围的数，
+ * 自己数会得到「够了」，SDK 却认为一个都不可用，导致「明明有输出却归因失败」。
+ */
+export async function parseNumbers(text) {
+  const sdk = await import('lmfpd-sdk');
+  return sdk.parseNumbers(String(text || ''));
+}
+
 /** 测试用：清掉单例，下一次重新加载 */
 export function resetDetector() {
   stopBankAutoRefresh();

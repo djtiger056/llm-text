@@ -25,6 +25,23 @@ const DIM_TONE = {
   info: 'info'
 };
 
+const TIER_LABEL = { quick: '快检', standard: '标准', deep: '深度' };
+
+/**
+ * 把 SDK 的英文原文翻成人话。
+ *
+ * 老报告（2026-11-09 之前）把 `Received 0/3 valid samples...` 原样存进了 error，
+ * 存档再翻出来还是看不懂。新报告在探针里就翻译过了，这里只是给旧数据兜底。
+ */
+function humanize(text) {
+  const s = String(text == null ? '' : text);
+  if (!/valid samples/i.test(s)) return s;
+  return s.replace(
+    /Received\s+\d+\/\d+\s+valid samples\.?\s*(Three valid samples are required\.?)?/i,
+    '三个样本都没达到可归因的长度（输出被截断或没按要求生成）'
+  );
+}
+
 function esc(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;')
@@ -134,7 +151,7 @@ function renderDimensions(result) {
         <tr>
           <td>${esc(d.label || d.id)}</td>
           <td><span class="tag ${DIM_TONE[d.verdict] || 'muted'}">${esc(d.verdictLabel || d.verdict || '—')}</span></td>
-          <td class="dim-detail">${esc(d.detail || '')}</td>
+          <td class="dim-detail">${esc(humanize(d.detail || ''))}</td>
         </tr>`).join('')}
       </tbody>
     </table>
@@ -158,6 +175,81 @@ function renderDistribution(fp) {
       </div>`).join('')}
     </div>
     ${fp.mixed ? '<p class="note bad">多轮出现第二候选且通过二项检验，疑似混流路由。</p>' : ''}
+  </section>`;
+}
+
+/**
+ * 指纹样本明细。
+ *
+ * 这一段是排障用的：失败时最想知道「模型到底输出了什么、被截断还是拒答、试了几次」，
+ * 只给一句「没有有效样本」等于什么都没说。
+ */
+/**
+ * 老报告里存的是 SDK 的英文原文（`Received 0/3 valid samples...`）。
+ * 渲染时兜底翻译一次，免得存档翻出来还是看不懂。
+ */
+function readableRoundError(text) {
+  const s = String(text || '');
+  if (!s) return '无有效归因';
+  if (/valid samples/i.test(s)) {
+    return '三个样本都没达到可归因的长度（输出被截断或没按要求生成），看下方样本明细';
+  }
+  return s;
+}
+
+function renderFingerprintSamples(fp) {
+  const rounds = (fp && Array.isArray(fp.rounds)) ? fp.rounds : [];
+  if (!rounds.length) return '';
+
+  const tokenOf = (s) => {
+    if (s.state === 'complete') return ['ok', '完整'];
+    if (s.state === 'truncated') return ['warn', '被截断'];
+    return ['bad', '失败'];
+  };
+
+  return `
+  <section class="card">
+    <h2>指纹样本明细 <span class="sub">每轮 3 个挑战</span></h2>
+    ${rounds.map(r => `
+      <div class="round-block">
+        <div class="round-head">
+          <strong>第 ${r.index} 轮</strong>
+          ${r.analysis
+            ? `<span class="tag ok">最像 ${esc(r.analysis.predictionName || r.analysis.prediction)}</span>`
+            : `<span class="tag muted">${esc(readableRoundError(r.error))}</span>`}
+        </div>
+        <table class="tbl compact">
+          <thead>
+            <tr>
+              <th style="width:52px">#</th>
+              <th style="width:78px">状态</th>
+              <th style="width:118px">有效 / 要求</th>
+              <th style="width:92px">max_tokens</th>
+              <th style="width:66px">尝试</th>
+              <th>输出预览</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${(r.samples || []).map((s, i) => {
+              const [tone, label] = tokenOf(s);
+              return `
+              <tr>
+                <td class="mono">${i + 1}</td>
+                <td><span class="tag ${tone}">${label}</span></td>
+                <td class="mono">${s.valid_numbers != null ? s.valid_numbers : '—'} / ${s.expected_count != null ? s.expected_count : '—'}</td>
+                <td class="mono">${s.max_tokens != null ? s.max_tokens : '—'}${s.attempts > 1 ? ' ↑' : ''}</td>
+                <td class="mono">${s.attempts != null ? s.attempts : '—'}</td>
+                <td class="q-cell"><span class="preview">${esc(
+                  s.preview
+                  || (s.numbers != null
+                    ? `共 ${s.numbers} 个数字（旧版报告未保存原文预览）`
+                    : (s.error || '（无内容）'))
+                )}</span></td>
+              </tr>`;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>`).join('')}
   </section>`;
 }
 
@@ -329,6 +421,10 @@ export function renderReportHtml(run) {
         border-radius: 6px; font-family: var(--mono); font-size: 0.76rem; white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
   pre.err { color: var(--bad); }
   .q-cell { max-width: 520px; }
+  .round-block { margin-bottom: 20px; }
+  .round-block:last-child { margin-bottom: 0; }
+  .round-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 0.88rem; }
+  .preview { color: #c9d1d9; font-size: 0.78rem; word-break: break-word; }
   footer { color: var(--muted); font-size: 0.76rem; text-align: center; margin-top: 26px; line-height: 1.8; }
   @media print {
     :root { --bg: #fff; --panel: #fff; --border: #ddd; --text: #111; --muted: #666; }
@@ -347,7 +443,7 @@ export function renderReportHtml(run) {
     <div class="meta">
       <span>${esc(fmtTime(run.startedAt))}</span>
       <span>耗时 ${fmtMs(run.elapsedMs)}</span>
-      <span>档位 ${esc(run.tier || '—')}</span>
+      <span>档位 ${esc(TIER_LABEL[run.tier] || run.tier || '—')}</span>
       <span>${fmtNum(run.requests)} 请求 / ${fmtNum(run.tokens)} tokens</span>
       <span>Key …${esc(run.apiKeyTail || '****')}</span>
     </div>
@@ -383,6 +479,7 @@ export function renderReportHtml(run) {
 
   ${renderDimensions(result)}
   ${renderDistribution(fp)}
+  ${renderFingerprintSamples(run.fingerprint)}
   ${renderCapability(cap)}
   ${renderProtocol(run.protocol)}
   ${renderContext(run.context)}
