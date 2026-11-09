@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { solveCandy, extractFinalCount, generateCandyQuestions, CANDY_COUNTS, CANDY_ANSWER } from '../verify/datasets/reasoning.js';
-import { extractSvg, generateVisualQuestions, VISUAL_PROMPT } from '../verify/datasets/visual.js';
+import { extractSvg, extractHtmlDocument, looksTruncated, generateVisualQuestions, VISUAL_PROMPT } from '../verify/datasets/visual.js';
 import { generateQuestionSet } from '../verify/datasets/index.js';
 
 /** 独立实现的穷举版，用来给解析解对拍 */
@@ -124,6 +124,31 @@ test('鹈鹕题：SVG 提取容错（大小写、缺 xmlns、多段代码）', (
   assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
   const withNs = extractSvg('<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>');
   assert.equal((withNs.match(/xmlns=/g) || []).length, 1);
+});
+
+test('鹈鹕题：去掉前置说明与 Markdown 围栏，只留 HTML 本体', () => {
+  const raw = '这是用 SVG 做的动画，保存为 .html 即可运行。\n```html\n'
+    + '<!DOCTYPE html><html><body><svg viewBox="0 0 10 10"></svg></body></html>\n```\n希望你喜欢。';
+  const doc = extractHtmlDocument(raw);
+  assert.match(doc, /^<!DOCTYPE html>/);
+  assert.match(doc, /<\/html>$/);
+  assert.doesNotMatch(doc, /这是用 SVG/);
+  assert.doesNotMatch(doc, /希望你喜欢/);
+
+  // 没有围栏、只有说明文字时，也从 <html> 开始截
+  const plain = extractHtmlDocument('说明一段\n<html><body>hi</body></html>');
+  assert.match(plain, /^<html>/);
+});
+
+test('鹈鹕题：识别输出被截断（缺闭合标签）', () => {
+  const cut = '```html\n<!DOCTYPE html><html><body><svg viewBox="0 0 10 10"><path id="tail" d="M 1 2';
+  const doc = extractHtmlDocument(cut);
+
+  assert.match(doc, /<path id="tail"/, '截断的正文要保留，不能因为没闭合就丢掉');
+  assert.equal(looksTruncated(cut, null), true);
+  assert.equal(looksTruncated('<!DOCTYPE html><html><body>x</body></html>', null), false);
+  assert.equal(looksTruncated('答案：21', null), false);
+  assert.equal(looksTruncated('半截内容', 'length'), true, 'finish_reason=length 一律算截断');
 });
 
 /* ---------- 题库装配 ---------- */

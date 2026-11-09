@@ -7,7 +7,7 @@
 import { callJson } from '../upstream.js';
 import { summarizeCapability } from '../stats.js';
 import { looksLikeThinkingModel } from '../../llm-endpoint.js';
-import { extractSvg } from '../datasets/visual.js';
+import { extractSvg, extractHtmlDocument, looksTruncated } from '../datasets/visual.js';
 
 function contentOf(json) {
   if (!json) return '';
@@ -41,23 +41,31 @@ export async function runCapability(ctx, questions, onResult) {
   let reasoningChars = 0;
   let samples = 0;
   let lengthCount = 0;
+  let calls = 0;
 
   for (const q of questions) {
     if (ctx.signal && ctx.signal.aborted) break;
 
     const baseMax = Number(q.maxTokens) || 512;
-    const budget = ctx.thinking && ctx.thinking.enabled ? baseMax + 1024 : baseMax;
+    const baseBudget = ctx.thinking && ctx.thinking.enabled ? baseMax + 1024 : baseMax;
+    let budget = baseBudget;
+    const budgets = [];
 
-    const makeCall = (temperature) => callJson({
-      url: ctx.url,
-      apiKey: ctx.apiKey,
-      model: ctx.model,
-      messages: [{ role: 'user', content: q.prompt }],
-      maxTokens: budget,
-      temperature,
-      thinking: ctx.thinking,
-      timeoutMs: ctx.timeoutMs || 90000
-    });
+    const makeCall = (temperature, maxTokens) => {
+      const mt = maxTokens || budget;
+      calls++;
+      budgets.push(mt);
+      return callJson({
+        url: ctx.url,
+        apiKey: ctx.apiKey,
+        model: ctx.model,
+        messages: [{ role: 'user', content: q.prompt }],
+        maxTokens: mt,
+        temperature,
+        thinking: ctx.thinking,
+        timeoutMs: ctx.timeoutMs || 90000
+      });
+    };
 
     let r = await makeCall(useTemperature ? 0 : undefined);
 
@@ -68,8 +76,26 @@ export async function runCapability(ctx, questions, onResult) {
       r = await makeCall(undefined);
     }
 
+    /*
+     * 长输出题（可视化）被截断：加倍配额重试一次。
+     * 实测 gemini-3.8-flash 写「鹈鹕骑车」时 8008 字被切断，正好停在鹈鹕尾羽的 path 中间，
+     * 渲染出来只有一辆自行车 —— 看着像模型不会画，其实是输出配额不够。
+     */
+    if (q.retryOnTruncate && r.ok) {
+      const firstText = contentOf(r.json);
+      if (looksTruncated(firstText, r.finishReason) && budget < 24576) {
+        const bigger = Math.min(24576, budget * 2);
+        const r2 = await makeCall(useTemperature ? 0 : undefined, bigger);
+        if (r2.ok && contentOf(r2.json).length > firstText.length) {
+          r = r2;
+          budget = bigger;
+        }
+      }
+    }
+
     const answer = contentOf(r.json);
     const isManual = q.manual === true;
+    const truncated = looksTruncated(answer, r.finishReason);
 
     // 人工审核题（鹈鹕图）不判分：pass 保持 null，既不进通过率也不进分母
     let checkRes = isManual
@@ -96,7 +122,9 @@ export async function runCapability(ctx, questions, onResult) {
     let svg = null;
     let html = null;
     if (q.type === 'visual') {
-      if (answer && answer.length <= 240_000) html = answer;
+      // 去掉前置说明与 Markdown 围栏，只留 HTML 文档本体（否则 iframe 顶部会多一段解释）
+      const doc = extractHtmlDocument(answer);
+      if (doc && doc.length <= 240_000) html = doc;
       try {
         const raw = extractSvg(answer);
         if (raw) svg = raw.length > 240_000 ? null : raw;
@@ -105,7 +133,8 @@ export async function runCapability(ctx, questions, onResult) {
 
     if (answer) {
       samples++;
-      if (r.finishReason === 'length') lengthCount++;
+      // finish_reason=length 或结构上缺闭合标签，都算截断
+      if (r.finishReason === 'length' || truncated) lengthCount++;
       const rt = reasoningTokensOf(r.json);
       if (rt != null) {
         reasoningReported = true;
@@ -127,6 +156,10 @@ export async function runCapability(ctx, questions, onResult) {
       html: html || undefined,
       svg: svg || undefined,
       manual: isManual || undefined,
+      truncated: truncated || undefined,
+      // 诊断用：试了几次、最后一次的配额（可视化题截断会翻倍重试）
+      attempts: budgets.length,
+      maxTokens: budgets[budgets.length - 1] || budget,
       pass: isManual ? null : !!checkRes.pass,
       partial: !!partial,
       score,
@@ -150,6 +183,8 @@ export async function runCapability(ctx, questions, onResult) {
   return {
     results,
     summary,
+    // 实际发出的请求数（可视化题截断会翻倍重试，不能按题数算）
+    requests: calls,
     thinking: {
       requested: !!(ctx.thinking && ctx.thinking.enabled),
       reported: reasoningReported || reasoningChars > 0,

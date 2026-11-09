@@ -78,6 +78,9 @@ test('非流式：解析 JSON 正文与 usage', async (t) => {
   assert.equal(r.json.choices[0].message.content, 'OK');
   assert.equal(r.json.usage.total_tokens, 3);
   assert.equal(r.headers['content-type'], 'application/json');
+  // finish_reason 必须带出来：能力题被截断时要靠它判断，否则页面只显示「内容不全」
+  assert.equal(r.finishReason, 'stop');
+  assert.equal(r.usage.total_tokens, 3);
 });
 
 test('错误：400 返回可读错误，不抛异常', async (t) => {

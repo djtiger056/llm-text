@@ -295,7 +295,10 @@ function renderCapability(cap) {
   const scored = results.filter(r => !r.manual);
   const passed = scored.filter(r => r.pass).length;
   const manualCount = results.length - scored.length;
-  const sub = `${passed}/${scored.length} 通过` + (manualCount ? ` · ${manualCount} 张图人工审核` : '');
+  const truncatedCount = results.filter(r => r.truncated).length;
+  const sub = `${passed}/${scored.length} 通过`
+    + (manualCount ? ` · ${manualCount} 张图人工审核` : '')
+    + (truncatedCount ? ` · ${truncatedCount} 题输出被截断` : '');
   return `
   <section class="card">
     <h2>能力抽检 <span class="sub">${sub}</span></h2>
@@ -315,16 +318,21 @@ function renderCapability(cap) {
                 ${r.html
                   ? `<div class="detail-label">真实渲染效果（模型生成的 HTML，沙箱运行）</div>${renderHtmlFrame(r.html, r.label)}`
                   : (r.svg ? `<div class="detail-label">渲染效果（模型生成的 SVG）</div>${renderSvgFigure(r.svg, r.label)}` : '')}
-                <div class="detail-label">模型回答</div>
+                ${r.truncated
+                  ? `<div class="detail-label">输出完整性</div><pre class="err">输出被截断，渲染不完整 —— 已尝试 ${r.attempts || 1} 次（最后一次 max_tokens=${r.maxTokens || '?'}）。通常是上游限制输出长度或思考吃了配额，不是模型画错。</pre>`
+                  : ''}
+                <div class="detail-label">模型回答${String(r.answer || '').length >= 1200 ? '（预览，仅前 1200 字）' : ''}</div>
                 <pre>${esc(r.answer || '（空）')}</pre>
                 ${r.error ? `<div class="detail-label">判分说明</div><pre class="err">${esc(r.error)}</pre>` : ''}
                 ${r.finishReason ? `<div class="detail-label">finish_reason</div><pre>${esc(r.finishReason)}</pre>` : ''}
               </div>
             </details>
           </td>
-          <td>${r.manual
-            ? '<span class="tag info">人工审核</span>'
-            : `<span class="tag ${r.pass ? 'ok' : 'bad'}">${r.pass ? '通过' : '未过'}</span>`}</td>
+          <td>${r.truncated
+            ? '<span class="tag warn" title="输出被截断，渲染不完整">截断</span>'
+            : (r.manual
+              ? '<span class="tag info">人工审核</span>'
+              : `<span class="tag ${r.pass ? 'ok' : 'bad'}">${r.pass ? '通过' : '未过'}</span>`)}</td>
           <td class="mono">${fmtMs(r.elapsed)}</td>
         </tr>`).join('')}
       </tbody>

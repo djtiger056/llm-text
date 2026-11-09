@@ -481,6 +481,7 @@ export async function runVerification(params, { onEvent, signal } = {}) {
             label: item.label,
             pass: item.pass,
             manual: !!item.manual,
+            truncated: !!item.truncated,
             partial: item.partial,
             score: item.score,
             elapsed: item.elapsed,
@@ -489,7 +490,8 @@ export async function runVerification(params, { onEvent, signal } = {}) {
           }
         });
       });
-      requests += questions.length;
+      // 按实际请求数计费：可视化题截断时会翻倍重试
+      requests += capability.requests || questions.length;
       tokens += Math.round(capability.results.reduce(
         (n, r) => n + (r.prompt.length + (r.answer || '').length) / 3, 0
       ));

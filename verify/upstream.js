@@ -95,6 +95,11 @@ export async function callJson(opts) {
     const headers = headersToObject(res.headers);
     let json = null;
     try { json = JSON.parse(text); } catch { /* 非 JSON 响应 */ }
+
+    // finish_reason 必须带出来：能力题也能被 max_tokens 截断，
+    // 不记录的话页面上只会看到「内容不全」，查不出是配额问题。
+    const choice = json && Array.isArray(json.choices) ? json.choices[0] : null;
+
     return {
       ok: res.ok,
       status: res.status,
@@ -102,6 +107,8 @@ export async function callJson(opts) {
       headers,
       json,
       text,
+      finishReason: choice && choice.finish_reason ? String(choice.finish_reason) : null,
+      usage: (json && json.usage) || null,
       elapsed,
       error: res.ok ? null : errorText(res.status, text)
     };

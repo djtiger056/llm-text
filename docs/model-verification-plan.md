@@ -514,3 +514,38 @@ SVG 提取容错、结构判分边界、题库装配比例）。总数 135 → 1
 **测试**：153 项全过。新增/改写：糖果题只出一道且答案 21、29 必须判错、鹈鹕题面逐字比对、
 manual 不产生布尔结论、能力汇总排除 manual、报告 iframe 沙箱与转义。
 mock 端到端：quick 勾两项 9 请求，糖果 1/1、鹈鹕 manual=true、报告 iframe 正常渲染出图。
+
+### P8：鹈鹕输出被截断（2026-11-09）
+
+**现场**：`gemini-3.8-flash` 跑「鹈鹕骑车」，报告里只有一辆自行车，没有鹈鹕。
+用户贴出来的回答停在 CSS 的 `svg { width: 100%; h`，看着像模型只写了样式。
+
+**排查**：把 `results[].html` 导出来看，完整输出 8008 字符，最后一行是
+`<path id="tail-feathers" d="M 350 250 C 330 260, 315 240, 345 230 C 330 230, 325 215, 360 215 Z`
+—— 停在尾羽的 path 中间，`</svg>`、`</html>` 都没有。渲染出来自然只剩前面画好的车架和轮子。
+
+**根因**：thinking 配置是 `enabled:false`，但模型自己产生了 **4576 个 reasoning token**，
+`completion_tokens=8188`，几乎打满 8192 的 `max_tokens`。正文只剩 ~3600 token 可用。
+
+还有两个把问题藏起来的次因：
+
+1. `callJson()` **从来没解析 `finish_reason`**（只有 `callStream` 有），
+   所以能力题的 `finishReason` 永远是 null，「输出完整性」维度也一直是 0%。
+2. 明细里的「模型回答」只保留前 1200 字，恰好全是 CSS，看起来像模型没画。
+
+**修复**：
+
+- `callJson()` 返回 `finishReason` 与 `usage`，截断从此可见；
+- 新增 `looksTruncated()`：`finish_reason=length`，或有 `<html>/<svg>` 开标签却没闭合，都算截断；
+- 可视化题 `retryOnTruncate: true`：截断就把 `max_tokens` 翻倍重试一次（8192 → 16384，上限 24576）；
+  仍不够才标 `truncated`，并记录 `attempts` / 最后一次 `maxTokens`；
+- 新增 `extractHtmlDocument()`：剥掉「这是用 SVG 制作的动画……」这类前置说明与 ```html 围栏，
+  iframe 只跑文档本体；
+- 页面与报告：结果列显示「截断」，「输出完整性」写明「已尝试 N 次（最后一次 max_tokens=X），
+  不是模型画错」；「模型回答」超过 1200 字时标「预览，仅前 1200 字」；
+- 请求数按实际调用计（重试要算钱），不再按题数。
+
+**验证**：`tests/verify-capability.test.mjs` 三项（截断→重试拿到完整 HTML / 重试后仍截断要标记 /
+前置说明与围栏不进 iframe），上游测试补 `finishReason`。总数 153 → 158。
+mock 端到端：8192 截断 → 16384 完整，`attempts=2`、`htmlLen=991`、`requests=9`；
+强制始终截断时 `truncated=true`、标签显示「截断」、提示「已尝试 2 次（max_tokens=16384）」。

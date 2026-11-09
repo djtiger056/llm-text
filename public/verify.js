@@ -542,8 +542,9 @@
 
     results.forEach(function (r, i) {
       var manual = !!r.manual;
-      var tone = manual ? 'info' : (r.pass ? 'ok' : (r.partial ? 'warn' : 'bad'));
-      var flag = manual ? '人工审核' : (r.pass ? '通过' : (r.partial ? '部分' : '未过'));
+      var truncated = !!r.truncated;
+      var tone = truncated ? 'warn' : (manual ? 'info' : (r.pass ? 'ok' : (r.partial ? 'warn' : 'bad')));
+      var flag = truncated ? '截断' : (manual ? '人工审核' : (r.pass ? '通过' : (r.partial ? '部分' : '未过')));
 
       var item = document.createElement('div');
       // 可视化题默认展开：图本身就是结论，折叠起来等于没展示
@@ -580,7 +581,16 @@
         }
       }
 
-      html += '<div class="cap-block-label">模型回答</div><pre class="cap-pre">' + esc(r.answer || '（空）') + '</pre>';
+      if (truncated) {
+        html += '<div class="cap-block-label">输出完整性</div>' +
+          '<pre class="cap-pre err">输出被截断，渲染不完整 —— 已尝试 ' + (r.attempts || 1) +
+          ' 次（最后一次 max_tokens=' + (r.maxTokens || '?') +
+          '）。通常是上游限制输出长度或思考吃了配额，不是模型画错。</pre>';
+      }
+
+      html += '<div class="cap-block-label">模型回答' +
+        ((r.answer || '').length >= 1200 ? '（预览，仅前 1200 字）' : '') + '</div>' +
+        '<pre class="cap-pre">' + esc(r.answer || '（空）') + '</pre>';
       if (r.error) {
         html += '<div class="cap-block-label">判分说明</div><pre class="cap-pre err">' + esc(r.error) + '</pre>';
       }
