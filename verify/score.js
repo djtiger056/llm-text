@@ -81,21 +81,51 @@ export function scoreVerification(input) {
   /* ---------- 能力 ---------- */
   const total = cap.summary ? cap.summary.total : 0;
   const passed = cap.summary ? cap.summary.passed : 0;
-  const passRate = cap.summary ? cap.summary.passRate : 0;
   const base = input && input.baseline && input.baseline.total > 0 ? input.baseline : null;
+
+  /*
+   * 专项题（糖果 / 鹈鹕）是可选加项：按题型从 byType 里单独取，
+   * 不掺进基线对比的通过率 —— 两次勾选不同、或基线采集时没勾，都会让对比失真。
+   */
+  const byType = cap.summary && cap.summary.byType ? cap.summary.byType : null;
+  const sumTypes = (types) => {
+    let p = 0;
+    let t = 0;
+    for (const k of types) {
+      const s = byType && byType[k];
+      if (!s) continue;
+      p += s.passed || 0;
+      t += s.total || 0;
+    }
+    return { passed: p, total: t };
+  };
+  const BASE_TYPES = ['math', 'instruction', 'code'];
+  const EXTRA_TYPES = ['reasoning', 'visual'];
+
+  // 老报告 / 手工构造的输入没有 byType，退回整体口径
+  const baseStats = byType ? sumTypes(BASE_TYPES) : { passed, total };
+  const extrasStats = byType && sumTypes(EXTRA_TYPES).total > 0 ? sumTypes(EXTRA_TYPES) : null;
+  const baseRate = baseStats.total ? baseStats.passed / baseStats.total : 0;
 
   let capVerdict = 'skipped';
   let capDetail = '未运行能力题';
   let capCompare = null;
 
-  if (total > 0) {
+  if (total > 0 && baseStats.total === 0) {
+    // 只勾了专项题、没跑基础题：能力维度留空，专项题单独成行
+    capDetail = '未运行基础题';
+  } else if (total > 0) {
+    const cmpBase = baseStats;
     if (base) {
-      const cmp = compareRates(passed, total, base.passed, base.total);
+      const cmp = compareRates(cmpBase.passed, cmpBase.total, base.passed, base.total);
       capCompare = {
         baselinePassed: base.passed,
         baselineTotal: base.total,
         baselinePassRate: cmp.baseline.p,
+        currentPassed: cmpBase.passed,
+        currentTotal: cmpBase.total,
         currentPassRate: cmp.current.p,
+        extrasOnly: extrasStats,
         delta: cmp.delta,
         significant: cmp.significant,
         baselineName: base.name || base.id,
@@ -106,18 +136,34 @@ export function scoreVerification(input) {
       else if (cmp.delta <= -0.15) { capVerdict = 'warn'; }
       else { capVerdict = 'pass'; }
 
-      capDetail = `当前 ${passed}/${total}（${(cmp.current.p * 100).toFixed(0)}%）` +
+      capDetail = `基础题 ${cmpBase.passed}/${cmpBase.total}（${(cmp.current.p * 100).toFixed(0)}%）` +
         ` vs 基线 ${base.passed}/${base.total}（${(cmp.baseline.p * 100).toFixed(0)}%）` +
         `，${deltaPct >= 0 ? '+' : ''}${deltaPct} 个百分点` +
-        (cmp.significant ? '，统计显著' : '');
+        (cmp.significant ? '，统计显著' : '') +
+        (extrasStats ? `；另有专项题 ${extrasStats.passed}/${extrasStats.total}（不计入对比）` : '');
     } else {
-      if (passRate >= 0.75) { capVerdict = 'pass'; }
-      else if (passRate >= 0.5) { capVerdict = 'warn'; }
+      if (baseRate >= 0.75) { capVerdict = 'pass'; }
+      else if (baseRate >= 0.5) { capVerdict = 'warn'; }
       else { capVerdict = 'fail'; }
-      capDetail = `通过 ${passed}/${total}（${(passRate * 100).toFixed(0)}%），无基线对照`;
+      capDetail = `基础题 ${cmpBase.passed}/${cmpBase.total}（${(baseRate * 100).toFixed(0)}%）` +
+        (extrasStats ? ` + 专项题 ${extrasStats.passed}/${extrasStats.total}` : '') +
+        '，无基线对照';
     }
   }
-  dimensions.push(dim('capability', '能力抽检', capVerdict, capDetail, passRate));
+  dimensions.push(dim('capability', '能力抽检', capVerdict, capDetail, baseRate));
+
+  // 专项题单独一行：只作证据，不参与结论推导（题量少、且可视化题偏主观）
+  if (extrasStats && extrasStats.total > 0) {
+    const er = extrasStats.passed / extrasStats.total;
+    const ev = er >= 0.66 ? 'pass' : (er > 0 ? 'warn' : 'fail');
+    dimensions.push(dim(
+      'extras',
+      '降智专项题',
+      ev,
+      `${extrasStats.passed}/${extrasStats.total} 通过（可选加项，供人工判断，不改结论）`,
+      er
+    ));
+  }
 
   /* ---------- 思考 ---------- */
   const th = cap.thinking || null;

@@ -31,6 +31,7 @@ function summaryOf(b) {
     declaredModel: b.declaredModel || b.model,
     seed: b.seed,
     capabilityCount: b.capabilityCount,
+    extras: b.extras || null,
     thinking: b.thinking || null,
     passed: cap ? cap.passed : null,
     total: cap ? cap.total : null,

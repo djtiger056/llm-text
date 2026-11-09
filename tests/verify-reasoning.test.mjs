@@ -152,19 +152,57 @@ test('鹈鹕题：SVG 提取容错（大小写、缺 xmlns、多段代码）', (
   assert.equal((withNs.match(/xmlns=/g) || []).length, 1);
 });
 
-test('题库装配：标准档 12 题含两道糖果 + 一道鹈鹕', () => {
-  const qs = generateQuestionSet(12, { seed: 2026 });
-  const byType = {};
-  for (const q of qs) byType[q.type] = (byType[q.type] || 0) + 1;
+test('鹈鹕题面：把判分项写成硬约束，避免白扣分', () => {
+  const [q] = generateVisualQuestions(1);
+  assert.match(q.prompt, /viewBox="0 0 800 600"/, 'viewBox 是判分项，必须写进题面');
+  assert.match(q.prompt, /不要 <html> 包裹/, '省 token，也避免半截 HTML 提取失败');
+  assert.match(q.prompt, /SMIL/, '必须限定动画方式，否则 JS 动画会被判成“没有动画”');
+  assert.match(q.prompt, /不要用 JavaScript/);
+  assert.match(q.prompt, /禁止把鹈鹕和自行车左右并排/, '这是降智的核心信号');
+  assert.match(q.prompt, /fill="#[0-9A-Fa-f]{6}"/, '指定背景色，深色页面里才看得见图');
+  assert.match(q.prompt, /车头朝[左右]/);
+});
 
-  assert.equal(qs.length, 12);
-  assert.equal(byType.reasoning, 2);
-  assert.equal(byType.visual, 1);
+test('鹈鹕题面：配色与朝向随轮次变化，避免被背题', () => {
+  const [a] = generateVisualQuestions(1, () => 0.01);
+  const [b] = generateVisualQuestions(1, () => 0.99);
+  assert.notEqual(a.prompt, b.prompt);
+  assert.notDeepEqual(a.scene, b.scene);
+});
+
+test('题库装配：专项题默认不跑，勾选后才追加', () => {
+  const plain = generateQuestionSet(12, { seed: 2026 });
+  assert.equal(plain.length, 12);
+  assert.equal(plain.filter(q => q.type === 'reasoning' || q.type === 'visual').length, 0);
+
+  const withCandy = generateQuestionSet(12, { seed: 2026, extras: { candy: true } });
+  assert.equal(withCandy.length, 14);
+  assert.equal(withCandy.filter(q => q.type === 'reasoning').length, 2);
+  assert.equal(withCandy.filter(q => q.type === 'visual').length, 0);
+
+  const withVisual = generateQuestionSet(12, { seed: 2026, extras: { visual: true } });
+  assert.equal(withVisual.length, 13);
+  assert.equal(withVisual.filter(q => q.type === 'visual').length, 1);
+});
+
+test('题库装配：勾选专项题不改变基础题的顺序（基线才能对齐）', () => {
+  const base = generateQuestionSet(12, { seed: 20260701 });
+  const all = generateQuestionSet(12, { seed: 20260701, extras: { candy: true, visual: true } });
+  assert.equal(all.length, 15);
+  // 前 12 题必须逐题同 id、同题面，专项题只能追加在末尾
+  for (let i = 0; i < base.length; i++) {
+    assert.equal(all[i].id, base[i].id);
+    assert.equal(all[i].prompt, base[i].prompt);
+  }
+  assert.deepEqual(all.slice(12).map(q => q.type), ['reasoning', 'reasoning', 'visual']);
   // 常规题不能被挤没
+  const byType = {};
+  for (const q of base) byType[q.type] = (byType[q.type] || 0) + 1;
   assert.ok(byType.math >= 1 && byType.code >= 1 && byType.instruction >= 1);
 });
 
-test('题库装配：题目少时不放昂贵专项题', () => {
+test('题库装配：题目少时默认仍不放专项题', () => {
   const small = generateQuestionSet(3, { seed: 1 });
+  assert.equal(small.length, 3);
   assert.equal(small.filter(q => q.type === 'reasoning' || q.type === 'visual').length, 0);
 });

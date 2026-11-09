@@ -18,7 +18,13 @@ import { runFingerprint } from './probes/fingerprint.js';
 import { runCapability } from './probes/capability.js';
 import { runContextProbe } from './probes/context.js';
 import { callJson } from './upstream.js';
-import { generateQuestionSet } from './datasets/index.js';
+import {
+  generateQuestionSet,
+  generateExtraQuestions,
+  normalizeExtras,
+  extraQuestionCount,
+  EXTRA_SUITES
+} from './datasets/index.js';
 import { summarizeFingerprint } from './stats.js';
 import { scoreVerification, VERDICTS } from './score.js';
 import { saveRun, listRuns } from './store.js';
@@ -101,6 +107,15 @@ export function verifyOptions() {
       estimateMs: t.estimateMs
     })),
     verdicts: VERDICTS,
+    // 专项题默认不跑，页面据此渲染勾选项（label / count / hint 都在服务端维护）
+    extras: Object.values(EXTRA_SUITES).map(e => ({
+      id: e.id,
+      label: e.label,
+      count: e.count,
+      tokens: e.tokens,
+      ms: e.ms,
+      hint: e.hint
+    })),
     bank: bankStatus(),
     disclaimer: '结果是指纹与行为证据，不是身份认证；单次不一致不等于服务商故意替换，请结合官方直连基线与多轮复测。'
   };
@@ -152,6 +167,41 @@ function clampInt(value, min, max, fallback) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+/** 基础题的题型 —— 专项题（reasoning / visual）不参与基线对比 */
+const BASE_QUESTION_TYPES = ['math', 'instruction', 'code'];
+
+/** 从 capability.summary.byType 里取出基础题部分的通过数 */
+function baseTypeStats(summary) {
+  const byType = (summary && summary.byType) || {};
+  let passed = 0;
+  let total = 0;
+  for (const t of BASE_QUESTION_TYPES) {
+    const s = byType[t];
+    if (!s) continue;
+    passed += s.passed || 0;
+    total += s.total || 0;
+  }
+  return { passed, total };
+}
+
+/** 基线摘要：只保留基础题口径，专项题勾选不同也不会污染对比 */
+function baselineBrief(full) {
+  const s = full && full.capability && full.capability.summary;
+  if (!s) return null;
+  const base = baseTypeStats(s);
+  const hasBase = base.total > 0;
+  return {
+    id: full.id,
+    name: full.name,
+    seed: full.seed,
+    capabilityCount: full.capabilityCount,
+    passed: hasBase ? base.passed : s.passed,
+    total: hasBase ? base.total : s.total,
+    extras: full.extras || null,
+    declaredModel: full.declaredModel || full.model
+  };
 }
 
 function baseCtx(p, endpoint, signal) {
@@ -219,8 +269,13 @@ export async function runVerification(params, { onEvent, signal } = {}) {
   }
 
   const baseTier = TIERS[p.tier] || TIERS.standard;
+  // 专项题（糖果 / 鹈鹕）默认不跑，只有显式勾选才追加，且追加在基础题之后
+  const extras = normalizeExtras(p.extras);
+  const extraQuestions = extraQuestionCount(extras);
   const tier = {
     ...baseTier,
+    extras,
+    extraQuestions,
     fingerprintRounds: clampInt(p.fingerprintRounds, 1, 10, baseTier.fingerprintRounds),
     capabilityCount: clampInt(p.capabilityCount, 0, 60, baseTier.capabilityCount),
     contextProbe: p.contextProbe === true || (p.contextProbe !== false && baseTier.contextProbe === true),
@@ -238,21 +293,14 @@ export async function runVerification(params, { onEvent, signal } = {}) {
   try {
     if (p.baselineId) {
       const full = await getBaseline(p.baselineId);
-      if (full) {
-        baseline = {
-          id: full.id,
-          name: full.name,
-          seed: full.seed,
-          capabilityCount: full.capabilityCount,
-          passed: full.capability && full.capability.summary ? full.capability.summary.passed : null,
-          total: full.capability && full.capability.summary ? full.capability.summary.total : null,
-          declaredModel: full.declaredModel || full.model
-        };
-      }
+      baseline = full ? baselineBrief(full) : null;
     } else if (p.useBaseline !== false) {
       const list = await listBaselines();
       const picked = pickBaseline(list, { model: declaredModel, host });
-      if (picked && picked.total > 0) baseline = picked;
+      if (picked && picked.total > 0) {
+        const full = await getBaseline(picked.id);
+        baseline = full ? baselineBrief(full) : null;
+      }
     }
   } catch { /* 基线读取失败不阻断检测 */ }
 
@@ -262,16 +310,44 @@ export async function runVerification(params, { onEvent, signal } = {}) {
   }
 
   /* ---------- 请求预算 ---------- */
-  const extraRequests = (tier.contextProbe ? tier.contextSizes.length : 0) + tier.decoys;
-  const wantedRequests = 4 + tier.fingerprintRounds * 3 + tier.capabilityCount + extraRequests;
+  const probeRequests = (tier.contextProbe ? tier.contextSizes.length : 0) + tier.decoys;
+  const wantedRequests = 4 + tier.fingerprintRounds * 3
+    + tier.capabilityCount + tier.extraQuestions + probeRequests;
   const maxRequests = Math.max(4, Math.min(90, Number(p.maxRequests) || wantedRequests));
-  const roomForCapability = Math.max(0, maxRequests - 4 - tier.fingerprintRounds * 3 - extraRequests);
-  if (tier.capabilityCount > roomForCapability) tier.capabilityCount = roomForCapability;
+  const roomForCapability = Math.max(
+    0,
+    maxRequests - 4 - tier.fingerprintRounds * 3 - probeRequests
+  );
 
-  tier.estimateRequests = 4 + tier.fingerprintRounds * 3 + tier.capabilityCount + extraRequests;
+  /*
+   * 预算不够时先砍专项题（可选项），再砍基础题 —— 基础题的数量与顺序牵连基线对齐，
+   * 被截断会让逐题对比失效。
+   */
+  let basePlanned = Math.min(tier.capabilityCount, roomForCapability);
+  let extraPlanned = Math.min(tier.extraQuestions, Math.max(0, roomForCapability - basePlanned));
+  tier.capabilityCount = basePlanned;
+  tier.extraCount = extraPlanned;
+
+  const extraTokenUnit = extraPlanned > 0 && tier.extraQuestions > 0
+    ? Object.keys(EXTRA_SUITES).reduce(
+      (n, id) => n + (extras[id] ? EXTRA_SUITES[id].tokens : 0),
+      0
+    ) * (extraPlanned / tier.extraQuestions)
+    : 0;
+  const extraMsUnit = extraPlanned > 0 && tier.extraQuestions > 0
+    ? Object.keys(EXTRA_SUITES).reduce(
+      (n, id) => n + (extras[id] ? EXTRA_SUITES[id].ms : 0),
+      0
+    ) * (extraPlanned / tier.extraQuestions)
+    : 0;
+
+  tier.estimateRequests = 4 + tier.fingerprintRounds * 3
+    + tier.capabilityCount + tier.extraCount + probeRequests;
   tier.estimateTokens = 400 + tier.fingerprintRounds * 3200 + tier.capabilityCount * 900
+    + Math.round(extraTokenUnit)
     + (tier.contextProbe ? tier.contextSizes.reduce((n, c) => n + Math.round(c * 1.4), 0) : 0);
   tier.estimateMs = 20000 + tier.fingerprintRounds * 45000 + tier.capabilityCount * 8000
+    + Math.round(extraMsUnit)
     + (tier.contextProbe ? 60000 : 0);
 
   const runId = randomUUID();
@@ -307,6 +383,14 @@ export async function runVerification(params, { onEvent, signal } = {}) {
       passed: baseline.passed,
       total: baseline.total
     } : null,
+    capabilityPlan: {
+      base: tier.capabilityCount,
+      extras: Object.keys(EXTRA_SUITES)
+        .filter(id => tier.extras[id])
+        .map(id => EXTRA_SUITES[id].label),
+      extrasPlanned: tier.extraCount,
+      total: tier.capabilityCount + tier.extraCount
+    },
     contextProbe: tier.contextProbe ? tier.contextSizes : [],
     bank: bankStatus(),
     maxRequests,
@@ -368,15 +452,19 @@ export async function runVerification(params, { onEvent, signal } = {}) {
     }
 
     /* L2 能力 */
-    if (tier.capabilityCount > 0 && (!signal || !signal.aborted)) {
-      let questions;
+    if ((tier.capabilityCount > 0 || tier.extraCount > 0) && (!signal || !signal.aborted)) {
+      let questions = [];
       if (baseline && baseline.seed && baseline.capabilityCount) {
         questionSeed = baseline.seed;
-        // 用基线题数生成整套，再取前 N 题，保证与基线逐题对齐
+        // 只取基础题：用基线的 seed + 题数生成，保证与基线逐题对齐
         questions = generateQuestionSet(baseline.capabilityCount, { seed: questionSeed })
           .slice(0, tier.capabilityCount);
-      } else {
+      } else if (tier.capabilityCount > 0) {
         questions = generateQuestionSet(tier.capabilityCount, { seed: questionSeed });
+      }
+      // 专项题追加在末尾，顺序与基线无关，不影响基础题对齐
+      if (tier.extraCount > 0) {
+        questions = questions.concat(generateExtraQuestions(tier.extras, questionSeed));
       }
 
       let index = 0;
@@ -577,7 +665,10 @@ export async function runBaseline(params, { onEvent, signal } = {}) {
   const seed = String(p.seed || Date.now()).replace(/[^0-9]/g, '').slice(0, 10) || String(Date.now());
   const declaredModel = String(p.declaredModel || p.model).trim();
   const ctx = baseCtx(p, endpoint, signal);
-  const questions = generateQuestionSet(count, { seed });
+  // 专项题跟随页面勾选一起采集；不勾就不跑，基线记录里也标注清楚
+  const extras = normalizeExtras(p.extras);
+  const extraCount = extraQuestionCount(extras);
+  const questions = generateQuestionSet(count, { seed, extras });
   const runId = randomUUID();
   const startedAt = Date.now();
   const emit = (obj) => {
@@ -593,7 +684,18 @@ export async function runBaseline(params, { onEvent, signal } = {}) {
     model: p.model,
     declaredModel,
     seed,
-    estimate: { requests: count, tokens: count * 900, ms: count * 8000 }
+    extras,
+    estimate: {
+      requests: count + extraCount,
+      tokens: count * 900 + Object.keys(EXTRA_SUITES).reduce(
+        (n, id) => n + (extras[id] ? EXTRA_SUITES[id].tokens : 0),
+        0
+      ),
+      ms: count * 8000 + Object.keys(EXTRA_SUITES).reduce(
+        (n, id) => n + (extras[id] ? EXTRA_SUITES[id].ms : 0),
+        0
+      )
+    }
   });
 
   try {
@@ -630,6 +732,7 @@ export async function runBaseline(params, { onEvent, signal } = {}) {
       apiKeyTail: tailOf(p.apiKey),
       seed,
       capabilityCount: count,
+      extras,
       thinking: ctx.thinking,
       capability,
       fingerprint: null

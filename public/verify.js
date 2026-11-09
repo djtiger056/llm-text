@@ -13,7 +13,8 @@
     mode: 'verify',          // verify | baseline
     controller: null,
     runId: null,
-    lastReport: null
+    lastReport: null,
+    extras: {}               // 降智专项题勾选状态，默认全关
   };
 
   function esc(value) {
@@ -124,6 +125,72 @@
     Array.prototype.forEach.call(document.querySelectorAll('.tier'), function (el) {
       el.classList.toggle('active', hit && el.dataset.tier === hit.id);
     });
+  }
+
+  /* ---------- 降智专项题（默认不跑，勾选才追加） ---------- */
+  function extrasPayload() {
+    var out = {};
+    ((state.options && state.options.extras) || []).forEach(function (e) {
+      out[e.id] = !!state.extras[e.id];
+    });
+    return out;
+  }
+
+  function extrasCount() {
+    return ((state.options && state.options.extras) || []).reduce(function (n, e) {
+      return n + (state.extras[e.id] ? e.count : 0);
+    }, 0);
+  }
+
+  function saveExtras() {
+    try { localStorage.setItem('verify.extras', JSON.stringify(state.extras)); } catch (e) { /* 忽略 */ }
+  }
+
+  function updateExtraHint() {
+    var el = $('extraHint');
+    if (!el) return;
+    var picked = ((state.options && state.options.extras) || []).filter(function (e) {
+      return state.extras[e.id];
+    });
+    if (!picked.length) {
+      el.textContent = '默认不跑：日常抽查用常规题就够。勾选后追加在能力题之后，不参与基线对比。';
+      return;
+    }
+    var count = picked.reduce(function (n, e) { return n + e.count; }, 0);
+    var tokens = picked.reduce(function (n, e) { return n + (e.tokens || 0); }, 0);
+    el.textContent = '已选 ' + picked.map(function (e) {
+      return e.label + '（' + e.count + ' 道）';
+    }).join('、') + '：约 +' + count + ' 请求 / ' +
+      (tokens >= 1000 ? Math.round(tokens / 1000) + 'k' : tokens) +
+      ' tokens，不计入基线对比。';
+  }
+
+  function renderExtras(list) {
+    var box = $('extraRow');
+    if (!box) return;
+    box.innerHTML = '';
+    (list || []).forEach(function (e) {
+      var label = document.createElement('label');
+      label.className = 'switch';
+      label.title = e.hint || '';
+
+      var input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = !!state.extras[e.id];
+      input.addEventListener('change', function () {
+        state.extras[e.id] = input.checked;
+        saveExtras();
+        updateExtraHint();
+      });
+
+      var text = document.createElement('span');
+      text.textContent = e.label + '（' + e.count + ' 道）';
+
+      label.appendChild(input);
+      label.appendChild(text);
+      box.appendChild(label);
+    });
+    updateExtraHint();
   }
 
   /* ---------- 参考库 ---------- */
@@ -259,7 +326,11 @@
       return;
     }
     var count = Math.max(6, Math.min(24, Number($('capCount').value) || 12));
-    if (!window.confirm('会用当前渠道跑 ' + count + ' 道题采集基线，消耗你自己的额度。确认继续？')) return;
+    var extraN = extrasCount();
+    var msg = '会用当前渠道跑 ' + count + ' 道基础题'
+      + (extraN > 0 ? ' + ' + extraN + ' 道专项题' : '')
+      + '采集基线，消耗你自己的额度。确认继续？';
+    if (!window.confirm(msg)) return;
 
     state.controller = new AbortController();
     setBusy(true, 'baseline');
@@ -275,6 +346,7 @@
         declaredModel: $('declaredModel').value.trim() || cfg.model,
         name: $('baselineName').value.trim(),
         capabilityCount: count,
+        extras: extrasPayload(),
         thinking: cfg.thinking,
         timeoutMs: Number($('timeoutSec').value) * 1000
       }, handleBaselineEvent);
@@ -594,6 +666,7 @@
         fingerprintRounds: Number($('fpRounds').value),
         capabilityCount: Number($('capCount').value),
         contextProbe: $('contextProbe').checked,
+        extras: extrasPayload(),
         baselineId: baselineId || undefined
       }, handleEvent);
     } catch (err) {
@@ -815,6 +888,7 @@
       .then(function (data) {
         state.options = data;
         renderTiers(data.tiers);
+        renderExtras(data.extras);
         renderBank(data.bank);
         setTier(state.tier);
         setTimeout(function () {
@@ -835,6 +909,10 @@
         var saved = null;
         try { saved = localStorage.getItem('verify.tier'); } catch (e) { /* 忽略 */ }
         if (saved === 'quick' || saved === 'standard' || saved === 'deep') state.tier = saved;
+        try {
+          var ex = JSON.parse(localStorage.getItem('verify.extras') || '{}');
+          state.extras = ex && typeof ex === 'object' ? ex : {};
+        } catch (e) { state.extras = {}; }
       }
     });
 

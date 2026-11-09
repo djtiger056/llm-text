@@ -143,6 +143,61 @@ test('结论：有基线但差距不大 → 一致', () => {
   assert.ok(r.capabilityCompare.delta > -0.15);
 });
 
+test('专项题不计入基线对比：基础题持平但专项题全错，结论仍是一致', () => {
+  const input = baseInput();
+  // 15 题 = 12 道基础 + 3 道专项；基础题 10/12 与基线持平，专项 0/3
+  input.capability.summary = {
+    total: 15,
+    passed: 10,
+    passRate: 10 / 15,
+    byType: {
+      math: { total: 6, passed: 5, score: 5 },
+      instruction: { total: 3, passed: 3, score: 3 },
+      code: { total: 3, passed: 2, score: 2 },
+      reasoning: { total: 2, passed: 0, score: 0 },
+      visual: { total: 1, passed: 0, score: 0 }
+    }
+  };
+  input.baseline = { id: 'bl-1', name: '官方直连', declaredModel: 'claude-opus-4.8', passed: 10, total: 12 };
+
+  const r = scoreVerification(input);
+  const cap = r.dimensions.find(d => d.id === 'capability');
+  const extras = r.dimensions.find(d => d.id === 'extras');
+
+  assert.equal(r.verdict, 'consistent', '专项题不参与结论推导');
+  assert.equal(Math.round(r.capabilityCompare.delta), 0, '对比只用基础题');
+  assert.match(cap.detail, /基础题 10\/12/);
+  assert.match(cap.detail, /专项题 0\/3/);
+  assert.equal(extras.verdict, 'fail', '专项题自己单独标红，供人工判断');
+  assert.equal(extras.detail.includes('不改结论'), true);
+});
+
+test('只勾专项题、不跑基础题时，专项题仍然单独归类', () => {
+  const input = baseInput();
+  input.capability.summary = {
+    total: 3,
+    passed: 1,
+    passRate: 1 / 3,
+    byType: {
+      reasoning: { total: 2, passed: 0, score: 0 },
+      visual: { total: 1, passed: 1, score: 1 }
+    }
+  };
+  const r = scoreVerification(input);
+  const cap = r.dimensions.find(d => d.id === 'capability');
+  const extras = r.dimensions.find(d => d.id === 'extras');
+  // 没跑基础题：能力维度不应把专项题算成基础题
+  assert.equal(cap.verdict, 'skipped');
+  assert.match(cap.detail, /未运行基础题/);
+  assert.equal(extras.verdict, 'warn');
+  assert.match(extras.detail, /1\/3/);
+});
+
+test('没有勾选专项题时不出现「降智专项题」维度', () => {
+  const r = scoreVerification(baseInput());
+  assert.equal(r.dimensions.some(d => d.id === 'extras'), false);
+});
+
 test('结论：上下文 24K 被上游拒绝 → 疑似降级', () => {
   const input = baseInput();
   input.context = {
