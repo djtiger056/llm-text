@@ -19,6 +19,13 @@ function finiteOrZero(value) {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+function rateOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(Math.max(n, 0), 1);
+}
+
 function legacyKeyOf(record) {
   return [record.ts, record.model, record.ttft, record.totalTime].join('|');
 }
@@ -120,9 +127,26 @@ export class SpeedHistoryStore {
       ttft: finiteOrNull(raw.ttft),
       totalTime: finiteOrNull(raw.totalTime),
       tps: finiteOrNull(raw.tps),
+      // 速度可信度：null 表示旧记录（当时没有这套判定），前端按「可信」处理
+      tpsReliable: raw.tpsReliable === true ? true : raw.tpsReliable === false ? false : null,
+      tpsRaw: finiteOrNull(raw.tpsRaw),
+      tpsBasis: raw.tpsBasis === 'measured' || raw.tpsBasis === 'floor' ? raw.tpsBasis : null,
+      tpsReason: str(raw.tpsReason, 200),
+      deliveryMode: /^(stream|burst|single|none)$/.test(String(raw.deliveryMode || ''))
+        ? raw.deliveryMode
+        : '',
+      streamWindow: finiteOrNull(raw.streamWindow),
+      outputChunks: finiteOrZero(raw.outputChunks),
+      reasoningHidden: !!raw.reasoningHidden,
       tokens: finiteOrZero(raw.tokens),
       inputTokens: finiteOrZero(raw.inputTokens),
       reasoningTokens: finiteOrZero(raw.reasoningTokens),
+      cacheReported: !!raw.cacheReported,
+      cachedTokens: finiteOrZero(raw.cachedTokens),
+      cacheMissTokens: finiteOrZero(raw.cacheMissTokens),
+      cacheWriteTokens: finiteOrZero(raw.cacheWriteTokens),
+      cacheHitRate: rateOrNull(raw.cacheHitRate),
+      prefixTokens: finiteOrZero(raw.prefixTokens),
       estimated: !!raw.estimated
     };
   }
@@ -139,9 +163,23 @@ export class SpeedHistoryStore {
       ttft: m.ttft,
       totalTime: m.totalTime,
       tps: m.tokensPerSecond,
+      tpsReliable: m.tpsReliable,
+      tpsRaw: m.tokensPerSecondRaw,
+      tpsBasis: m.tpsBasis,
+      tpsReason: m.tpsReason,
+      deliveryMode: m.deliveryMode,
+      streamWindow: m.streamWindow,
+      outputChunks: m.contentChunks,
+      reasoningHidden: m.reasoningHidden,
       tokens: m.outputTokens,
       inputTokens: m.inputTokens,
       reasoningTokens: m.reasoningTokens,
+      cacheReported: m.cacheReported,
+      cachedTokens: m.cachedTokens,
+      cacheMissTokens: m.cacheMissTokens,
+      cacheWriteTokens: m.cacheWriteTokens,
+      cacheHitRate: m.cacheHitRate,
+      prefixTokens: m.prefixTokens,
       estimated: m.estimated
     });
   }

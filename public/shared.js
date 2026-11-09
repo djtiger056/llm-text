@@ -16,10 +16,14 @@
   var CHANNEL_KEY = 'llm-channels-v1';
   var LAST_KEY = 'llm-last-channel-v1';
 
-  // 逻辑字段名 -> DOM id 映射（两页字段命名不同）
+  // 逻辑字段名 -> DOM id 映射（各页字段命名不同）
   var FIELD_MAP = {
     index: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName', maxTokens: 'maxTokens', temperature: 'temperature', extra: 'testPrompt' },
-    chat: { url: 'url', apiKey: 'apiKey', model: 'model', maxTokens: 'maxTokens', temperature: 'temperature', extra: 'systemPrompt' }
+    chat: { url: 'url', apiKey: 'apiKey', model: 'model', maxTokens: 'maxTokens', temperature: 'temperature', extra: 'systemPrompt' },
+    // 工具调用探测页：不涉及测试 Prompt，extra 留空即可（保存渠道时写 ''）
+    tools: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName', maxTokens: 'maxTokens' },
+    // 模型验真页：只需要地址 / Key / 模型名
+    verify: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName' }
   };
 
   // 思考强度 -> 思考预算 tokens（用于 thinking_budget / budget_tokens）
@@ -76,6 +80,26 @@
       || /\.maas\.aliyuncs\.com$/.test(h);
   }
 
+  /**
+   * 取模型名的主版本号，用于替代写死的版本区间（glm-5.3 / kimi-k3 / gpt-6 这类）。
+   * 厂商发新版时 `>= N` 天然命中，不需要跟着改代码。
+   * ⚠️ 与 llm-endpoint.js 的 modelMajor 保持一致。
+   */
+  function modelMajor(model, prefix) {
+    var m = String(model || '').toLowerCase();
+    var hit = m.match(new RegExp('^' + prefix + '(\\d+)'));
+    return hit ? Number(hit[1]) : null;
+  }
+
+  /** 「始终思考」的模型（关闭思考会被上游拒绝，只能不下发）—— 判定偏保守，宁可少发参数 */
+  function isAlwaysThinkingModel(model) {
+    var glm = modelMajor(model, 'glm-');
+    if (glm != null && glm >= 5) return true;
+    var kimi = modelMajor(model, 'kimi-k');
+    if (kimi != null && kimi >= 3) return true;
+    return false;
+  }
+
   /** 厂商探测：地址优先，其次看模型名（中转站地址也能猜对大半场景） */
   function detectThinkingProvider(url, model) {
     var host = '';
@@ -91,7 +115,7 @@
     if (/^deepseek/.test(m)) return 'deepseek';
     if (/^claude/.test(m)) return 'anthropic';
     if (/^(gpt-|chatgpt|codex|o[1-9](-|$))/.test(m)) return 'openai';
-    if (/^(glm|doubao|kimi-k[3-9])/.test(m)) return 'thinking';
+    if (/^(glm|doubao|kimi)/.test(m)) return 'thinking';
     return 'generic';
   }
 
@@ -116,8 +140,7 @@
         return {};
 
       case 'aliyun': {
-        var alwaysThinking = /^glm-5\.[3-9]|^kimi-k3/.test(m);
-        if (!enabled) return alwaysThinking ? {} : { enable_thinking: false };
+        if (!enabled) return isAlwaysThinkingModel(m) ? {} : { enable_thinking: false };
         return { enable_thinking: true, thinking_budget: budget };
       }
 

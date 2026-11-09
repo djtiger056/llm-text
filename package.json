@@ -10,6 +10,7 @@
     "vad": "python -m vad_service.sidecar --port 3221"
   },
   "dependencies": {
-    "express": "^4.21.0"
+    "express": "^4.21.0",
+    "lmfpd-sdk": "0.2.0"
   }
 }

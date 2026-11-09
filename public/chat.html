@@ -887,6 +887,8 @@
         <a href="/tts.html">🎙 语音合成</a>
         <a href="/pipeline.html">🔗 链路联调</a>
         <a href="/voice.html">🎧 语音对话</a>
+        <a href="/tools.html">🧰 工具调用</a>
+        <a href="/verify.html">🔍 模型验真</a>
       </nav>
 
       <div class="card">
@@ -1004,8 +1006,19 @@
     }
 
     let conversation = [];
+    let conversationId = '';
     let abortController = null;
     let chatConfigConfirmed = false;
+
+    function ensureConversationId() {
+      if (!conversationId) {
+        const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+          ? crypto.randomUUID()
+          : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+        conversationId = 'chat-' + rand;
+      }
+      return conversationId;
+    }
 
     // ========== 本地持久化 ==========
     const STORAGE_KEY = 'llm-chat-state-v1';
@@ -1022,7 +1035,8 @@
             systemPrompt: $('systemPrompt').value,
             thinking: LLMCommon.readThinking()
           },
-          conversation
+          conversation,
+          conversationId: ensureConversationId()
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       } catch (e) {
@@ -1045,8 +1059,8 @@
         const raw = localStorage.getItem(STORAGE_KEY);
         if (!raw) return;
         const state = JSON.parse(raw);
+        const c = state.config || {};
         if (state.config) {
-          const c = state.config;
           if (c.url) $('url').value = c.url;
           if (c.apiKey) $('apiKey').value = c.apiKey;
           if (c.model) $('model').value = c.model;
@@ -1055,6 +1069,8 @@
           if (c.systemPrompt) $('systemPrompt').value = c.systemPrompt;
         }
         if (c.thinking) LLMCommon.applyThinking(c.thinking);
+        if (state.conversationId) conversationId = String(state.conversationId);
+        ensureConversationId();
         if (Array.isArray(state.conversation) && state.conversation.length) {
           conversation = state.conversation.filter(m => m.role === 'user' || m.role === 'assistant');
           messagesEl.innerHTML = '';
@@ -1260,6 +1276,23 @@
       return 'perf-bad';
     }
 
+    /** 速度展示值：不可信时只给保守下限（≥），不摆假高分 */
+    function tpsDisplay(m) {
+      const v = m && m.tokensPerSecond;
+      if (!v) return '-';
+      return (m.tpsBasis === 'floor' ? '≥' : '') + v;
+    }
+    function tpsClass(m) {
+      if (!m) return '';
+      return m.tpsReliable === false ? 'perf-bad' : speedClass(m.tokensPerSecond);
+    }
+    function tpsTip(m) {
+      if (!m) return '';
+      if (m.tpsReliable === false && m.tpsReason) return m.tpsReason;
+      if (m.tpsNote) return m.tpsNote;
+      return '输出 token 数 ÷（总耗时 − 首字延迟）';
+    }
+
     function cell(value, unit, label, cls, tip) {
       return `<div class="perf-cell"${tip ? ` title="${escapeHtml(tip)}"` : ''}>
         <div class="v ${cls || ''}">${value}${unit ? `<span class="u">${unit}</span>` : ''}</div>
@@ -1286,16 +1319,26 @@
       const headline = headlineOf(m);
 
       const cells = [];
+      const cacheReported = m.cacheReported === true;
+      const cacheRate = typeof m.cacheHitRate === 'number' ? Math.round(m.cacheHitRate * 1000) / 10 : null;
+      const cacheValue = cacheReported ? (cacheRate == null ? '-' : cacheRate + '%') : '未上报';
+      const cacheCls = cacheReported ? (m.cachedTokens > 0 ? 'perf-good' : 'perf-warn') : '';
+      const prefixTokens = Number.isFinite(Number(m.prefixTokens)) ? Number(m.prefixTokens) : 0;
+      const cacheMin = Number.isFinite(Number(m.cacheMinPrefixTokens)) ? Number(m.cacheMinPrefixTokens) : 1024;
+      const belowCacheThreshold = prefixTokens > 0 && prefixTokens < cacheMin;
       cells.push(cell(ms(headline), 'ms',
         isThinking ? '首字延迟(正文)' : '首字延迟 (TTFT)',
         latencyClass(headline, 500, 1500),
         '从发出请求到收到第一个正文字符的时间'));
       cells.push(cell(ms(m.totalTime), 'ms', '完整耗时', '', '从发出请求到流结束的总耗时'));
-      cells.push(cell(m.tokensPerSecond || '-', 't/s', '输出速度', speedClass(m.tokensPerSecond),
-        '输出 token 数 ÷（总耗时 − 首字延迟）'));
+      cells.push(cell(tpsDisplay(m), 't/s', '输出速度', tpsClass(m), tpsTip(m)));
       cells.push(cell(m.outputTokens || '-', '', '输出 Tokens',
         '', m.estimated ? '上游未返回 usage，此值按字符数估算' : '来自上游 usage 字段'));
       cells.push(cell(m.inputTokens || '-', '', '输入 Tokens', '', '来自上游 usage 字段'));
+      cells.push(cell(cacheValue, '', '缓存命中', cacheCls,
+        cacheReported
+          ? `命中 ${m.cachedTokens || 0} tok / 输入 ${m.inputTokens || 0} tok；前缀约 ${prefixTokens} tok（阈值约 ${cacheMin} tok）`
+          : '上游未返回缓存字段：中转站可能没透传 prompt_cache_hit_tokens / cached_tokens'));
       cells.push(cell(m.chunkCount || '-', '', '内容 Chunks', '', '本次返回的增量内容块数量'));
 
       if (isThinking) {
@@ -1314,9 +1357,15 @@
       // 折叠态的摘要行
       refs.quick.innerHTML =
         `<span>首字 <b>${ms(headline)}ms</b></span>` +
-        `<span>速度 <b>${m.tokensPerSecond || '-'} t/s</b></span>` +
+        `<span${m.tpsReliable === false ? ` title="${escapeHtml(m.tpsReason || '速度不可信')}"` : ''}>速度 <b>${tpsDisplay(m)} t/s</b>${m.tpsReliable === false ? ' ⚠' : ''}</span>` +
         `<span>耗时 <b>${(m.totalTime / 1000).toFixed(2)}s</b></span>` +
         `<span>Tokens <b>${m.outputTokens || '-'}</b></span>` +
+        (cacheReported
+          ? `<span>缓存 <b>${m.cachedTokens || 0}</b>${cacheRate == null ? '' : ` (${cacheRate}%)`}</span>`
+          : '<span style="color:var(--warning)">缓存未上报</span>') +
+        (cacheReported && !m.cachedTokens && belowCacheThreshold
+          ? `<span style="color:var(--warning)">前缀约 ${prefixTokens} tok &lt; ${cacheMin}</span>`
+          : '') +
         (m.estimated ? '<span style="color:var(--warning)">⚠ 估算值</span>' : '');
 
       refs.el.style.display = 'block';
@@ -1339,7 +1388,15 @@
       };
       const avgHeadline = avg(headlineOf);
       const avgTotal = avg(m => m.totalTime);
-      const avgSpeed = avg(m => m.tokensPerSecond);
+      // 平均速度只算可信轮次：整段返回那几轮会把均值抬到几百
+      const avgSpeed = (() => {
+        const vals = perfHistory
+          .filter(m => m.tpsReliable !== false)
+          .map(m => m.tokensPerSecond)
+          .filter(v => typeof v === 'number' && v > 0);
+        return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+      })();
+      const unreliableSpeedRounds = perfHistory.filter(m => m.tpsReliable === false).length;
       const avgOut = avg(m => m.outputTokens);
       const avgIn = avg(m => m.inputTokens);
       const avgFirstChunk = avg(m => m.firstChunk);
@@ -1347,14 +1404,29 @@
       const avgThinkTok = avg(m => m.reasoningTokens);
       const avgGap = avg(m => m.interChunkAvg);
       const avgJitter = avg(m => m.interChunkMax);
+      const cacheRounds = perfHistory.filter(m => m.cacheReported);
+      const cacheRateRounds = cacheRounds.filter(m => typeof m.cacheHitRate === 'number');
+      const avgCacheRate = cacheRateRounds.length
+        ? cacheRateRounds.reduce((sum, m) => sum + m.cacheHitRate, 0) / cacheRateRounds.length
+        : null;
+      const avgCached = cacheRounds.length
+        ? cacheRounds.reduce((sum, m) => sum + (Number(m.cachedTokens) || 0), 0) / cacheRounds.length
+        : null;
       const speedText = v => v == null ? '-' : Math.round(v * 10) / 10;
+      const pctText = v => v == null ? '-' : Math.round(v * 1000) / 10 + '%';
 
       const cells = [];
       cells.push(cell(ms(avgHeadline), 'ms', '平均首字延迟', latencyClass(avgHeadline, 500, 1500)));
       cells.push(cell(ms(avgTotal), 'ms', '平均完整耗时', ''));
-      cells.push(cell(speedText(avgSpeed), 't/s', '平均输出速度', speedClass(avgSpeed)));
+      cells.push(cell(speedText(avgSpeed), 't/s', '平均输出速度', speedClass(avgSpeed),
+        unreliableSpeedRounds ? `已排除 ${unreliableSpeedRounds} 轮不可信速度（整段返回 / 超常识上限）` : ''));
       cells.push(cell(ms(avgOut), '', '平均输出 Tokens', ''));
       if (avgIn != null) cells.push(cell(ms(avgIn), '', '平均输入 Tokens', ''));
+      if (avgCacheRate != null) {
+        cells.push(cell(pctText(avgCacheRate), '', '平均缓存命中',
+          avgCacheRate > 0 ? 'perf-good' : 'perf-warn'));
+        cells.push(cell(ms(avgCached), '', '平均命中 Tokens', ''));
+      }
       if (avgThink != null) cells.push(cell(ms(avgThink), 'ms', '平均思考耗时', latencyClass(avgThink, 2000, 8000)));
       if (avgThinkTok != null) cells.push(cell(ms(avgThinkTok), '', '平均思考 Tokens', ''));
       if (avgFirstChunk != null) cells.push(cell(ms(avgFirstChunk), 'ms', '平均首 Chunk', ''));
@@ -1366,11 +1438,26 @@
         `<span>平均首字 <b>${ms(avgHeadline)}ms</b></span>` +
         `<span>平均速度 <b>${speedText(avgSpeed)} t/s</b></span>` +
         `<span>平均耗时 <b>${ms(avgTotal)}ms</b></span>` +
-        `<span>平均输出 <b>${ms(avgOut)} tok</b></span>`;
+        `<span>平均输出 <b>${ms(avgOut)} tok</b></span>` +
+        (avgCacheRate == null ? '' : `<span>平均缓存 <b>${pctText(avgCacheRate)}</b></span>`);
 
       const est = perfHistory.filter(x => x.estimated).length;
+      const cacheZero = cacheRounds.filter(x => !x.cachedTokens).length;
+      const prefixRounds = perfHistory.filter(x => Number(x.prefixTokens) > 0);
+      const avgPrefix = prefixRounds.length
+        ? Math.round(prefixRounds.reduce((sum, x) => sum + Number(x.prefixTokens), 0) / prefixRounds.length)
+        : null;
+      const allCacheMiss = cacheZero === cacheRounds.length;
       perfFoot.innerHTML =
         `<span>本会话已测 <b style="color:var(--text-secondary)">${perfHistory.length}</b> 轮 · 均值随每轮实时累计</span>` +
+        (cacheRounds.length
+          ? `<span>缓存字段已上报 <b style="color:var(--text-secondary)">${cacheRounds.length}</b> 轮${cacheZero ? ` · ${cacheZero} 轮 0 命中` : ''}</span>`
+            + (allCacheMiss
+              ? (avgPrefix != null && avgPrefix < 1024
+                  ? `<span style="color:var(--warning)">均为 0 命中：前缀约 ${avgPrefix} tok，低于建议的 1024 tok（且需跨轮稳定）</span>`
+                  : '<span style="color:var(--warning)">均为 0 命中：前缀长度已够，检查中转站是否支持并透传缓存</span>')
+              : '')
+          : '<span style="color:var(--warning)">上游未透传缓存字段（部分中转站会丢弃 usage），无法判断是否命中</span>') +
         (est ? `<span style="color:var(--warning)">⚠ ${est} 轮上游未返回 usage，token 数为估算值</span>` : '');
 
       // 首次出现时自动展开，之后保持用户的折叠选择
@@ -1380,17 +1467,22 @@
     /** 流式过程中在该回复的折叠框里滚动显示实时估算（前端自测时间戳） */
     function startLiveMetrics(refs) {
       const t0 = performance.now();
+      const LIVE_MAX_TPS = 500;   // 超出就不显示，等最终统计判定
       let chars = 0;
+      let chunks = 0;
       let firstAt = null;
       liveTicker = setInterval(() => {
         const now = performance.now();
-        if (firstAt === null && chars > 0) firstAt = now;
         if (!refs || !refs.el) return;
         if (refs.el.dataset.finalized === '1') return; // 最终指标已渲染，不再覆盖
         let speed = null;
-        if (chars > 0 && firstAt) {
+        // 只有确实多块增量、且窗口够长时才估：单块整段返回会除出一个几千 t/s 的假值
+        if (chars > 0 && firstAt != null && chunks >= 2) {
           const sec = (now - firstAt) / 1000;
-          if (sec > 0.15) speed = (chars / 1.5) / sec;
+          if (sec > 0.3) {
+            const est = (chars / 1.5) / sec;
+            if (est <= LIVE_MAX_TPS) speed = est;
+          }
         }
         refs.el.style.display = 'block';
         refs.quick.innerHTML =
@@ -1404,7 +1496,11 @@
           cell(chars, '', '已收字符');
       }, 150);
       return {
-        addChars(n) { chars += n; },
+        addChars(n) {
+          if (firstAt === null) firstAt = performance.now();
+          chars += n;
+          chunks++;
+        },
         stop() { if (liveTicker) { clearInterval(liveTicker); liveTicker = null; } }
       };
     }
@@ -1462,7 +1558,7 @@
         const response = await fetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, apiKey, model, messages, maxTokens, temperature, thinking }),
+          body: JSON.stringify({ url, apiKey, model, messages, maxTokens, temperature, thinking, conversationId: ensureConversationId() }),
           signal: abortController.signal
         });
 
@@ -1525,9 +1621,9 @@
                   reasoningEl.open = false;
                   statusText.textContent = 'AI 正在输出...';
                 }
-              } else if (delta?.reasoning_content || delta?.reasoning) {
+              } else if (delta?.reasoning_content || delta?.reasoning || delta?.thinking) {
                 // 推理模型的思考内容：实时展示，便于对比不同思考强度
-                reasoningContent += delta.reasoning_content || delta.reasoning || '';
+                reasoningContent += delta.reasoning_content || delta.reasoning || delta.thinking || '';
                 updateReasoningBubble(reasoningEl, reasoningContent, true);
                 statusText.textContent = 'AI 正在思考...';
               }
@@ -1593,6 +1689,8 @@
     function clearConversation(confirmMsg) {
       if (conversation.length > 0 && !confirm(confirmMsg)) return;
       conversation = [];
+      conversationId = '';
+      ensureConversationId();
       messagesEl.innerHTML = EMPTY_STATE_HTML;
       saveState();
       userInput.focus();

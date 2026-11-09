@@ -75,6 +75,48 @@ test('record persists a sanitized record and reloads it', async () => {
   }
 });
 
+test('record persists prompt cache metrics', async () => {
+  const { dir, store } = await tempStore();
+  try {
+    const rec = await store.record({
+      model: 'deepseek-v4.1-flash-1017',
+      url: 'https://api.a6api.vip/v1/chat/completions',
+      metrics: {
+        ...METRICS,
+        cacheReported: true,
+        cachedTokens: 800,
+        cacheMissTokens: 224,
+        cacheWriteTokens: 0,
+        cacheHitRate: 800 / 1024,
+        prefixTokens: 1100
+      }
+    });
+    assert.equal(rec.cacheReported, true);
+    assert.equal(rec.cachedTokens, 800);
+    assert.equal(rec.cacheMissTokens, 224);
+    assert.equal(rec.cacheWriteTokens, 0);
+    assert.equal(rec.cacheHitRate, 800 / 1024);
+    assert.equal(rec.prefixTokens, 1100);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy records default cache metrics safely', async () => {
+  const { dir, store } = await tempStore();
+  try {
+    const rec = await store.record({ model: 'm1', url: 'https://x.test', metrics: METRICS });
+    assert.equal(rec.cacheReported, false);
+    assert.equal(rec.cachedTokens, 0);
+    assert.equal(rec.cacheMissTokens, 0);
+    assert.equal(rec.cacheWriteTokens, 0);
+    assert.equal(rec.cacheHitRate, null);
+    assert.equal(rec.prefixTokens, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('record generates a channel name from the URL when none is given', async () => {
   const { dir, store } = await tempStore();
   try {
@@ -98,6 +140,53 @@ test('record rejects a missing model', async () => {
       () => store.record({ url: 'https://x.test', metrics: METRICS }),
       /model/
     );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('record persists speed reliability fields', async () => {
+  const { dir, store } = await tempStore();
+  try {
+    const rec = await store.record({
+      model: 'deepseek-v4.1',
+      url: 'https://relay.example.com/v1',
+      metrics: {
+        ...METRICS,
+        tokensPerSecond: 129.03,
+        tokensPerSecondRaw: 4000,
+        tpsBasis: 'floor',
+        tpsReliable: false,
+        tpsReason: '内容整段一次性到达（单个 chunk）',
+        deliveryMode: 'single',
+        streamWindow: 0,
+        contentChunks: 1,
+        reasoningHidden: true
+      }
+    });
+    assert.equal(rec.tps, 129.03);
+    assert.equal(rec.tpsReliable, false);
+    assert.equal(rec.tpsRaw, 4000);
+    assert.equal(rec.tpsBasis, 'floor');
+    assert.equal(rec.deliveryMode, 'single');
+    assert.equal(rec.streamWindow, 0);
+    assert.equal(rec.outputChunks, 1);
+    assert.equal(rec.reasoningHidden, true);
+    assert.match(rec.tpsReason, /整段/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy records without reliability fields keep null instead of false', async () => {
+  const { dir, store } = await tempStore();
+  try {
+    const rec = await store.record({ model: 'm1', url: 'https://x.test', metrics: METRICS });
+    // null 表示「旧记录，当时没有这套判定」，前端按可信处理；false 才是真的不可信
+    assert.equal(rec.tpsReliable, null);
+    assert.equal(rec.tpsBasis, null);
+    assert.equal(rec.tpsRaw, null);
+    assert.equal(rec.deliveryMode, '');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

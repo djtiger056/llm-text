@@ -1,0 +1,345 @@
+# 中转站模型验真（Model Verification）接入方案
+
+> 目标：判断一个 OpenAI 兼容端点背后实际跑的是不是它声称的模型，是否存在**整模型替换、同族降级、混流路由、降智**。
+> 结论用于自检与取证参考，不作为对服务商的公开指控。
+
+## 0. 结论先行
+
+推荐组合，全部可免费使用：
+
+| 层 | 采用方案 | 作用 | 是否新增依赖 |
+|---|---|---|---|
+| 指纹归因 | **`lmfpd-sdk`**（Ikaleio/lm-detector，MIT） | 判断「最像哪个模型」，识别整模型替换/同族降级 | 是，1 个包 91KB |
+| 能力抽检 | 自研参数化题库 + 程序化判分 | 判断「同模型是否被降智/关思考/截断」 | 否 |
+| 协议取证 | 自研（复用现有 `normalizeEndpoint`） | `model`/`id`/`usage`/错误结构/响应头 | 否 |
+| 混流统计 | 自研（Wilson 区间 + 多轮投票） | 识别「一部分请求走真模型、一部分走便宜模型」 | 否 |
+| 历史漂移 | 复用 `speed-history` 的持久化思路 | 同一渠道长期质量曲线 | 否 |
+
+**不采用**：
+
+- `chen-006/meow-llm-detector`：产品完整、基线新（GPT 6.1），但是 Python 独立服务（默认 8765 端口），与本项目 Node 单进程架构不匹配；作为外部对照工具保留在文档里。
+- `anthropics/FlashProve`：密码学可验证推理，**需要服务商主动部署并下发证明**，中转站不可能配合，对「反向打假」无效。
+- 完整 benchmark（`lm-evaluation-harness` / 726 题 skill）：单次几十分钟、几十元，且固定题会被背；只借鉴「同题对照」思路，不整体引入。
+- 「API Inspector」：中文文章有介绍，但未找到可核实的仓库地址，不纳入。
+
+## 1. 检测能证明什么、不能证明什么
+
+| 问题 | 指纹 | 能力抽检 | 协议取证 | 混流统计 |
+|---|---|---|---|---|
+| 整模型替换（GPT→DeepSeek） | ✅ 强 | ✅ 中 | ⚠️ 弱（可伪造） | ✅ 强 |
+| 同族降级（Opus→Haiku） | ✅ 中 | ✅ 中 | ⚠️ 弱 | ✅ 中 |
+| 混流路由（30% 走便宜模型） | ⚠️ 单轮无效 | ⚠️ 需分批 | ❌ | ✅ 强 |
+| 降智（关思考/量化/截断） | ❌ | ✅ 强 | ✅ 中（`reasoning_tokens`） | ⚠️ |
+| 上下文缩水（128K→32K） | ❌ | ❌ | ✅ 强（金丝雀） | ❌ |
+
+必须写进 UI 的边界：
+
+1. 指纹是**闭集归因**：参考库里没有的模型也会被归到「最像」的候选，`probability` 只是闭集内相对概率，不是身份证明。
+2. 单次结果不能证明欺诈；可能是上游路由变化、服务降级、量化差异。
+3. 中转站可以针对已知探针做特判，所以探针必须**随机化 + 多轮 + 混排**。
+4. 最终判断要结合「官方直连基线」或「多渠道同题对照」。
+
+## 2. 四层探针设计
+
+### L0 协议取证（4-6 个请求，几乎零成本）
+
+| 探针 | 做法 | 判定 |
+|---|---|---|
+| `model` 回显 | 非流式请求，读 `body.model` | 与申报名不一致 → warn（可被中转站改写，弱证据） |
+| `id` 格式 | 读 `body.id` 前缀（`chatcmpl-` / `msg_` / 自定义） | 非该厂商格式 → warn |
+| `usage` 完整性 | 检查 `prompt_tokens` / `completion_tokens` / `total_tokens` | 缺失或恒为 0 → fail |
+| `usage` 分词器 | 固定多语言文本，比较 `prompt_tokens` 是否落在该模型签名区间 | 偏离 → warn（P2，需签名表） |
+| 错误结构 | 发一个非法参数请求，比对错误对象字段 | 结构与官方不符 → warn |
+| 响应头 | `x-ratelimit-*`、`openai-processing-ms`、`cf-ray` | 全缺失 → info（中转站常见，不单独定罪） |
+| 流式协议 | 检查 SSE 首包 `delta.role`、结束 `[DONE]`、usage 末包 | 缺 `[DONE]` / usage → warn |
+
+### L1 指纹归因（3 个请求/轮，核心证据）
+
+用 `lmfpd-sdk` 的 `generateChallenges()` 生成 3 条随机挑战（长度 292-332、多语言、措辞随机），让模型凭第一反应输出 1-355 的整数序列，再用 `detector.analyze()` 与参考库比对。
+
+**关键工程决策：不用 `detector.detect()`，改用「自建请求层 + `analyze()`」**。原因：
+
+- 项目已有 `normalizeEndpoint`（阿里云 `/compatible-mode/v1` 等补全规则），`detect()` 自己拼 URL 会打架。
+- 需要精确控制 `max_tokens`（思考模型必须留足额度，否则 300 个数字被思考吃光 → 截断 → 误判）。
+- 需要复用现有的超时、错误友好化、TTFT/token 统计。
+- `analyze()` 是纯函数，可用 `tests/` 直接覆盖。
+
+调用形态：
+
+```js
+import { loadDetector, generateChallenges } from 'lmfpd-sdk';
+
+const detector = await loadDetector({
+  source: ['https://cdn.jsdmirror.com/npm/lmfpd-data@latest/', 'https://lm.ikale.io/data/'],
+  cache: join(__dirname, '../data/lmfpd/data.bin'),
+  ttl: 86400
+});
+
+const challenges = generateChallenges(3);           // 随机语言/长度/措辞
+const outputs = await Promise.all(challenges.map(c => callUpstream(c.prompt)));
+const analysis = detector.analyze(outputs, { strict: false });
+// analysis.decision: scored | partial | unscorable | not_model
+// analysis.prediction / probability / results[] / evidence
+```
+
+参考库实测覆盖 **50+ 个模型**（2026-11 数据）：GPT-6.x / 5.x、Claude Opus 5.5 / Sonnet 5.5 / Haiku 5.5、Gemini 4 / 3.x、DeepSeek V4.1、GLM 5.3、Kimi K3.1、Qwen3.8、Grok 4.7。SDK 内置 jsDelivr 镜像兜底，首次下载约 4.8MB，之后走本地缓存（`data/lmfpd/data.bin`）。
+
+**多轮**：标准档跑 3 轮（9 请求），深度档跑 6 轮（18 请求）。每轮独立归因，最后统计 top1 分布。
+
+### L2 能力抽检（12-30 个请求，降智判据）
+
+固定题会被背，所以全部**参数化生成**：
+
+| 题型 | 生成方式 | 判分 |
+|---|---|---|
+| 算术/代数 | 随机系数的一元方程、百分比、鸡兔同笼 | 提取数字，精确匹配 |
+| 逻辑 | 随机人名/颜色的排列约束 | 解析答案，唯一解匹配 |
+| 指令遵循 | 随机要求「输出 JSON，字段名 X，值 Y，不要解释」 | `JSON.parse` + schema 校验 |
+| 代码 | 随机函数名 + 随机边界条件，要求只输出函数体 | `node:vm` 沙箱跑 5 组断言 |
+| 长上下文 | 随机 needle 插入 8K-32K 文本 | 提取 needle，精确匹配（P2） |
+| 中文细节 | 随机叠词/标点/数字格式要求 | 正则校验 |
+
+每题记录：`pass/fail`、耗时、输入/输出 tokens、`reasoning_tokens`、`finish_reason`。
+
+**降智判定**（三项满足两项即 `suspect_downgrade`）：
+
+1. 能力通过率显著低于基线（有基线时）或低于绝对阈值（无基线时，按题库难度校准）。
+2. 思考模型 `reasoning_tokens / completion_tokens < 5%`，且 `reasoning_content` 为空。
+3. `finish_reason === 'length'` 比例 > 20%，或平均输出长度比基线低 40% 以上。
+
+### L3 混流与漂移
+
+**混流判定**：K 轮指纹的 top1 序列中，若出现 ≥2 个不同模型，且第二聚类的轮次占比 ≥20%（且 K≥6），判 `suspect_mixed`。用 Wilson 95% 区间展示不确定度，不拍脑袋给百分比。
+
+**成本控制**：混流检测只在深度档开启；每轮之间插入 1-3 秒随机延迟，避免被识别为批量探针。
+
+**漂移**：每次检测落盘一次指纹摘要（top1、probability、候选前 3、能力通过率），历史页画时间线；同一渠道连续两次 top1 变化即高亮。
+
+## 3. 架构与文件清单
+
+```
+verify/                          # 新增，纯 Node，不依赖 express
+├── index.js                     # 编排器 runVerification()，产出事件流
+├── lmfpd.js                     # 可选依赖加载、缓存、离线降级
+├── upstream.js                  # 复用 normalizeEndpoint 的请求层（非流式 + 流式）
+├── probes/
+│   ├── protocol.js              # L0
+│   ├── fingerprint.js           # L1（含多轮）
+│   ├── capability.js            # L2
+│   └── context.js               # 上下文金丝雀（P2）
+├── datasets/
+│   ├── math.js                  # 参数化数学/逻辑
+│   ├── instruction.js           # 结构化输出/格式遵循
+│   └── code.js                  # 代码题 + 断言
+├── score.js                     # 证据融合 → 档位
+├── stats.js                     # Wilson 区间、混流判定
+├── store.js                     # logs/verify/ 持久化 + 索引
+└── README.md                    # 探针说明与阈值来源
+
+public/verify.html               # 新页面（复用 shared.js 的渠道条与样式变量）
+public/verify.js                 # NDJSON 消费 + 结果渲染
+
+tests/verify-stats.test.mjs
+tests/verify-score.test.mjs
+tests/verify-datasets.test.mjs
+tests/verify-fingerprint.test.mjs  # 用 mock 上游，不花钱
+```
+
+`server.js` 改动（4 处）：
+
+1. 顶部 `import { runVerification, verifyOptions, verifyStore } from './verify/index.js'`。
+2. 静态白名单两处都加 `verify.html` / `verify.js`：`warmStaticCache()` 的数组，以及 `app.get(/^\/(?:...)/)` 正则。
+3. 新增路由（放在 `/api/tool-test` 之后）：
+   - `GET  /api/verify/options` → 档位、探针清单、参考库状态（版本/模型数/是否离线）
+   - `POST /api/verify/run` → NDJSON 流
+   - `GET  /api/verify/history` → 摘要列表
+   - `GET  /api/verify/:id` → 单份报告
+   - `DELETE /api/verify/:id` → 删除
+   - `POST /api/verify/baseline` → 采集/保存基线（P2）
+4. `/api/health` 的 `features` 加 `'verify'`。
+
+`package.json`：
+
+```json
+"dependencies": {
+  "express": "^4.21.0",
+  "lmfpd-sdk": "0.2.0"
+}
+```
+
+数据缓存目录 `data/lmfpd/` 加入 `.gitignore`（`data/`）。**不要**把 4.8MB 参考库提交进仓库。
+
+页面导航：6 个现有页面各加一条 `<a href="/verify.html">🔍 模型验真</a>`，新页面自身加 `class="active"`。
+
+## 4. API 契约（NDJSON）
+
+请求：
+
+```json
+POST /api/verify/run
+{
+  "url": "https://api.example.com/v1",
+  "apiKey": "sk-...",
+  "model": "claude-opus-4.8",
+  "declaredModel": "claude-opus-4.8",
+  "thinking": { "style": "auto", "enabled": true, "budget": 2048 },
+  "tier": "standard",
+  "maxRequests": 40,
+  "lang": "zh"
+}
+```
+
+事件：
+
+```json
+{"type":"start","runId":"...","estimate":{"requests":25,"tokens":18000},"bank":{"version":"...","models":51}}
+{"type":"probe","id":"fingerprint","label":"指纹归因","status":"running","round":1,"total":3}
+{"type":"sample","probeId":"fingerprint","round":1,"index":0,"state":"complete","numbers":297,"firstByteMs":820}
+{"type":"result","probeId":"fingerprint","verdict":"pass","detail":{"top1":"claude-opus-4.8","probability":0.78,"candidates":[...]}}
+{"type":"result","probeId":"capability","verdict":"warn","detail":{"passed":9,"total":12,"reasoningRatio":0.01}}
+{"type":"summary","verdict":"suspect_downgrade","confidence":"medium","evidence":[...],"suggestions":[...]}
+{"type":"done","runId":"...","elapsedMs":182000,"requests":24,"tokens":17650}
+```
+
+流式写法沿用 `/api/tool-test` 的 NDJSON 模式，**必须**用 `res.on('close', ...)` 判断客户端断开（`req.on('close')` 在请求体读完后就会触发，会把结果全部丢掉）。
+
+## 5. 判定档位
+
+| 档位 | 条件 | UI 文案 |
+|---|---|---|
+| `consistent` | 指纹 top1 = 申报模型且 `probability ≥ 0.6`；能力通过率 ≥ 阈值；无思考异常 | 「与申报一致」 |
+| `suspect_swap` | 指纹 top1 为其他模型且 `probability ≥ 0.6`，且能力通过率也偏离 | 「疑似模型替换」 |
+| `suspect_downgrade` | 指纹匹配，但能力/思考/截断三项中 ≥2 项异常 | 「疑似降级/降智」 |
+| `suspect_mixed` | K 轮 top1 出现 ≥2 个模型，第二聚类占比 ≥20% | 「疑似混流路由」 |
+| `unknown_model` | 指纹 `decision=partial/unscorable`，或 top1 不在参考库 | 「参考库未覆盖，仅给最像候选」 |
+| `insufficient` | 有效样本 < 2 轮，或关键探针全部失败 | 「证据不足」 |
+
+每个档位附「下一步」：换官方直连复测 / 增加轮次 / 采集基线 / 检查渠道配置。
+
+## 6. UI 流程
+
+单页三步，不搞多级菜单：
+
+1. **渠道**：复用 `shared.js` 的渠道气泡（`channelBarSlot`），自动带出已保存的中转站配置。
+2. **档位**：三个卡片（快检 / 标准 / 深度），标注请求数、预估 token、预计时长、费用由谁承担。
+3. **结果**：
+   - 顶部大徽章：档位 + 置信度；
+   - 证据时间线：每个探针一行，`pass/warn/fail` + 一句话说明 + 可展开原始数据；
+   - 候选排名：横向条形图（top5），标注 probability；
+   - 成本：请求数、输入/输出 tokens、耗时；
+   - 操作：导出 JSON / 复制报告 / 再测一次 / 存为基线。
+
+视觉沿用现有 `glass-card` + CSS 变量，不引外部字体/CDN。
+
+## 7. 档位与成本
+
+| 档位 | 探针 | 请求数 | 预估 tokens | 时长 | 适用 |
+|---|---|---|---|---|---|
+| 快检 | L0 + L1×1 轮 | 7 | 4k-6k | 40-90s | 日常抽查 |
+| 标准 | L0 + L1×3 轮 + L2×12 题 | 23-26 | 15k-20k | 3-6 min | 采购验货 |
+| 深度 | L0 + L1×6 轮 + L2×30 题 + L3 | 50-60 | 40k-60k | 8-15 min | 疑似混流取证 |
+
+费用按用户自己的 API 账户结算，页面在开始前显示「本次最多 N 个请求」并要求确认。服务端硬上限 `maxRequests`（默认 60，深度档 80）。
+
+## 8. 实施步骤
+
+**P0 骨架 + 指纹（先能用）**
+1. `npm i lmfpd-sdk@0.2.0`
+2. `verify/upstream.js` + `verify/lmfpd.js` + `verify/probes/fingerprint.js`
+3. `POST /api/verify/run` 只跑 L0 + L1×1
+4. `public/verify.html` 最小可用版
+5. mock 上游测试：`tests/fixtures/mock-llm.js` 返回预置数字序列，验证全链路不花钱
+
+**P1 能力抽检 + 判定**
+6. `datasets/*` 三套参数化题库 + 判分
+7. `score.js` 档位融合 + 单测
+8. UI 加证据时间线与候选条形图
+
+**P2 混流 + 历史 + 基线**
+9. `stats.js` 多轮统计 + 深度档
+10. `store.js` + 历史页 + 漂移曲线
+11. `POST /api/verify/baseline`：用官方直连跑同一套题，存为基线
+
+**P3 可选增强**
+12. 上下文窗口金丝雀（1K→32K→128K）
+13. tokenizer 签名表（SDK 未暴露，需自研）
+14. 报告 PDF/图片导出
+
+## 9. 关键风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| 中转站针对指纹题特判 | 挑战参数随机、多轮、轮间随机延迟、混入普通请求 |
+| 思考模型把额度吃光导致截断 | 按模型自动设 `max_tokens`（≥2048）+ `reasoning_effort`，并把 `finish_reason` 纳入判定 |
+| 参考库没有国产/私有模型 | 明确显示 `unknown_model`，只给「最像候选」；支持自建基线（同模型多渠道对照） |
+| `lmfpd-sdk` 版本号异常（0.0.1793…） | 锁 `0.2.0`；加载失败时自动降级为「仅 L0+L2」，并在 UI 标注「指纹不可用」 |
+| 4.8MB 参考库下载失败 | 优先 jsDelivr 镜像；支持 `VERIFY_BANK_DIR` 指向离线目录；失败不阻塞页面 |
+| API Key 泄漏 | 只在请求内存中使用，不落盘、不写日志；报告里只保留 host + 脱敏尾号 |
+| 误判导致对外指控 | 文案统一为「证据/疑似」，附免责声明与「下一步复测」建议 |
+
+## 10. 验收标准
+
+- [ ] `npm test` 全绿，新增 4 个测试文件覆盖 stats / score / datasets / fingerprint。
+- [ ] mock 上游（预置数字序列）能跑出 `consistent`；预置另一模型序列能跑出 `suspect_swap`；混合序列能跑出 `suspect_mixed`。
+- [ ] 真实官方直连（如阿里云百炼 qwen）跑标准档，结论为 `consistent` 或 `unknown_model`，不误报。
+- [ ] 真实中转站跑标准档，报告包含：每项探针原始数据、候选 top5、请求数与 token 数。
+- [ ] 页面刷新后历史记录仍在；换端口/重启服务后缓存不丢。
+- [ ] 断网情况下页面可打开，指纹探针显示「参考库不可用」并降级，不白屏。
+
+## 11. 实施状态（2026-11-09，P0 + P1 已落地）
+
+已实现并通过 97 项测试（原 67 项 + 新增 30 项）：
+
+| 模块 | 文件 | 说明 |
+|---|---|---|
+| 共享端点/思考参数 | `llm-endpoint.js` | 从 `server.js` 抽出，测速 / 工具探测 / 验真共用；前端 `shared.js` 仍保留一份 |
+| 验真编排 | `verify/index.js` | 两档（快检 / 标准），支持按请求覆盖轮次与题数 |
+| 请求层 | `verify/upstream.js` | 非流式 + SSE 累积，兼容 `reasoning_content` / `reasoning` / `thinking` |
+| 指纹 | `verify/lmfpd.js` + `verify/probes/fingerprint.js` | 直接用 `generateChallenges()` + `analyze()`，不经过 SDK 的请求层 |
+| 协议 | `verify/probes/protocol.js` | 7 项检查：连通、model、id、usage、finish_reason、流式、错误结构 |
+| 能力 | `verify/probes/capability.js` + `verify/datasets/*` | 数学 / 指令 / 代码，程序判分，代码题走 `node:vm` |
+| 统计与判定 | `verify/stats.js` + `verify/score.js` | Wilson 区间、混流、六档结论 |
+| 持久化 | `verify/store.js` | `logs/verify/YYYY-MM-DD/<runId>.json` |
+| 页面 | `public/verify.html` + `public/verify.js` | 渠道复用、档位卡片、证据时间线、候选条形图、历史报告 |
+| 接口 | `server.js` | 5 个 `/api/verify/*` 路由 + health features + 静态白名单两处 |
+| 测试 | `tests/verify-*.test.mjs` | 题库 / 统计 / 判定 / mock 上游四组 |
+
+与方案的差异：
+
+1. 事件类型拆得更细：`start / result / round / question / summary / error / done`，前端按类型渲染，不再用统一的 `probe`。
+2. 标准档默认 3 轮（不是 6 轮），因为混流要 ≥4 轮才有统计意义；深度档留到 P2。
+3. `lmfpd` 的 `analyze()` 在输出太随机时会返回 `not_model`（程序生成/排序的数字会这样），此时按「证据不足」处理，不判降级。
+4. 指纹没跑出有效样本时，能力题全挂不再判「疑似降级」——格式不兼容也会全挂，统一归「证据不足」。
+
+待办（P2）：深度档、混流多轮统计、基线采集、上下文窗口金丝雀、tokenizer 签名表。
+
+### P2 已完成（2026-11-09）
+
+- **深度档**：指纹 6 轮 + 24 道能力题 + 上下文探针（8K / 24K 字），轮间随机等 3-8 秒。
+- **基线采集与对比**：`POST /api/verify/baseline/run` 用官方直连跑同一套题，存 `data/verify-baselines/`；检测时按同一 seed 生成题库、题量自动对齐，能力维度显示「当前 x/y vs 基线 x/y，±N 个百分点」。
+- **混流统计**：从「第二候选 ≥20%」升级为二项检验（零假设 5% 偶发误归因，p < 0.05 才判混流），避免 10 轮里出现 2 次就误报。
+- **上下文金丝雀**：8K / 24K 字长文本埋随机编号；只有上游明确报 context length 才判 fail，答错记 warn。
+- **协议增强**：`system_fingerprint`、`created` 时间偏差、`usage` 与正文比例、两次请求 id 是否相同（缓存/伪造）。
+- **抗特判**：深度档在指纹前插 2 个普通聊天诱饵；挑战本身由参考库随机化语言与长度。
+- **漂移检测**：同 host + 模型的上一次报告会拿来比主导候选，变化时在结果页和历史列表标出。
+- 测试从 97 项增到 114 项，新增 `verify-baseline` / `verify-context` 两组。
+
+仍未做：tokenizer 签名表。SDK 没有暴露 tokenizer 探针，而 `usage` 本身可被中转站伪造，投入产出比低；需要时可用「同一文本两次请求 usage 是否一致」做轻量替代。
+
+### P3 已完成：让检测跟上模型迭代（2026-11-09）
+
+目标不是加探针，而是**降低随模型发布而失效的面积**。
+
+原先有三处会随新模型过期：
+
+| 问题 | 原写法 | 后果 | 现写法 |
+|---|---|---|---|
+| 参考库常驻进程不更新 | `getDetector()` 单例 + `ttl:86400` | 服务不重启就永远用首次加载的库，上游加了新模型也看不到 | 定时重载（默认 6h，`VERIFY_BANK_REFRESH_HOURS`）+ 页面「同步」按钮 + `POST /api/verify/bank/refresh`（`force` 丢缓存重下） |
+| 始终思考模型写死小版本 | `/^glm-5\.[3-9]|^kimi-k3/` | `glm-6` / `kimi-k4` 漏判 → 下发 `enable_thinking:false` → 上游 400 | `modelMajor()` 取主版本 + `>= 5` / `>= 3`，新版本天然命中 |
+| 思考模型粗判写死版本 | `gpt-5|gpt-6`、`deepseek-(v4|reasoner)` | `gpt-7` / `deepseek-v5` 不识别，异常提示缺失 | `looksLikeThinkingModel()` 统一按主版本比较，并补 gemini / grok |
+
+设计原则：**判定方向偏保守**。把新版本误判为「始终思考」只是少发一个参数（思考关不掉但请求成功），漏判则是 400 直接失败——两者代价不对等。
+
+同批新增 `tests/llm-endpoint.test.mjs`（7 项），专门锁住「版本演进」行为：`glm-6` / `kimi-k4` / `gpt-7` / `deepseek-v5` 必须继续判定成立。测试总数 121 项。
+
+**剩余的人工维护点**只有两处，都在 `llm-endpoint.js`（连同 `public/shared.js` 同改）：厂商改思考参数协议、厂商改模型名前缀。题库难度靠「官方直连通过率长期 ≥95%」这个信号判断，不涉及代码结构。

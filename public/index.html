@@ -1180,6 +1180,8 @@
         <a href="/tts.html">🎙 语音合成</a>
         <a href="/pipeline.html">🔗 链路联调</a>
         <a href="/voice.html">🎧 语音对话</a>
+        <a href="/tools.html">🧰 工具调用</a>
+        <a href="/verify.html">🔍 模型验真</a>
       </nav>
     </div>
 
@@ -1209,7 +1211,7 @@
 
         <!-- 行2：测试参数（Prompt / 生成参数 / 思考控制同一行） -->
         <div class="form-group f-prompt">
-          <label>测试 Prompt<span class="lab-tip">留空用默认</span></label>
+          <label>测试 Prompt<span class="lab-tip">留空用默认 · 缓存需 ≥1024 tok 稳定前缀</span></label>
           <input type="text" id="testPrompt" placeholder="留空则用默认：请用500字左右介绍一下量子计算的基本原理和应用前景。" spellcheck="false">
         </div>
         <div class="form-group f-num">
@@ -1349,6 +1351,7 @@
     const HISTORY_MIGRATED_KEY = 'llm-speed-history-migrated-v1';
     const HISTORY_MAX = 1000;
     const HISTORY_INLINE_MAX = 20;
+    const SPEED_SESSION_KEY = 'llm-speed-session-v1';
 
     let history = [];          // 服务端测速记录（内存副本）
     let historyLoading = false;
@@ -1363,6 +1366,7 @@
     let stopRequested = false; // 用户点了停止
     let activeAbort = null;    // 当前 fetch 的 AbortController
     let liveState = null;      // 实时流状态
+    let speedSessionId = '';   // 测速页稳定会话 ID：让同渠道/同前缀的多次测试命中缓存
     let common = null;         // shared.js 实例，初始化时赋值（先声明，避免 TDZ 引用报错）
 
     function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -1454,6 +1458,23 @@
     }
 
     // ========== 参数收集 ==========
+    function ensureSpeedSessionId() {
+      if (speedSessionId) return speedSessionId;
+      try {
+        const saved = localStorage.getItem(SPEED_SESSION_KEY);
+        if (saved && /^[A-Za-z0-9_-]{4,64}$/.test(saved)) {
+          speedSessionId = saved;
+          return speedSessionId;
+        }
+      } catch (e) { /* localStorage 不可用时退回临时 ID */ }
+      const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+        ? crypto.randomUUID()
+        : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      speedSessionId = 'st-' + rand;
+      try { localStorage.setItem(SPEED_SESSION_KEY, speedSessionId); } catch (e) { /* 忽略 */ }
+      return speedSessionId;
+    }
+
     function collectParams() {
       return {
         url: $('apiUrl').value.trim(),
@@ -1462,7 +1483,8 @@
         prompt: $('testPrompt').value.trim(),
         maxTokens: parseInt($('maxTokens').value) || 512,
         temperature: parseFloat($('temperature').value) || 0.7,
-        thinking: LLMCommon.readThinking()
+        thinking: LLMCommon.readThinking(),
+        sessionId: ensureSpeedSessionId()
       };
     }
 
@@ -1497,6 +1519,21 @@
       if (!v) return null;
       return v >= 50 ? 'color-success' : v >= 20 ? 'color-warning' : 'color-danger';
     }
+
+    /** 速度卡片文案：不可信时只给保守下限（≥），不摆一个假高分 */
+    function tpsDisplay(m) {
+      const v = m && m.tokensPerSecond;
+      if (!v) return '—';
+      return (m.tpsBasis === 'floor' ? '≥' : '') + v;
+    }
+    function tpsMetricClass(m) {
+      if (!m) return null;
+      return m.tpsReliable === false ? 'color-danger' : speedClass(m.tokensPerSecond);
+    }
+
+    // 实时估算的速度上限：超过就不显示数字（等最终统计来判定），
+    // 避免整段返回时实时面板先闪一个 3000 t/s 出去
+    const LIVE_MAX_TPS = 500;
 
     function liveCardSkeletonHTML() {
       const card = (id, label, unit) => `
@@ -1533,7 +1570,7 @@
       $('reasoningPreview').style.display = 'none';
       $('contentLen').textContent = '';
       $('reasoningLen').textContent = '';
-      liveState = { label: label || '', t0: performance.now(), firstAt: null, chars: 0, rchars: 0, chunks: 0, ticker: null };
+      liveState = { label: label || '', t0: performance.now(), firstAt: null, chars: 0, rchars: 0, chunks: 0, rchunks: 0, ticker: null };
       liveState.ticker = setInterval(tickLive, 120);
       tickLive();
     }
@@ -1551,18 +1588,25 @@
       setLiveValue('mv-total', (elapsed / 1000).toFixed(2), 'color-accent');
 
       let tps = null;
-      if (t.firstAt != null && totalChars > 0) {
+      const liveChunks = (t.chunks || 0) + (t.rchunks || 0);
+      if (t.firstAt != null && totalChars > 0 && liveChunks >= 2) {
         const sec = (now - t.firstAt) / 1000;
-        if (sec > 0.15) tps = Math.round((totalChars / 1.5 / sec) * 10) / 10;
+        // 只有多块增量、且窗口够长时才估：单块整段返回时窗口≈0，除出来会夸张到几千
+        if (sec > 0.3) {
+          const est = totalChars / 1.5 / sec;
+          if (est <= LIVE_MAX_TPS) tps = Math.round(est * 10) / 10;
+        }
       }
       setLiveValue('mv-tps', tps == null ? '—' : '~' + tps, speedClass(tps));
       setLiveValue('mv-tokens', totalChars ? '~' + Math.round(totalChars / 1.5) : '—', totalChars ? 'color-accent' : null);
-      setLiveValue('mv-chunks', t.chunks || '—', null);
+      setLiveValue('mv-chunks', liveChunks || '—', null);
 
+      // 单块就把正文全吐出来 —— 大概率上游没真流式，先提示，最终结果会给出保守下限
+      const burstHint = t.chunks === 1 && t.chars > 60 ? ' · 内容整段到达（非真流式）' : '';
       const status = (t.label ? t.label + ' · ' : '')
         + (t.firstAt == null
           ? '等待首包… ' + (elapsed / 1000).toFixed(1) + 's'
-          : `已收 ${totalChars} 字 · ${(elapsed / 1000).toFixed(1)}s` + (tps != null ? ` · ~${tps} t/s` : ''));
+          : `已收 ${totalChars} 字 · ${(elapsed / 1000).toFixed(1)}s` + (tps != null ? ` · ~${tps} t/s` : '') + burstHint);
       setRunStatus(status);
     }
 
@@ -1596,6 +1640,7 @@
       if (!t) return;
       if (t.firstAt == null) t.firstAt = performance.now();
       t.rchars += text.length;
+      t.rchunks++;
       const box = $('reasoningPreview');
       box.style.display = 'block';
       if (!box.dataset.closed) box.open = true;
@@ -1609,7 +1654,7 @@
     // ========== 单次测试（live 流式） ==========
     // 返回值：成功 → { metrics, model, content, reasoning }；用户停止 → { aborted: true }；失败 → null
     async function runSingleTest(label) {
-      const { url, apiKey, model, prompt, maxTokens, temperature, thinking } = collectParams();
+      const { url, apiKey, model, prompt, maxTokens, temperature, thinking, sessionId } = collectParams();
 
       if (!url || !apiKey || !model) {
         showError('请填写 API 地址、API Key 和模型名称');
@@ -1640,6 +1685,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             url, apiKey, model, prompt, maxTokens, temperature, thinking, live: true,
+            sessionId,
             channelId: channelInfo.id,
             channelName: channelInfo.name
           }),
@@ -1692,8 +1738,8 @@
             const delta = json.choices && json.choices[0] && json.choices[0].delta;
             if (!delta) continue;
             if (delta.content) { content += delta.content; appendLiveContent(delta.content); }
-            else if (delta.reasoning_content || delta.reasoning) {
-              const r = delta.reasoning_content || delta.reasoning;
+            else if (delta.reasoning_content || delta.reasoning || delta.thinking) {
+              const r = delta.reasoning_content || delta.reasoning || delta.thinking;
               reasoning += r;
               appendLiveReasoning(r);
             }
@@ -1810,8 +1856,11 @@
           fmtSec(m.totalTime), 's', 'color-accent',
           deltaBadge(m.totalTime, prev && prev.totalTime, true, 's', 1000, 2))
         + finalCard('mv-tps', '生成速度',
-          m.tokensPerSecond || '—', 't/s', speedClass(m.tokensPerSecond),
-          deltaBadge(m.tokensPerSecond, prev && prev.tokensPerSecond, false, '', 1, 1))
+          tpsDisplay(m), 't/s', tpsMetricClass(m),
+          // 任一轮速度不可信就不做增量对比（下限 vs 实测没有可比性）
+          (m.tpsReliable === false || (prev && prev.tpsReliable === false))
+            ? ''
+            : deltaBadge(m.tokensPerSecond, prev && prev.tokensPerSecond, false, '', 1, 1))
         + finalCard('mv-tokens', '输出 Tokens', m.outputTokens || '—', '', '', '')
         + finalCard('mv-chunks', 'SSE Chunks', m.chunkCount || '—', '', '', '')
         + finalCard('mv-firstchunk', '首 Chunk', m.firstChunk == null ? '—' : m.firstChunk, 'ms', '', '');
@@ -1819,12 +1868,29 @@
       // 扩展指标 chips + 实际下发的思考参数
       const chips = [];
       if (m.inputTokens) chips.push(chip('输入 Tokens', m.inputTokens));
+      if (m.cacheReported) {
+        const rate = typeof m.cacheHitRate === 'number' ? Math.round(m.cacheHitRate * 1000) / 10 : null;
+        chips.push(chip('缓存命中', `${m.cachedTokens || 0} tok${rate == null ? '' : ` (${rate}%)`}`));
+        if (m.cacheMissTokens) chips.push(chip('缓存未命中', m.cacheMissTokens + ' tok'));
+      } else {
+        chips.push('<span class="chip warn">上游未上报缓存字段</span>');
+      }
+      if (m.prefixTokens) chips.push(chip('前缀约', m.prefixTokens + ' tok'));
+      if (m.cacheReported && !m.cachedTokens && m.prefixTokens && m.prefixTokens < (m.cacheMinPrefixTokens || 1024)) {
+        chips.push(`<span class="chip warn">前缀低于缓存阈值（约 ${m.cacheMinPrefixTokens || 1024} tok）</span>`);
+      }
       if (m.reasoningTokens) chips.push(chip('思考 Tokens', m.reasoningTokens));
       if (m.answerTtft != null && m.reasoningTokens > 0) chips.push(chip('正文首字', m.answerTtft + 'ms'));
       if (m.thinkingTtft != null && m.reasoningTokens > 0) chips.push(chip('思考耗时', m.thinkingTtft + 'ms'));
       if (m.interChunkAvg != null) chips.push(chip('Chunk 间隔', m.interChunkAvg + 'ms'));
       if (m.interChunkMax != null) chips.push(chip('抖动峰值', m.interChunkMax + 'ms'));
+      if (m.streamWindow != null && m.deliveryMode) chips.push(chip('内容窗口', m.streamWindow + 'ms'));
       if (m.contentChars) chips.push(chip('内容字符', m.contentChars));
+      // 速度可信度：整段返回 / 思考内容被吞 / 超出常识上限都会在这里说明
+      if (m.tpsReliable === false && m.tpsReason) {
+        chips.push(`<span class="chip warn">⚠ ${escapeHtml(m.tpsReason)}</span>`);
+      }
+      if (m.tpsNote) chips.push(`<span class="chip warn">${escapeHtml(m.tpsNote)}</span>`);
 
       const foot = $('metricsFoot');
       let footHtml = '';
@@ -1940,7 +2006,10 @@
       const grid = $('metricsGrid');
       const ttfts = results.map(r => r.ttft).filter(Boolean);
       const totals = results.map(r => r.totalTime).filter(Boolean);
-      const speeds = results.map(r => r.tokensPerSecond).filter(Boolean);
+      // 速度只统计可信的轮次：整段返回 / 超常识上限的那几次会把均值拉飞
+      const reliableResults = results.filter(r => r.tpsReliable !== false);
+      const speeds = reliableResults.map(r => r.tokensPerSecond).filter(Boolean);
+      const tpsDropped = results.length - reliableResults.length;
 
       const avg = arr => arr.length ? Math.round(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
       const min = arr => arr.length ? Math.round(Math.min(...arr)) : 0;
@@ -1951,6 +2020,17 @@
       statsCard.style.gridColumn = '1 / -1';
       statsCard.style.textAlign = 'left';
       statsCard.style.animationDelay = '0.28s';
+      const cacheRuns = results.filter(r => r.cacheReported === true);
+      const cacheRateRuns = cacheRuns.filter(r => typeof r.cacheHitRate === 'number');
+      const avgCacheRate = cacheRateRuns.length
+        ? avgOf(cacheRateRuns.map(r => r.cacheHitRate))
+        : null;
+      const cacheRateText = avgCacheRate == null
+        ? '命中率：上游未给出分母'
+        : `平均命中率 <b style="color:${avgCacheRate > 0 ? 'var(--success)' : 'var(--warning)'}">${(avgCacheRate * 100).toFixed(1)}%</b>`;
+      const cacheText = cacheRuns.length
+        ? `缓存字段 ${cacheRuns.length}/${results.length} 次上报 · ${cacheRateText} · 前缀约 ${Math.round(avgOf(results.map(r => Number(r.prefixTokens) || 0)) || 0)} tok`
+        : '缓存字段：上游未上报（中转站可能没透传 prompt_cache_hit_tokens / cached_tokens）';
       statsCard.innerHTML = `
         <div class="metric-label" style="margin-bottom:8px;font-size:0.84rem;color:var(--text-primary)">
           ${results.length} 次测试统计
@@ -1968,10 +2048,12 @@
           </div>
           <div>
             <div style="color:var(--text-muted);margin-bottom:4px">生成速度</div>
-            <div>平均 <b style="color:var(--success)">${avg(speeds)} t/s</b></div>
-            <div>最快 ${max(speeds)} / 最慢 ${min(speeds)} t/s</div>
+            <div>平均 <b style="color:var(--success)">${speeds.length ? avg(speeds) + ' t/s' : '—'}</b></div>
+            <div>${speeds.length ? `最快 ${max(speeds)} / 最慢 ${min(speeds)} t/s` : '没有可信的速度样本'}</div>
+            ${tpsDropped ? `<div style="color:var(--warning)">${tpsDropped} 次不可信已排除</div>` : ''}
           </div>
         </div>
+        <div style="margin-top:10px;font-size:0.78rem;color:var(--text-secondary)">${cacheText}</div>
       `;
       grid.appendChild(statsCard);
     }
@@ -2002,7 +2084,28 @@
     function avgOf(values) { return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null; }
     function fmtTps(v) { return v == null ? '—' : (Number.isInteger(v) ? String(v) : v.toFixed(1)); }
     function classForTps(v) { return v == null ? '' : v >= 50 ? 'c-good' : v >= 20 ? 'c-warn' : 'c-bad'; }
+    /**
+     * 历史里的速度单元格：整段返回的记录加 ≥ 前缀（保守下限），
+     * 不可信的加 ⚠ 并在 title 里说明原因 —— 避免 1000+ 的假高分混进榜单
+     */
+    function tpsCellHtml(h, best) {
+      const tps = numOrNull(h.tps);
+      if (tps == null) return '<td>—</td>';
+      const prefix = h.tpsBasis === 'floor' ? '≥' : '';
+      const warn = h.tpsReliable === false
+        ? ` <span class="c-warn" title="${escapeHtml(h.tpsReason || '速度不可信')}">⚠</span>`
+        : '';
+      const trophy = best ? ' <span class="hist-best" title="历史最快">🏆</span>' : '';
+      return `<td class="${classForTps(tps)}">${prefix}${fmtTps(tps)} t/s${trophy}${warn}</td>`;
+    }
     function classForTtft(v) { return v == null ? '' : v < 500 ? 'c-good' : v < 1500 ? 'c-warn' : 'c-bad'; }
+    function cacheBadgeHtml(r) {
+      if (!r || r.cacheReported !== true) return '';
+      const cached = numOrNull(r.cachedTokens) || 0;
+      const rate = numOrNull(r.cacheHitRate);
+      const pct = rate == null ? '' : ` (${Math.round(rate * 1000) / 10}%)`;
+      return ` <span class="${cached > 0 ? 'c-good' : 'c-warn'}" title="缓存命中 ${cached} tok${pct}">缓存 ${cached}</span>`;
+    }
 
     async function fetchHistory() {
       historyLoading = true;
@@ -2074,6 +2177,7 @@
       }
 
       const bestTps = history.reduce((best, h) => {
+        if (h.tpsReliable === false) return best;   // 不可信的成绩不参与「最快」
         const v = numOrNull(h.tps);
         return v != null && v > best ? v : best;
       }, -Infinity);
@@ -2082,18 +2186,17 @@
         const ttft = numOrNull(h.ttft);
         const tps = numOrNull(h.tps);
         const total = numOrNull(h.totalTime);
-        const best = tps != null && tps === bestTps;
+        const best = tps != null && tps === bestTps && h.tpsReliable !== false;
         const ttftCell = ttft == null ? '<td>—</td>'
           : `<td class="${classForTtft(ttft)}">${Math.round(ttft)}ms</td>`;
-        const tpsCell = tps == null ? '<td>—</td>'
-          : `<td class="${classForTps(tps)}">${fmtTps(tps)} t/s${best ? ' <span class="hist-best" title="历史最快">🏆</span>' : ''}</td>`;
+        const tpsCell = tpsCellHtml(h, best);
         return `<tr${best ? ' class="best"' : ''}>
           <td style="color:var(--text-primary)">${escapeHtml(h.model)}</td>
           <td class="hist-channel" title="${escapeHtml(h.url || '')}"><span class="hist-channel-name">${escapeHtml(channelNameOf(h))}</span></td>
           ${ttftCell}
           <td>${total == null ? '—' : fmtSec(total) + 's'}</td>
           ${tpsCell}
-          <td>${h.tokens == null ? '—' : h.tokens}</td>
+          <td>${h.tokens == null ? '—' : h.tokens}${cacheBadgeHtml(h)}</td>
           <td class="hist-time" style="color:var(--text-muted)">${fmtShortDate(h.ts)}</td>
         </tr>`;
       }).join('');
@@ -2194,10 +2297,13 @@
     }
 
     function historyGroupStats(records) {
-      const tps = records.map(r => numOrNull(r.tps)).filter(v => v != null);
+      // 平均值只算可信轮次，避免一次整段返回把渠道均值抬到几百
+      const reliable = records.filter(r => r.tpsReliable !== false);
+      const tps = reliable.map(r => numOrNull(r.tps)).filter(v => v != null);
       const ttft = records.map(r => numOrNull(r.ttft)).filter(v => v != null);
       return {
         count: records.length,
+        unreliable: records.length - reliable.length,
         avgTps: avgOf(tps),
         bestTps: tps.length ? Math.max(...tps) : null,
         avgTtft: avgOf(ttft),
@@ -2207,7 +2313,6 @@
 
     function historyRowHtml(r) {
       const ttft = numOrNull(r.ttft);
-      const tps = numOrNull(r.tps);
       const total = numOrNull(r.totalTime);
       return `<tr>
         <td class="hist-time" style="color:var(--text-muted)">${fmtFullDate(r.ts)}</td>
@@ -2215,8 +2320,8 @@
         <td style="color:var(--text-primary)">${escapeHtml(r.model)}</td>
         <td class="${classForTtft(ttft)}">${ttft == null ? '—' : Math.round(ttft) + 'ms'}</td>
         <td>${total == null ? '—' : fmtSec(total) + 's'}</td>
-        <td class="${classForTps(tps)}">${fmtTps(tps)} t/s</td>
-        <td>${r.tokens == null ? '—' : r.tokens}</td>
+        ${tpsCellHtml(r, false)}
+        <td>${r.tokens == null ? '—' : r.tokens}${cacheBadgeHtml(r)}</td>
       </tr>`;
     }
 
@@ -2270,11 +2375,14 @@
         if (historyView.mode !== 'flat') {
           const s = historyGroupStats(g.records);
           const avgTtft = s.avgTtft == null ? '—' : Math.round(s.avgTtft) + 'ms';
+          const speedPart = s.avgTps == null
+            ? (s.count ? '速度 —（全部不可信）' : '速度 —')
+            : `平均 ${fmtTps(s.avgTps)} t/s · 最快 ${fmtTps(s.bestTps)} t/s${s.unreliable ? ` · ${s.unreliable} 条不可信` : ''}`;
           if (historyView.mode === 'channel') {
             const firstUrl = g.records.find(r => r.url);
-            rows += `<tr class="hist-group-row"><td colspan="7" title="${escapeHtml(firstUrl ? firstUrl.url : '')}"><b>${escapeHtml(g.key)}</b><span class="hist-group-stats">${s.count} 条 · 平均 ${fmtTps(s.avgTps)} t/s · 最快 ${fmtTps(s.bestTps)} t/s · 平均首包 ${avgTtft} · 最近 ${fmtShortDate(s.lastTs)}</span></td></tr>`;
+            rows += `<tr class="hist-group-row"><td colspan="7" title="${escapeHtml(firstUrl ? firstUrl.url : '')}"><b>${escapeHtml(g.key)}</b><span class="hist-group-stats">${s.count} 条 · ${speedPart} · 平均首包 ${avgTtft} · 最近 ${fmtShortDate(s.lastTs)}</span></td></tr>`;
           } else {
-            rows += `<tr class="hist-group-row"><td colspan="7"><b>${escapeHtml(g.key)}</b><span class="hist-group-stats">${s.count} 条 · 平均 ${fmtTps(s.avgTps)} t/s · 平均首包 ${avgTtft}</span></td></tr>`;
+            rows += `<tr class="hist-group-row"><td colspan="7"><b>${escapeHtml(g.key)}</b><span class="hist-group-stats">${s.count} 条 · ${speedPart} · 平均首包 ${avgTtft}</span></td></tr>`;
           }
         }
         g.records.forEach(r => { rows += historyRowHtml(r); });

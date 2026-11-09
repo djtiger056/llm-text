@@ -1,10 +1,12 @@
 # LLM Speed Test（LLM 模型速度测试工具）
 
-一个轻量的 LLM 速度测试工具，用于测量各家大模型 API 的**首包延迟（TTFT）、完整回答耗时、Token 生成速度**等关键指标，支持在线聊天体验，并内置**阿里云百炼语音合成（TTS）全参数调试台**、**LLM→TTS 链路联调台**与**带 ASR + 免提 VAD + 多轮记忆的语音对话台**。
+一个轻量的 LLM 速度测试工具，用于测量各家大模型 API 的**首包延迟（TTFT）、完整回答耗时、Token 生成速度**等关键指标，支持在线聊天体验，并内置**阿里云百炼语音合成（TTS）全参数调试台**、**LLM→TTS 链路联调台**、**带 ASR + 免提 VAD + 多轮记忆的语音对话台**与**上游工具调用（Function Calling）能力探测台**。
 
 ## 功能特性
 
-- **五页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话」之间一键切换，渠道配置互通
+- **七页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话 / 工具调用 / 模型验真」之间一键切换，渠道配置互通
+- **模型验真**：判断中转站背后是不是它声称的模型 —— 指纹归因（lmfpd 参考库，覆盖 50+ 主流模型）+ 参数化能力抽检（数学 / 指令 / 代码，程序判分，不靠 LLM 裁判）+ 协议取证 + 多轮混流统计；输出「一致 / 疑似替换 / 疑似降级 / 疑似混流 / 参考库未覆盖 / 证据不足」六档结论，附证据时间线与下一步建议
+- **工具调用探测**：逐项验证上游到底支不支持 Function Calling，以及认哪种格式 —— `tools` 基础写法、`tool_choice` 的 auto / required / 对象三种形态、并行调用、流式 `delta.tool_calls` 分片拼接、旧版 `functions`、`role:"tool"` 结果回填、思考+工具共存、Responses API 与 Anthropic Messages 原生格式；判定分「通过 / 待确认 / 被拒绝 / 出错」，能识别**HTTP 200 但静默丢弃 tools** 这种伪装支持；结果逐项流式回传，可对已保存渠道批量跑并导出 JSON / Markdown 报告
 - **语音对话台**：麦克风录音（16kHz WAV）→ 阿里云百炼 ASR → 多轮 LLM → 流式分句 → TTS → PCM 边收边播，一条完整的自建实时语音链路；每轮结束把**完整日志落盘**（配置 / 请求体 / ASR 结果 / 事件时间线 / 句级指标 / 录音与回复音频），页内可查看、回放、导出 JSON·Markdown
 - **免提对话（VAD / 防抢话）**：移植 `realtime-voice-agent` 的 5 层管线，Silero VAD（ONNX）真实概率 + 双信号 AND + 动态底噪 + 四态迟滞状态机；说完自动识别，句中停顿不抢话（EoU 语义完整度），AI 说话时可开口打断；页面上能实时看到概率 / 音量 / 状态与 VAD 事件
 - **阿里云 ASR**：录音文件识别 5 步链路（取凭证 → OSS 上传 → 提交 → 轮询 → 下载），8 个模型按能力注册表自动裁剪参数，支持语种提示 / **语种锚定 input.context** / 即时热词 / 说话人分离 / 方言保留，分段耗时全部可见
@@ -12,7 +14,7 @@
 - **链路联调台**：把「LLM 流式出字 → 流式分句 → TTS 逐句合成 → 浏览器 PCM 边收边播」串成一条可调链路，用来优化自建实时语音；分句策略（首句上限 / 软分隔 / 空闲 flush）、TTS 并发、播放 lead 全部可调，并给出**端到端首音、服务端首块音频、句级 TTFA、欠载次数、RTF** 等分段指标（详见下文）
 - **渠道管理**：把 API 地址 / Key / 模型 / 思考设置存成本地渠道，下次从下拉框一键载入，不用重复手填
 - **思考控制**：支持思考开关 + 强度（极简/低/中/高/极高或自定义 token 预算）；**自动识别厂商**（阿里云百炼 / DeepSeek / OpenAI / Anthropic / GLM·豆包），只下发对方认的字段，避免参数冲突报 400
-- **速度测试**：对任意 OpenAI 兼容 API 发起流式请求，采集首包延迟、总耗时、Tokens/s 等指标
+- **速度测试**：对任意 OpenAI 兼容 API 发起流式请求，采集首包延迟、总耗时、Tokens/s 等指标；**自动识别「假流式」**（网关缓冲后整段返回）、思考内容被吞、超出常识上限等情况，虚高的速度只给保守下限并标注原因
 - **多次测试**：支持连续测试 N 次，便于统计平均值、稳定性
 - **在线聊天**：流式代理聊天（SSE 透传），前端实时渲染回复；推理模型自动折叠展示思考过程
 - **语音合成测试**：接入阿里云百炼 TTS（Qwen-Audio-TTS / CosyVoice / Qwen-TTS，含 2026-10 发布的 `qwen-audio-3.1-tts-plus` 旗舰音色），17 项可调参数全部放开，音色库按模型联动，波形可视化 + 首包延迟测量；支持**创建 / 拉取复刻音色**（上传 3–60s 参考音频即可复刻，含审核状态与跨模型隔离），操作条吸底悬浮、滚动时随时可点「开始合成」
@@ -24,8 +26,8 @@
 - **聊天页运行指标**：每条回复下方带可点击展开的「本轮测试数据」（首字延迟 / 输出速度 / Token 数 / chunk 间隔抖动，流式期间摘要行实时估算）；顶部面板只累计本会话平均值，不挡明细
 - **实时流式测速**：测试过程中实时预览模型回复与思考过程（打字机光标），指标卡滚动刷新（TTFT 逐毫秒计时、实时速度、收字统计）；随时可点「停止」中止，半程数据保留并标注
 - **测速页两行表单**：24 列细网格，API 地址 / Key / 模型 + Prompt / 生成参数 / 思考控制两行放完 —— Key 与模型名拿到约 30% 宽度不再被挤窄；全部内容一屏放完无需滚动，历史记录吃掉剩余高度、行多时表格内部滚动
-- **指标对比与扩展**：核心指标卡带「对比上一次」增量标记（绿=更快 / 红=更慢）；扩展 chips 展示输入 / 思考 Tokens、正文首字延迟、chunk 间隔与抖动峰值；思考生效时显示**实际下发参数**
-- **测试记录持久化**：成功测速自动记录到服务端 `logs/speed-history.json`，最多保留 1000 条，跨浏览器与重启不丢；表格显示渠道、首包延迟 / 速度按阈值配色，最快一条 🏆 高亮；「查看全部」弹层支持按渠道 / 时间 / 关键字筛选与按时间、渠道分组
+- **指标对比与扩展**：核心指标卡带「对比上一次」增量标记（绿=更快 / 红=更慢）；扩展 chips 展示输入 / 思考 Tokens、正文首字延迟、Content 窗口、chunk 间隔与抖动峰值；思考生效时显示**实际下发参数**，速度不可信时显示 `≥下限` 与判定原因
+- **测试记录持久化**：成功测速自动记录到服务端 `logs/speed-history.json`，最多保留 1000 条，跨浏览器与重启不丢；表格显示渠道、首包延迟 / 速度按阈值配色，最快一条 🏆 高亮（**只从可信记录里选**，整段返回的假高分标 ⚠ 不参与）；「查看全部」弹层支持按渠道 / 时间 / 关键字筛选与按时间、渠道分组
 - **便捷输入**：API Key 一键显隐；模型名与地址带下拉建议（来自预设与已保存渠道）
 
 ## 环境要求
@@ -54,6 +56,7 @@ npm run dev
   ➜ 语音测试: http://localhost:3210/tts.html
   ➜ 链路联调: http://localhost:3210/pipeline.html
   ➜ 语音对话: http://localhost:3210/voice.html
+  ➜ 工具调用: http://localhost:3210/tools.html
 ```
 
 浏览器打开 [http://localhost:3210](http://localhost:3210) 即可使用。
@@ -69,8 +72,9 @@ npm run dev
 | 语音合成页 | `/tts.html` | 阿里云百炼 TTS 全参数调试与试听 |
 | 链路联调页 | `/pipeline.html` | LLM → 分句 → TTS → PCM 播放的整链调试与指标 |
 | 语音对话页 | `/voice.html` | 麦克风 → ASR → 多轮 LLM → TTS 的完整对话，每轮日志落盘 |
+| 工具调用页 | `/tools.html` | 探测上游是否支持 Function Calling 及支持哪种请求格式 |
 
-五个页面顶部都有导航，可直接来回切换；测速页与聊天页共用渠道列表与思考设置，链路联调页与语音对话页都可以从这两页的渠道、以及语音合成页的当前配置**一键导入**。
+六个页面顶部都有导航，可直接来回切换；测速页与聊天页共用渠道列表与思考设置，链路联调页与语音对话页都可以从这两页的渠道、以及语音合成页的当前配置**一键导入**。
 
 > 单轮、逐句级别的链路参数调试仍在「链路联调」页；需要「说话 → 识别 → 多轮回答 → 留档」就用「语音对话」页。
 
@@ -140,6 +144,145 @@ npm run dev
 - `glm-5.3`、`kimi-k3` 这类**始终思考**的模型，关闭开关时不下发 `enable_thinking: false`（上游会报错），只能选择不发送。
 - 测速页会在思考生效时，于指标下方显示**实际下发的思考参数**与思考 Tokens / 正文首字延迟等统计，方便确认渠道是否真的支持。
 - 聊天页会把 `reasoning_content` 收进默认折叠的「🧠 思考过程」块，便于对比不同强度的思考量。
+
+## 工具调用探测（Tool Probe）
+
+`/tools.html` 用来回答一个很容易被「HTTP 200」骗过去的问题：**这个上游到底支不支持 Function Calling，支持的话认哪种写法？**
+
+中转站最常见的伪装是：请求里带了 `tools`，网关不报错、照样返回 200，但 tools 被静默剥掉，模型只回自然语言。所以判定不看状态码，而是要求真的拿回符合预期的 `tool_calls`：
+
+| 判定 | 含义 |
+| --- | --- |
+| 通过 | HTTP 2xx，返回了工具调用，函数名对得上 `get_weather`，`arguments` 是合法 JSON 且含必填字段 `city` |
+| 待确认 | HTTP 2xx 但没调用 / 参数不是合法 JSON / 并行数量不足 —— **静默丢弃 tools 就落在这里** |
+| 被拒绝 | HTTP 4xx（或 200 但 body 里带 `error`），说明格式被明确拒绝 |
+| 出错 | 网络错误、超时、5xx |
+| 跳过 | 端点推导不出来（如地址不是 `/chat/completions` 结尾）或前置条件不满足 |
+
+探测矩阵（前 8 项默认勾选，后 3 项为高级项）：
+
+| 探测项 | 下发内容 | 能看出什么 |
+| --- | --- | --- |
+| tools 基础 | 只有 `tools` | 渠道是否接受工具定义 |
+| tool_choice: auto | `+ tool_choice:"auto"` | 该字段本身是否被接受 |
+| tool_choice: required | `+ tool_choice:"required"` | 强制调用；静默丢弃 tools 的渠道在这里最藏不住 |
+| tool_choice: 指定函数 | `+ tool_choice:{type,function}` | 对象形态是否支持（不少网关只认字符串） |
+| 并行调用 | `+ parallel_tool_calls:true` + 双城市 | 一次能否返回 2 个 `tool_call` |
+| 流式增量 | `stream:true` | `delta.tool_calls` 分片能否按 `index` 拼成完整 JSON |
+| 旧版 functions | `functions` + `function_call` | 老网关可能仍只认 2023 版格式 |
+| 工具结果回填 | 两轮：`role:"tool"` 回填结果 | 模型能否消费工具结果（只支持半条链路的渠道会在这挂掉） |
+| 思考 + 工具 | 思考参数 + `tools` | 有些渠道在思考模式下会丢掉工具 |
+| Responses API | `/responses` + 拍平的 function 定义 | OpenAI 新端点是否可用 |
+| Anthropic Messages | `/messages` + `input_schema` | Claude 原生格式是否可用 |
+
+- 结果**逐项流式回传**（NDJSON），跑一项显示一项，不用等全部结束；每行都能展开看实际请求体与响应片段。
+- 「探测全部渠道」会把已保存的渠道全部跑一遍（可勾选子集），用同一份探测项与思考设置，方便横向对比不同中转。
+- 导出 JSON 留档，或「复制报告」直接得到一张 Markdown 表格贴进文档。
+- 两个坑已在服务端处理：新模型不认 `max_tokens` 时自动换 `max_completion_tokens` 重试一次；带思考时会自动把 `max_tokens` 抬到 2048，避免思考吃掉配额导致「看起来没调用工具」。
+
+## 模型验真（Model Verify）
+
+测速只能说明「快不快」，不能说明「是不是它」。中转站常见的三种掺水手法是**整模型替换**（GPT 换成 DeepSeek）、**同族降级**（Opus 换成 Haiku）、**混流路由**（一部分请求走便宜模型），再加上关思考、缩 `max_tokens` 这类降智操作。`/verify.html` 用四类证据判断。
+
+### 三层探针
+
+| 层 | 做什么 | 主要能查出 | 请求数 |
+|---|---|---|---|
+| L0 协议取证 | `model` 回显、`id` 前缀与唯一性、`usage` 合理性、`system_fingerprint`、`created` 时间、SSE 结构与 `[DONE]`、错误对象、非法参数是否被忽略 | 明显造假、协议缩水、缓存伪装 | 4 |
+| L1 指纹归因 | 让模型凭第一反应输出 292-332 个 1-355 的整数，与 `lmfpd` 参考库比对（GPT-6.x / Claude Opus 5.5 / Gemini 4 / DeepSeek V4.1 / GLM 5.3 / Kimi K3.1 / Qwen3.8 等 50+ 模型） | 整模型替换、同族降级；多轮可查混流 | 3 / 轮 |
+| L2 能力抽检 | 参数化生成数学 / 指令遵循 / 代码题，数值匹配、JSON 校验、`node:vm` 跑断言；可挂官方直连基线做同题对比 | 降智、关思考、输出截断 | 1 / 题 |
+| L3 上下文窗口 | 把随机编号埋进 8K / 24K 字长文本，让模型找出来 | 窗口缩水、长上下文被裁 | 1 / 档 |
+
+关键设计：
+
+- **题库全部参数化**（随机系数、随机函数名、随机措辞），固定题会被训练数据背下来，也会被中转站针对。
+- **判分不调用 LLM**：数值题看最后一个数字，JSON 题校验字段，代码题在 `node:vm` 里跑 5 组断言。既便宜，也避免「让被检测的模型给自己判卷」。
+- **基线是可信度的关键**：用官方直连跑同一套题（同一 seed）存为基线，之后测中转站按逐题对齐的通过率对比，而不是拍脑袋定 70% 阈值。基线只存题目结果与配置，不存 Key。
+- **指纹请求不传思考参数**：参考库是在各模型默认行为下采集的，强行开关思考会让分布偏移。协议与能力探针则按页面上的思考设置走。
+- **指纹是闭集归因**：参考库没有的模型也会被归到「最像」的候选，概率不是身份证明。`unknown_model` 档只给候选，不判真假。
+- **混流用二项检验**：第二候选不仅要占 ≥20%，还要显著高于「偶发误归因 5%」的零假设（p < 0.05），避免 10 轮里出现 2 次就误报。
+- **抗特判**：深度档在指纹前插 2 个普通聊天诱饵，轮间随机等 3-8 秒；挑战本身由参考库随机化语言与长度。
+- **漂移检测**：同一 host + 模型的上一次报告会拿来比主导候选，变了会在结果页和历史里标出来。
+
+### 档位与成本
+
+| 档位 | 内容 | 请求数 | 预估 tokens | 时长 |
+|---|---|---|---|---|
+| 快检 | L0 + 指纹 1 轮 | 7 | 4k-6k | 1 分钟内 |
+| 标准 | L0 + 诱饵 1 + 指纹 3 轮 + 12 道能力题 | 27 | 23k 左右 | 3-6 分钟 |
+| 深度 | L0 + 诱饵 2 + 指纹 6 轮 + 24 道能力题 + 上下文 8K/24K | 50 | 58k 左右 | 8-14 分钟 |
+
+页面上的轮次与题数可以直接改，服务端会按实际值重算预估并限制上限（最多 10 轮 / 60 题 / 90 请求）。挂了基线时，题量会自动对齐基线题数，保证逐题可比。费用由用户自己的 API 账户承担，开始前会显示本次最多请求数。
+
+### 结论怎么读
+
+| 档位 | 触发条件 |
+|---|---|
+| 与申报一致 | 指纹 top1 = 申报模型，能力通过率不低于基线（或绝对阈值正常），无思考/截断/上下文异常 |
+| 疑似模型替换 | 指纹指向另一个模型且概率 ≥ 55%，或能力同步偏离 |
+| 疑似降级 / 降智 | 身份对得上，但能力比基线低 ≥30 个百分点，或能力 < 50%，或思考 token 骤降 + 大量 `finish_reason=length`，或上下文被上游明确拒绝 |
+| 疑似混流路由 | ≥4 轮里第二候选 ≥20%，且二项检验显著（p < 0.05） |
+| 参考库未覆盖 | 最像候选与申报不符但概率不高 —— 只能提示，不能定罪 |
+| 证据不足 | 指纹没跑出有效样本且能力题也失败（例如模型把数字任务当代码题、或额度被截断） |
+
+有基线时，能力维度直接显示「当前 x/y vs 基线 x/y，±N 个百分点」；没有基线才退回 75% / 50% 两档绝对阈值。上下文探针只有上游明确报 context length 超限才判 fail，答错只记 warn（可能是注意力问题，不一定是窗口缩水）。
+
+指纹没跑出来时**不会**仅凭能力题全挂就判「降级」——格式不兼容也会导致全挂，这种情况归到「证据不足」。报告里保留每项探针的原始数据，可展开核对。
+
+### 依赖与离线
+
+指纹库通过 `lmfpd-sdk`（MIT，1 个包 91KB，无传递依赖）加载，首次约 4.8MB，缓存在 `data/lmfpd/data.bin`。需要用离线库时设 `VERIFY_BANK_DIR` 指向包含 `unified_bank.json` + `shared_detector.bin` 的目录；加载失败时协议与能力探针仍可用，页面会标注「参考库不可用」。
+
+### 新模型发布后要不要改代码
+
+分三层看，**大部分情况不需要动代码**：
+
+| 层 | 新模型来了怎么办 | 要不要改 |
+|---|---|---|
+| 指纹参考库（数据） | 服务每 6 小时自动重载（`VERIFY_BANK_REFRESH_HOURS` 可调），上游补进新模型后自动生效；也可在页面上点「参考库 → 同步」立即拉取，按住 Shift 点击会丢掉缓存强制重新下载 | ❌ 不用 |
+| 模型名识别（代码） | 已改成按**主版本号比较**（`modelMajor` / `isAlwaysThinkingModel` / `looksLikeThinkingModel`），`glm-6`、`kimi-k4`、`gpt-7` 这类新版本天然命中 | ❌ 不用 |
+| 能力题库（数据） | 题目参数化生成，不受模型版本影响；但**全行业水位上升后区分度会下降**（人人 100% 就看不出降智） | ⚠️ 偶尔要调 |
+
+只有两种情况需要动代码：
+
+1. **厂商改了思考参数协议**（比如某家不再接受 `enable_thinking`，或新系列换了字段名）—— 改 `llm-endpoint.js` 的 `buildThinkingParams`，同时同步 `public/shared.js` 的同名函数。
+2. **厂商换了模型名前缀**（如 `kimi-k3` 改成 `kimi-pro`）—— 补 `detectThinkingProvider` 的一条前缀正则，两处同改。
+
+题库退化的信号很明确：用官方直连跑标准档，通过率长期 ≥ 95% 就说明该加难度了。加题只需改 `verify/datasets/` 里的参数范围，不用碰探针逻辑。
+
+### 历史与报告
+
+每次检测都会落盘，历史区按时间倒序列出，每条显示四样东西：**中转站来源（host）**、**请求模型**、**指纹实判模型**、结论标签。
+
+- 点整行 → 把该次结果载回主面板，证据时间线、候选分布都能重新展开。
+- 点右侧「报告」→ 新标签打开**单文件 HTML 报告**，可直接另存 / 发给别人 / 打印成 PDF。
+
+报告内容：结论与置信度 → **模型对照**（申报 / 下发 `model` / 上游回显 / 指纹实判）→ 各维度判定 → 指纹候选分布 → 能力题逐题（可展开看完整题面、模型回答、判分说明、`finish_reason`）→ 协议取证 → 上下文探针 → 下一步建议。
+
+两个实现细节：
+
+- **报告由服务端渲染**（`verify/report.js`），自带内联样式、不引任何外部资源，脱离本服务也能打开。
+- **模型名做归一化比较**：`claude-sonnet-5-5` 与 `claude-sonnet-5.5` 视为同一模型，`gpt-6` 与 `gpt-6-mini` 视为不同 —— 否则会把写法差异误报成「被换模型」。
+
+上游回显的 `model` 单独列一行，是因为它可以被中转站随意填写：回显对得上不代表没换，回显对不上反而更值得看指纹结论。
+
+### 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/verify/options` | 档位、参考库状态、结论字典、免责声明 |
+| GET | `/api/verify/bank` | 参考库版本（`builtAt` / `refreshing` / `lastRefreshError`） |
+| POST | `/api/verify/bank/refresh` | 重载参考库；`{force:true}` 丢缓存强制重下载 |
+| POST | `/api/verify/run` | NDJSON 事件流：`start / result / round / question / summary / error / done` |
+| GET | `/api/verify/history` | 报告列表（摘要） |
+| GET | `/api/verify/history/:id` | 单份完整报告 JSON |
+| GET | `/api/verify/report/:id` | 单文件 HTML 报告；`?download=1` 走附件下载 |
+| DELETE | `/api/verify/history/:id` | 删除报告 |
+| GET | `/api/verify/baselines` | 基线列表（摘要） |
+| POST | `/api/verify/baseline/run` | NDJSON 采集基线（同一套事件） |
+| DELETE | `/api/verify/baselines/:id` | 删除基线 |
+
+报告落在 `logs/verify/YYYY-MM-DD/<runId>.json`，基线落在 `data/verify-baselines/<id>.json`，两者都只保留 Key 尾 4 位。
 
 ## 语音合成测试（阿里云百炼 TTS）
 
@@ -535,6 +678,8 @@ logs/
 | `/api/test` | POST | 单次速度测试，返回 TTFT、总耗时、tokens/s 等指标 |
 | `/api/test`（`live: true`） | POST | **流式模式**：返回 SSE（透传上游增量，可实时预览），结束时追加 `data: {"__metrics__": {...}}` 事件（含 `appliedThinking`） |
 | `/api/test-multi` | POST | 连续测试 N 次（默认 3 次，最多 10 次），返回所有结果 |
+| `/api/tool-probes` | GET | 工具调用探测项清单：`{ probes: [{ id, label, format, desc, advanced, defaultOn }] }`，前端据此渲染多选 |
+| `/api/tool-test` | POST | 工具调用能力探测：默认返回 **NDJSON 流**（`start` / `probe` / `summary` 三种事件逐项落地），传 `stream: false` 则一次性返回 JSON；请求体 `{ url, apiKey, model, probes, timeoutSec, maxTokens, thinking }` |
 | `/api/speed-history` | GET | 测速历史列表：`{ ok, records, total, max }`，按时间倒序，最多 1000 条 |
 | `/api/speed-history` | DELETE | 清空全部测速历史（服务端为原子落盘失败会回滚并返回 500） |
 | `/api/speed-history/import` | POST | 迁移旧版 `localStorage` 记录（`{ records: [...] }`，自动去重、清洗并截断到 1000 条） |
@@ -626,8 +771,48 @@ logs/
 | `thinkingTtft` | 思考阶段耗时（首个 reasoning token 到达时间） |
 | `tokensPerSecond` | 输出速度 = 输出 token ÷（总耗时 − 首字延迟） |
 | `outputTokens` / `reasoningTokens` / `inputTokens` | Token 用量（上游未给 usage 时 `estimated: true`） |
+| `cacheReported` | 上游是否返回了 Prompt Cache 字段；`false` 表示无法判断是否命中 |
+| `cachedTokens` / `cacheMissTokens` / `cacheWriteTokens` | 命中 / 未命中 / 写入缓存的 token 数 |
+| `cacheHitRate` | 缓存命中率 = `cachedTokens ÷ (cachedTokens + cacheMissTokens + cacheWriteTokens)` |
+| `prefixTokens` / `cacheMinPrefixTokens` | 按字符估算的稳定前缀长度与常见缓存阈值（1024） |
+| `cacheRouting` | 本次下发的缓存路由信息：`applied` / `key` / `provider` |
 | `interChunkAvg` / `interChunkMax` | 相邻增量块间隔的均值与峰值，反映流式均匀度与抖动 |
 | `chunkCount` | 本次内容增量块数量 |
+| `tokensPerSecond` | 输出速度。可信时是实测值；不可信时退化为保守下限（`tpsBasis: 'floor'`），前端显示成 `≥N` |
+| `tokensPerSecondRaw` | 不做可信度修正的原始计算值，排查用 |
+| `tpsReliable` / `tpsBasis` / `tpsReason` | 速度是否可信、展示口径（`measured` / `floor`）、不可信原因 |
+| `tpsNote` | 口径调整说明（例如思考内容未下发，已改按正文 tokens 计算） |
+| `deliveryMode` / `streamWindow` / `contentChunks` | 投递形态（`stream` / `burst` / `single` / `none`）、首末 token 到达窗口、内容块数 |
+| `reasoningHidden` | `usage` 计了思考 tokens，但上游一个字都没下发 `reasoning_content` |
+
+### 速度虚高与可信度判定
+
+第三方中转站最常见的三种「假高分」，判别逻辑集中在 `speed-metrics.js`：
+
+| 现象 | 成因 | 判定依据 | 处理 |
+| --- | --- | --- | --- |
+| 动辄 1000+ t/s | 网关缓冲后整段下发，`ttft ≈ totalTime`，分母趋近 0 | 内容块数 ≤ 1，或首末 token 窗口 < 150ms | `deliveryMode: single/burst`，速度退化为 `tokens ÷ 总耗时` 的保守下限 |
+| 思考模型虚高数倍 | `usage` 计了 `reasoning_tokens`，但中转站吞掉 `reasoning_content`，分母只覆盖正文那段时间 | `reasoningTokens > 0` 且 `reasoningChars === 0` | 分子退回正文 tokens（`tpsScope: content`），并给出提示 |
+| 仍是异常高值 | 上游攒批后快刷、或时间戳被改写 | 计算值 > `MAX_PLAUSIBLE_TPS`（默认 **500**，可用环境变量 `MAX_PLAUSIBLE_TPS` 放宽） | 标为不可信，展示实测值但不参与排名与均值 |
+
+判定为不可信时，速度卡片显示 `≥N` —— 含义是「真实生成速度至少这么快」（生成 N 个 token 不可能比整段请求更短），
+并挂一条说明 chip；历史记录、多次测试均值、渠道均值、🏆 最快都只采纳可信值。
+`/api/health` 返回 `maxPlausibleTps` 与 `tps-reliability` feature，可据此确认服务端已是新版本。
+
+### Prompt 缓存（命中率优化）
+
+服务端与两个页面都已接入 Prompt Cache 观测与路由：
+
+- `/api/chat` 会自动带 `stream_options: { include_usage: true }`，并解析各家的缓存字段：DeepSeek 的 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`、OpenAI 的 `prompt_tokens_details.cached_tokens`、Anthropic 的 `cache_read_input_tokens` / `cache_creation_input_tokens`。
+- 聊天页会为每个会话生成并持久化 `conversationId`，随请求下发；新建聊天会重置。测速页使用持久化的 `sessionId`，连续测试 / 多次测试共享同一标识。
+- 服务端把稳定标识转成渠道认识的字段：DeepSeek 直连用 `user_id`；OpenAI 直连用 `prompt_cache_key`；中转站额外带 `user`（new-api 的渠道亲和性会用它把同一会话固定到同一上游渠道）。
+- `/api/test-multi` 未显式传 `sessionId` 时会自动生成一个批次级 `sessionId`，保证同一批测试走同一渠道并复用前缀缓存。
+
+命中的前提是**稳定且足够长的前缀**：DeepSeek / OpenAI 的自动缓存通常需要约 **1024 tokens** 的共享前缀（DeepSeek 当前文档不再承诺固定的 64-token 规则，但过短的前缀不会落盘；实践上 1024 tokens 以上命中更稳定）。聊天场景中 system prompt + 历史消息是天然稳定的前缀；如果每轮只有几十 tokens，上游不会建立缓存，命中率必然为 0。页面会显示「前缀约 N tok」并在低于阈值时给出提示。
+
+`cacheReported: false` 时，页面显示「上游未上报缓存字段」——这通常意味着中转站没有透传 usage 中的缓存字段，而不是一定没命中。可换直连渠道或在中转站后台确认 usage 透传设置。
+
+不同厂商的缓存策略不同：DeepSeek / OpenAI 是自动前缀缓存，通常需要约 1024 tokens 的稳定前缀；Qwen/百炼的显式缓存还需要 `cache_control` 且前缀 ≥1024 tokens；Anthropic 原生 Messages API 必须在 `system` / `messages` 中显式写入 `cache_control` 才会缓存。本工具会解析这些厂商的 usage 缓存字段，但不会自动注入 `cache_control`（聊天接口走 OpenAI 兼容格式，原生 Anthropic 请求需自行改造）。
 
 接口均为 OpenAI 兼容协议，请求体示例：
 
@@ -639,11 +824,14 @@ logs/
   "prompt": "请介绍一下量子计算",
   "maxTokens": 512,
   "temperature": 0.7,
-  "thinking": { "enabled": true, "style": "auto", "effort": "high", "budget": "" }
+  "thinking": { "enabled": true, "style": "auto", "effort": "high", "budget": "" },
+  "sessionId": "st-xxxxxxxx"
 }
 ```
 
 `thinking` 为可选项，不传则不下发任何思考参数。服务端按 `style` / `effort` / `budget` 展开成对应渠道认识的字段后合并进请求体（逻辑见 server.js 的 `buildThinkingParams`）。
+
+`sessionId` 为可选项，用于让同一系列的测速请求命中渠道亲和性与前缀缓存；测速页会自动生成并持久化。聊天接口对应字段为 `conversationId`，由聊天页为每个会话生成并持久化。
 
 `/api/test` 的返回中额外包含：
 
@@ -658,9 +846,37 @@ logs/
 ```
 01llmtext/
 ├── server.js          # Express 服务端：测速 / 聊天 / 语音合成 / 链路联调 / 语音对话 + VAD 侧车托管
+├── speed-metrics.js   # 流式指标采集 + 速度可信度判定（整段返回 / 思考被吞 / 超常识上限）
 ├── speed-history.js   # 测速历史存储：清洗、去重、1000 条上限、原子写入
+├── cache-usage.js     # Prompt Cache：usage 字段归一化 / 前缀估算 / 渠道路由标识
+├── llm-endpoint.js    # 端点补全 + 思考参数构造（Node 侧唯一实现，前端 shared.js 仍需同步）
+├── tool-probe.js      # 工具调用探测：11 项探测定义 / SSE 分片拼接 / 三态判定 / 能力汇总
+├── verify/            # 模型验真
+│   ├── index.js       # 编排器：档位、基线对齐、诱饵、NDJSON 事件、报告落盘
+│   ├── lmfpd.js       # 指纹库懒加载 / 本地缓存 / 失败降级 / 定时热更新
+│   ├── baseline.js    # 官方直连基线：存取、按模型/host 自动匹配
+│   ├── upstream.js    # 验真请求层：JSON + SSE 累积，复用端点补全
+│   ├── score.js       # 证据融合 → 六档结论 + 基线对比 + 建议
+│   ├── stats.js       # 多轮指纹汇总 / Wilson 区间 / 二项检验 / 混流判定
+│   ├── store.js       # logs/verify 报告持久化与索引
+│   ├── report.js      # 单文件 HTML 报告渲染（模型对照 / 维度 / 逐题 / 可打印）
+│   ├── probes/        # protocol（协议）/ fingerprint（指纹）/ capability（能力）/ context（上下文窗口）
+│   └── datasets/      # 参数化数学、指令、代码题库 + 程序化判分
 ├── tests/
-│   └── speed-history.test.mjs  # 历史存储单元测试（node --test）
+│   ├── cache-usage.test.mjs    # 缓存字段解析与路由单元测试
+│   ├── chat-cache.test.mjs     # /api/chat 缓存指标端到端测试
+│   ├── speed-metrics.test.mjs  # 速度可信度判定（正常流式 / 整段返回 / 思考被吞 / 超上限）
+│   ├── speed-history.test.mjs  # 历史存储单元测试（node --test）
+│   ├── tool-probe.test.mjs     # 工具探测：分片拼接 / 判定 / mock 上游端到端
+│   ├── verify-datasets.test.mjs # 题库可复现 / 数学与 JSON 判分 / vm 跑代码断言
+│   ├── verify-score.test.mjs   # 六档结论融合与边界（混流优先、指纹缺失不误判降级、基线对比）
+│   ├── verify-stats.test.mjs   # Wilson 区间 / 二项检验 / 多轮混流统计
+│   ├── verify-baseline.test.mjs # 基线存取、模型/host 匹配、路径穿越防护
+│   ├── verify-context.test.mjs  # 长文本构造与 needle 位置
+│   ├── verify-upstream.test.mjs # mock 上游：SSE 累积 / JSON / 400 / 超时
+│   ├── llm-endpoint.test.mjs    # 端点补全 / 思考参数 / 模型版本演进（glm-6、kimi-k4、gpt-7）
+│   ├── verify-report.test.mjs   # 报告渲染：区块完整 / 转义 / 模型名归一化 / 旧报告容错
+│   └── test-multi.test.mjs     # /api/test-multi 接口回归测试
 ├── package.json
 ├── vad_service/       # 免提 VAD 侧车（Python，移植自 realtime-voice-agent）
 │   ├── sidecar.py     # WebSocket 服务：收 PCM → 事件（含 /health）
@@ -676,6 +892,9 @@ logs/
     ├── tts.html       # 语音合成页面（全参数调试 + 波形播放器 + 指标 + 复刻音色拉取）
     ├── pipeline.html  # 链路联调页面（LLM → 流式分句 → TTS → PCM 播放 + 句级时序）
     ├── voice.html     # 语音对话页面（免提 VAD + 录音 + ASR + 多轮对话 + 日志审查）
+    ├── tools.html     # 工具调用页（探测矩阵 + 能力矩阵 + 批量跑 + 导出报告）
+    ├── verify.html    # 模型验真页（档位 + 证据时间线 + 候选条形图 + 历史）
+    ├── verify.js      # 验真页逻辑（NDJSON 消费 / 结论渲染 / 历史报告）
     ├── voice.js       # 语音对话页逻辑：免提编排 / 录音 / 播放器 / 轮次 / 日志渲染
     ├── vad.js         # 免提客户端：麦克风采集 / 16k 推流 / 语音段缓冲 / 并段
     ├── tts-voices.js  # 语音合成音色库（按模型分组的静态数据）
@@ -689,10 +908,11 @@ logs/
 ├── YYYY-MM-DD/<runId>.json   # 每轮对话 / 每次识别的完整日志
 ├── audio/<runId>.{in,out}.wav
 ├── speed-history.json        # 测速历史（最多 1000 条，不含 Key / Prompt / 回复正文）
+├── verify/YYYY-MM-DD/<runId>.json  # 验真报告（探针原始数据、指纹候选、结论；Key 只留尾 4 位）
 └── vad-service.log           # VAD 侧车的 stdout/stderr（排查启动/崩溃）
 ```
 
-> ⚠️ 修改思考参数规则时，`server.js` 与 `public/shared.js` 里的 `buildThinkingParams` **必须同步改**，否则页面预览的参数和实际下发的不一致。
+> ⚠️ 修改思考参数规则时，Node 侧改 `llm-endpoint.js`，并同步 `public/shared.js` 里的同名函数（浏览器不能 import Node 模块），否则页面预览的参数和实际下发的不一致。
 >
 > ⚠️ 修改 TTS 端点路径规则时，`server.js` 的 `TTS_FAMILY_PATH` / `normalizeTtsEndpoint` 与 `tts.html` 里 `MODELS` 的 `family` 字段**必须保持一致**，否则端点预览与实际下发不符。
 

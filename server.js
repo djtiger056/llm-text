@@ -8,6 +8,33 @@ import { randomUUID } from 'crypto';
 import { spawn } from 'child_process';
 import net from 'net';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
+import { runToolProbes, PROBES, DEFAULT_PROBE_IDS, selectProbes } from './tool-probe.js';
+import { StreamMetrics, MAX_PLAUSIBLE_TPS } from './speed-metrics.js';
+import {
+  extractCacheUsage,
+  estimateMessagesTokens,
+  applyCacheRouting,
+  resolveCacheRouting,
+  CACHE_MIN_PREFIX_TOKENS
+} from './cache-usage.js';
+import {
+  ALIYUN_COMPATIBLE_PREFIX,
+  isAliyunBailianHost,
+  normalizeEndpoint,
+  buildThinkingParams
+} from './llm-endpoint.js';
+import {
+  runVerification,
+  runBaseline,
+  verifyOptions,
+  verifyStore,
+  baselineStore,
+  reloadDetector,
+  startBankAutoRefresh,
+  bankStatus,
+  VerifyInputError
+} from './verify/index.js';
+import { renderReportHtml, reportFileName } from './verify/report.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -16,53 +43,7 @@ const PORT = process.env.PORT || 3210;
 const LOG_DIR = process.env.LOG_DIR ? resolve(process.env.LOG_DIR) : join(__dirname, 'logs');
 const speedHistory = new SpeedHistoryStore({ file: join(LOG_DIR, 'speed-history.json') });
 
-/**
- * 阿里云百炼的 OpenAI 兼容前缀是 /compatible-mode/v1，而不是通用的 /v1。
- * 只按 /v1 补全会把地址补到一个不存在的路径 —— 实测上游返回空 body 的 404，
- * 用户只填域名时 100% 撞上，因此这里单独识别。
- */
-const ALIYUN_COMPATIBLE_PREFIX = '/compatible-mode/v1';
-
-/** 百炼主机：主站、国际站、业务空间专属域名（<WorkspaceId>.cn-beijing.maas.aliyuncs.com） */
-function isAliyunBailianHost(hostname) {
-  const h = String(hostname || '').toLowerCase();
-  return h === 'dashscope.aliyuncs.com'
-    || h === 'dashscope-intl.aliyuncs.com'
-    || /\.maas\.aliyuncs\.com$/.test(h);
-}
-
-/** 已经指向具体端点的地址（/chat/completions、/responses、/messages 等）不再补全 */
-function isFullEndpointPath(pathname) {
-  return /\/(chat\/completions|completions|responses|messages)$/i.test(String(pathname || ''));
-}
-
-/**
- * 规范化 API 地址：
- * - 去掉尾部多余斜杠
- * - 填的是 base URL（根路径、/v1、/compatible-mode/v1）时，按服务商补全 OpenAI 兼容端点
- *   （阿里云百炼 → /compatible-mode/v1/chat/completions，其余 → /v1/chat/completions；保留 query 参数）
- */
-function normalizeEndpoint(rawUrl) {
-  let endpoint = String(rawUrl || '').trim().replace(/\/+$/, '');
-  try {
-    const u = new URL(endpoint);
-    const path = u.pathname.replace(/\/+$/, '');
-    if (isFullEndpointPath(path)) return endpoint;
-
-    const aliyun = isAliyunBailianHost(u.hostname);
-    const isBasePath = path === '' || path === '/v1'
-      || path === '/compatible-mode' || path === ALIYUN_COMPATIBLE_PREFIX;
-    if (isBasePath) {
-      const prefix = (aliyun || path.startsWith('/compatible-mode'))
-        ? ALIYUN_COMPATIBLE_PREFIX
-        : '/v1';
-      endpoint = `${u.origin}${prefix}/chat/completions${u.search}`;
-    }
-  } catch {
-    // URL 无效时保持原样，交由 fetch 层报错
-  }
-  return endpoint;
-}
+/* 端点补全与思考参数构造已抽到 ./llm-endpoint.js，供测速 / 工具探测 / 模型验真共用 */
 
 /**
  * 上游非 2xx 时的错误文案。
@@ -87,103 +68,7 @@ function upstreamErrorMessage(endpoint, response, errText) {
   return msg;
 }
 
-/**
- * 思考（推理）参数构造（2026-10 按各家官方文档核对）
- *
- * 各厂商字段并不通用，硬塞会 400，所以先识别厂商，再下发它认的字段：
- *   aliyun     阿里云百炼：enable_thinking + thinking_budget
- *              ⚠️ 不能同时下发 reasoning_effort —— qwen3.8 系列两者并存会直接报错
- *   deepseek   thinking: { type } + reasoning_effort(low/high/max)
- *   openai     reasoning_effort；o 系列 / gpt-5 无法真正关闭
- *   anthropic  thinking: { type, budget_tokens }
- *   thinking   通用 thinking.type（GLM / 豆包等支持该字段的厂商与中转）
- *   none       完全不发送
- *
- * style = auto 时按「地址 → 模型名」自动识别；手动选择可覆盖。
- * ⚠️ 必须与 public/shared.js 中的同名函数保持一致，否则前端预览会与实际下发不一致。
- *
- * @param {{enabled?:boolean, style?:string, effort?:string, budget?:number|string}} input
- * @param {string} url    API 地址（用于识别厂商）
- * @param {string} model  模型名（地址识别不出来时兜底）
- * @returns {Object} 需要合并进请求体的字段
- */
-const EFFORT_BUDGET = { minimal: 1024, low: 2048, medium: 8192, high: 24576, xhigh: 49152 };
-
-/** 厂商探测：地址优先，其次看模型名 —— 中转站地址也能猜对大半场景 */
-function detectThinkingProvider(url, model) {
-  let host = '';
-  try { host = new URL(String(url || '')).hostname.toLowerCase(); } catch { /* 地址无效时忽略 */ }
-  const m = String(model || '').toLowerCase();
-
-  if (isAliyunBailianHost(host)) return 'aliyun';
-  if (/(^|\.)deepseek\.com$/.test(host)) return 'deepseek';
-  if (/(^|\.)anthropic\.com$/.test(host)) return 'anthropic';
-  if (/(^|\.)openai\.com$/.test(host)) return 'openai';
-
-  if (/^(qwen|qwq|qvq)/.test(m)) return 'aliyun';
-  if (/^deepseek/.test(m)) return 'deepseek';
-  if (/^claude/.test(m)) return 'anthropic';
-  if (/^(gpt-|chatgpt|codex|o[1-9](-|$))/.test(m)) return 'openai';
-  if (/^(glm|doubao|kimi-k[3-9])/.test(m)) return 'thinking';
-  return 'generic';
-}
-
-function buildThinkingParams(input, url, model) {
-  const t = input || {};
-  const enabled = t.enabled === true || t.enabled === 'true';
-
-  let style = String(t.style || 'auto');
-  if (style === 'qwen') style = 'aliyun';                 // 兼容旧版渠道里存下的值
-  if (style === 'auto') style = detectThinkingProvider(url, model);
-  if (style === 'generic') style = 'openai';              // 兜底：reasoning_effort 是最通用的写法
-
-  const effort = String(t.effort || 'medium');
-  const custom = Number(t.budget);
-  const budget = (Number.isFinite(custom) && custom > 0)
-    ? Math.round(custom)
-    : (EFFORT_BUDGET[effort] || EFFORT_BUDGET.medium);
-  const m = String(model || '').toLowerCase();
-
-  switch (style) {
-    case 'none':
-      return {};
-
-    case 'aliyun': {
-      // glm-5.3 / kimi-k3 这类「始终思考」的模型传 enable_thinking=false 会被拒，只能选择不发
-      const alwaysThinking = /^glm-5\.[3-9]|^kimi-k3/.test(m);
-      if (!enabled) return alwaysThinking ? {} : { enable_thinking: false };
-      return { enable_thinking: true, thinking_budget: budget };
-    }
-
-    case 'deepseek': {
-      // deepseek-chat / reasoner 是固定模式（分别对应非思考 / 思考），不能按请求切换
-      if (m === 'deepseek-chat' || m === 'deepseek-reasoner') return {};
-      if (!enabled) return { thinking: { type: 'disabled' } };
-      // DeepSeek 只认 low / high / max：minimal→low，medium/high→high，xhigh→max
-      const dsEffort = (effort === 'minimal' || effort === 'low')
-        ? 'low'
-        : (effort === 'xhigh' ? 'max' : 'high');
-      return { thinking: { type: 'enabled' }, reasoning_effort: dsEffort };
-    }
-
-    case 'openai': {
-      if (!enabled) return {};
-      const oe = effort === 'xhigh' ? 'high' : (EFFORT_BUDGET[effort] ? effort : 'medium');
-      return { reasoning_effort: oe };
-    }
-
-    case 'anthropic':
-      return enabled
-        ? { thinking: { type: 'enabled', budget_tokens: budget } }
-        : { thinking: { type: 'disabled' } };
-
-    case 'thinking':
-      return { thinking: { type: enabled ? 'enabled' : 'disabled' } };
-
-    default:
-      return {};
-  }
-}
+/* 思考参数构造见 ./llm-endpoint.js（按厂商识别字段，避免三参数齐发导致 400） */
 
 /**
  * 上游返回 HTTP 200 但不是有效流式响应时的诊断信息
@@ -296,14 +181,14 @@ async function readStaticFile(name) {
 
 /** 预热缓存：启动时把 public 下的 html/js 读进内存 */
 async function warmStaticCache() {
-  const files = ['index.html', 'chat.html', 'tts.html', 'pipeline.html', 'voice.html', 'shared.js', 'voice.js', 'vad.js', 'tts-voices.js'];
+  const files = ['index.html', 'chat.html', 'tts.html', 'pipeline.html', 'voice.html', 'tools.html', 'verify.html', 'shared.js', 'voice.js', 'vad.js', 'tts-voices.js', 'verify.js'];
   for (const name of files) {
     const entry = await readStaticFile(name);
     if (entry) staticCache.set(name, entry); // 文件不存在时跳过，不影响启动
   }
 }
 
-app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|shared\.js|voice\.js|vad\.js|tts-voices\.js)?$/, async (req, res, next) => {
+app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verify\.html|shared\.js|voice\.js|vad\.js|tts-voices\.js|verify\.js)?$/, async (req, res, next) => {
   const name = req.path === '/' ? 'index.html' : req.path.replace(/^\//, '');
   let cached = staticCache.get(name);
 
@@ -347,7 +232,14 @@ app.use(express.static(join(__dirname, 'public'), { maxAge: '1h' }));
  * features 用于前端探测服务端能力（旧版没有该字段，据此提示用户重启）。
  */
 app.get('/api/health', (req, res) => {
-  res.json({ ok: true, name: 'llm-speed-test', features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history'], time: Date.now() });
+  res.json({
+    ok: true,
+    name: 'llm-speed-test',
+    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'tool-test', 'tps-reliability', 'verify'],
+    // 速度可信度判定的常识上限：超过即判为「不可信」，只展示保守下限
+    maxPlausibleTps: MAX_PLAUSIBLE_TPS,
+    time: Date.now()
+  });
 });
 
 /**
@@ -485,7 +377,7 @@ app.post('/api/diagnose', async (req, res) => {
  * @returns {Promise<object>} metrics 对象；参数不合法时返回 { error, status }
  */
 async function runSingleSpeedTest(params) {
-  const { url, apiKey, model, prompt, maxTokens = 512, temperature = 0.7, thinking, channelId, channelName } = params || {};
+  const { url, apiKey, model, prompt, maxTokens = 512, temperature = 0.7, thinking, channelId, channelName, sessionId } = params || {};
 
   if (!url || !apiKey || !model) {
     return { status: 400, error: '缺少必填参数: url, apiKey, model' };
@@ -503,6 +395,9 @@ async function runSingleSpeedTest(params) {
     stream_options: { include_usage: true },
     ...thinkingParams
   };
+  const prefixTokens = estimateMessagesTokens(body.messages);
+  const cacheRouting = resolveCacheRouting({ conversationId: sessionId, url: endpoint, model });
+  applyCacheRouting(body, { conversationId: sessionId, url: endpoint, model });
 
   const metrics = {
     ttft: null,           // 首 token 延迟 ms（含思考模型的思考耗时）
@@ -520,6 +415,14 @@ async function runSingleSpeedTest(params) {
     content: '',          // 模型回复内容（截断）
     reasoningContent: '', // 推理模型的思考内容（截断）
     reasoningTokens: 0,   // 思考 token 数（上游未给则按长度估算）
+    cacheReported: false,
+    cachedTokens: 0,
+    cacheMissTokens: 0,
+    cacheWriteTokens: 0,
+    cacheHitRate: null,
+    prefixTokens,
+    cacheMinPrefixTokens: CACHE_MIN_PREFIX_TOKENS,
+    cacheRouting,
     estimated: false,     // token 数是否为估算值
     appliedThinking: thinkingParams, // 本次实际下发的思考参数（便于确认渠道是否支持）
     error: null
@@ -584,15 +487,9 @@ async function runSingleSpeedTest(params) {
           }
           sawData = true;
           collector.noteLine(collector.lineCount === 0);
+          // 文本累积也交给采集器：它同时认 delta 与「整包 message」两种写法，
+          // 并由上限兜底，避免长回答把内存撑爆
           collector.ingest(json);
-
-          // 保留原文用于结果预览（与采集器并行，互不影响）
-          const delta = json.choices?.[0]?.delta;
-          const deltaText = delta?.content || delta?.reasoning_content || '';
-          if (deltaText) {
-            if (delta?.content) metrics.content += delta.content;
-            else metrics.reasoningContent += delta.reasoning_content;
-          }
         } catch {
           // 忽略解析失败的行
         }
@@ -614,6 +511,8 @@ async function runSingleSpeedTest(params) {
     // 汇总采集器结果到响应（口径与 /api/chat 完全一致）
     Object.assign(metrics, collector.finalize());
     metrics.firstChunkTime = metrics.firstChunk; // 兼容旧字段名
+    metrics.content = collector.contentText;
+    metrics.reasoningContent = collector.reasoningText;
     if (upstreamError) {
       metrics.error = `上游返回错误：${String(upstreamError).slice(0, 500)}`;
     }
@@ -654,7 +553,7 @@ async function runSingleSpeedTest(params) {
  * live 不传/为 false：等整个流结束后一次性返回 JSON（兼容脚本与旧版前端）
  */
 app.post('/api/test', async (req, res) => {
-  const { url, apiKey, model, prompt, maxTokens, temperature, thinking, live, channelId, channelName } = req.body;
+  const { url, apiKey, model, prompt, maxTokens, temperature, thinking, live, channelId, channelName, sessionId } = req.body;
 
   if (!url || !apiKey || !model) {
     return res.status(400).json({ error: '缺少必填参数: url, apiKey, model' });
@@ -674,18 +573,26 @@ app.post('/api/test', async (req, res) => {
       stream_options: { include_usage: true },
       ...thinkingParams
     };
+    const prefixTokens = estimateMessagesTokens(body.messages);
+    const cacheRouting = resolveCacheRouting({ conversationId: sessionId, url: endpoint, model });
+    applyCacheRouting(body, { conversationId: sessionId, url: endpoint, model });
     return proxyChatStream(req, res, {
       endpoint,
       apiKey,
       body,
       timeoutSec: 120,
-      extraMetrics: { appliedThinking: thinkingParams },
+      extraMetrics: {
+        appliedThinking: thinkingParams,
+        prefixTokens,
+        cacheMinPrefixTokens: CACHE_MIN_PREFIX_TOKENS,
+        cacheRouting
+      },
       historyMeta: { model, url, endpoint, channelId, channelName }
     });
   }
 
   const metrics = await runSingleSpeedTest({
-    url, apiKey, model, prompt, maxTokens, temperature, thinking, channelId, channelName
+    url, apiKey, model, prompt, maxTokens, temperature, thinking, channelId, channelName, sessionId
   });
   if (metrics && metrics.status === 400) {
     return res.status(400).json({ error: metrics.error });
@@ -702,163 +609,352 @@ app.post('/api/test', async (req, res) => {
  * 中间件里抛 "res.setHeader is not a function"，让整个接口恒定失败。
  */
 app.post('/api/test-multi', async (req, res) => {
-  const { count = 3, ...params } = req.body;
+  const { count = 3, sessionId, ...params } = req.body;
   const results = [];
 
   // count 容错：非法值回落到 3，避免 NaN 让循环直接跳过
   const total = Math.min(Math.max(Number(count) || 3, 1), 10);
+  // 同一批测试共享会话标识：命中渠道亲和性，且第 2 次起可复用上一次的前缀缓存
+  const batchSessionId = sessionId || ('st-' + randomUUID());
 
   for (let i = 0; i < total; i++) {
-    results.push(await runSingleSpeedTest(params));
+    results.push(await runSingleSpeedTest({ ...params, sessionId: batchSessionId }));
 
     // 间隔 500ms 避免触发限流
     if (i < total - 1) await new Promise(r => setTimeout(r, 500));
   }
 
-  res.json({ results });
+  res.json({ results, sessionId: batchSessionId });
 });
 
 /**
- * 流式指标采集器
- *
- * 与 /api/test 共用一套口径，挂在 /api/chat 的透传链路上：
- * 在把每个 SSE chunk 转发给前端的同时，顺手解析 delta 累积指标，
- * 流结束时通过 __metrics__ 事件回传。
- *
- * 采集项：
- *   ttft           首 token 延迟（思考模型含思考耗时，见thinkingTtft）
- *   thinkingTtft   思考阶段耗时 = 首个 reasoning_content 到达 - 请求发出
- *   answerTtft     首个正文 content 到达 - 请求发出（思考模型体感延迟）
- *   tps            输出速度 = outputTokens / (总耗时 - ttft)
- *   interChunk     相邻 chunk 间隔，用于观察流式抖动
+ * GET /api/tool-probes
+ * 探测项清单：前端据此渲染多选，避免两边硬编码各写一份。
  */
-class StreamMetrics {
-  /**
-   * @param {number} [startTime] 计时基准（performance.now()）。必须在「请求发出之前」取值：
-   *   上游（尤其是经过网关/中转时）常常拖到首个数据块就绪才回响应头，
-   *   若在 fetch resolve 之后才起表，ttft / totalTime 会退化成
-   *   「响应头 → 流结束」的毫秒级假值（首包延迟显示成 0~1ms 的根源）。
-   */
-  constructor(startTime) {
-    this.start = startTime == null ? performance.now() : startTime;
-    this.ttft = null;            // 首个有效 token（content 或 reasoning）延迟
-    this.thinkingTtft = null;    // 首个思考 token 延迟
-    this.answerTtft = null;      // 首个正文 token 延迟
-    this.firstChunk = null;      // 首个 SSE 行到达（含空 delta）
-    this.outputTokens = 0;
-    this.reasoningTokens = 0;
-    this.inputTokens = 0;
-    this.totalTokens = 0;
-    this.hasUsage = false;
-    this.chunkCount = 0;         // 有效内容 chunk 数
-    this.lineCount = 0;          // 收到的 data 行总数
-    this.contentChars = 0;
-    this.reasoningChars = 0;
-    this.interChunks = [];       // 相邻有效 chunk 间隔
-    this._lastContentAt = null;
+app.get('/api/tool-probes', (req, res) => {
+  res.json({
+    probes: PROBES.map(p => ({
+      id: p.id,
+      label: p.label,
+      format: p.format,
+      desc: p.desc,
+      advanced: !!p.advanced,
+      defaultOn: DEFAULT_PROBE_IDS.includes(p.id)
+    })),
+    defaultOn: DEFAULT_PROBE_IDS
+  });
+});
+
+/**
+ * POST /api/tool-test
+ * Body: { url, apiKey, model, probes, timeoutSec, maxTokens, thinking, stream }
+ *
+ * 逐项探测上游是否支持工具调用、支持哪种格式。
+ * 默认返回 NDJSON 流（每完成一项写一行），前端能实时看到结果逐条落地；
+ * 传 stream:false 则等全部跑完一次性返回 JSON，方便脚本调用。
+ *
+ * 事件格式：
+ *   {"type":"start",  "endpoint": "...", "model": "...", "probes": [...]}
+ *   {"type":"probe",  "result": {...}, "index": 0, "total": 8}
+ *   {"type":"summary","capabilities": {...}, "conclusion": {...}}
+ */
+app.post('/api/tool-test', async (req, res) => {
+  const { url, apiKey, model, probes, timeoutSec, maxTokens, thinking, stream } = req.body || {};
+
+  if (!url || !apiKey || !model) {
+    return res.status(400).json({ error: '缺少必填参数: url, apiKey, model' });
   }
 
-  /** 处理一个已解析的 SSE payload */
-  ingest(payload) {
-    const now = performance.now();
-
-    if (payload.usage) {
-      this.hasUsage = true;
-      const u = payload.usage;
-      this.outputTokens = u.completion_tokens || u.output_tokens || this.outputTokens;
-      this.inputTokens = u.prompt_tokens || u.input_tokens || 0;
-      this.totalTokens = u.total_tokens || 0;
-      const d = u.completion_tokens_details || u.output_tokens_details || {};
-      this.reasoningTokens = d.reasoning_tokens || d.reasoningTokens || this.reasoningTokens;
-    }
-
-    const delta = payload.choices?.[0]?.delta;
-    if (!delta) return;
-
-    const content = delta.content || '';
-    const reasoning = delta.reasoning_content || delta.reasoning || '';
-    if (!content && !reasoning) return;
-
-    if (this.ttft === null) this.ttft = now - this.start;
-
-    if (reasoning) {
-      this.reasoningChars += reasoning.length;
-      if (this.thinkingTtft === null) this.thinkingTtft = now - this.start;
-    }
-
-    if (content) {
-      this.contentChars += content.length;
-      if (this.answerTtft === null) this.answerTtft = now - this.start;
-    }
-
-    // 相邻 chunk 间隔（衡量流式是否均匀）
-    if (this._lastContentAt !== null) this.interChunks.push(Math.round(now - this._lastContentAt));
-    this._lastContentAt = now;
-    this.chunkCount++;
+  let endpoint;
+  try {
+    endpoint = normalizeEndpoint(url);
+  } catch {
+    return res.status(400).json({ error: 'URL 格式无效，应以 http:// 或 https:// 开头' });
   }
 
-  noteLine(isFirstDataLine) {
-    this.lineCount++;
-    if (isFirstDataLine && this.firstChunk === null) {
-      this.firstChunk = Math.round(performance.now() - this.start);
+  // 思考参数复用测速页那一套厂商识别逻辑：开关打开时才下发，且只发该厂商认的字段
+  const thinkingParams = buildThinkingParams(thinking, url, model);
+  const common = {
+    chatEndpoint: endpoint,
+    apiKey,
+    model,
+    probes: probes || DEFAULT_PROBE_IDS,
+    timeoutSec: Number(timeoutSec) > 0 ? Number(timeoutSec) : 60,
+    maxTokens,
+    thinkingParams
+  };
+
+  if (stream === false) {
+    try {
+      const out = await runToolProbes(common);
+      return res.json(out);
+    } catch (err) {
+      return res.status(500).json({ error: friendlyError(err) });
     }
   }
 
-  /** 流结束后汇总 */
-  finalize() {
-    const totalTime = Math.round(performance.now() - this.start);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no'); // 反代下别缓冲，否则前端看不到逐项进度
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
-    // 上游没给 usage 时按字符估算（中文约 1.5 字符/token）
-    const estimated = !this.hasUsage && (this.contentChars + this.reasoningChars) > 0;
-    if (!this.outputTokens && estimated) {
-      this.outputTokens = Math.max(1, Math.round((this.contentChars + this.reasoningChars) / 1.5));
-    }
-    if (!this.reasoningTokens && this.reasoningChars) {
-      this.reasoningTokens = Math.max(1, Math.round(this.reasoningChars / 1.5));
-    }
-    if (!this.totalTokens && (this.inputTokens || this.outputTokens)) {
-      this.totalTokens = this.inputTokens + this.outputTokens;
-    }
+  const write = (obj) => {
+    if (res.writableEnded) return;
+    try {
+      res.write(JSON.stringify(obj) + '\n');
+    } catch { /* 客户端已断开，忽略 */ }
+  };
 
-    let tokensPerSecond = 0;
-    if (this.outputTokens && this.ttft) {
-      const genSec = (totalTime - this.ttft) / 1000;
-      tokensPerSecond = genSec > 0
-        ? Math.round((this.outputTokens / genSec) * 100) / 100
-        : 0;
-    }
+  // 前端切走 / 关页面时中止后续请求，避免白跑一堆探测。
+  // ⚠️ 必须监听 res 而不是 req：IncomingMessage 的 'close' 在请求体读完后就会触发，
+  // 用它判断会让整个探测在第一个请求结束前就被标记成「已断开」，结果一条都回不去。
+  let aborted = false;
+  res.on('close', () => { if (!res.writableEnded) aborted = true; });
 
-    // chunk 间隔统计：均值 / 最大抖动，用于观察流式稳定性
-    let interAvg = null, interMax = null;
-    if (this.interChunks.length) {
-      interAvg = Math.round(this.interChunks.reduce((a, b) => a + b, 0) / this.interChunks.length);
-      interMax = Math.max(...this.interChunks);
-    }
+  write({
+    type: 'start',
+    endpoint,
+    model,
+    probeCount: selectProbes(common.probes).length,
+    thinkingParams
+  });
 
-    const ttftRounded = this.ttft === null ? null : Math.round(this.ttft);
-
-    return {
-      ttft: ttftRounded,
-      thinkingTtft: this.thinkingTtft === null ? null : Math.round(this.thinkingTtft),
-      answerTtft: this.answerTtft === null ? null : Math.round(this.answerTtft),
-      // 思考模型：正文延迟才是用户体感的"首字延迟"，单列出来方便对比
-      firstChunk: this.firstChunk,
-      totalTime,
-      outputTokens: this.outputTokens,
-      reasoningTokens: this.reasoningTokens,
-      inputTokens: this.inputTokens,
-      totalTokens: this.totalTokens,
-      tokensPerSecond,
-      chunkCount: this.chunkCount,
-      lineCount: this.lineCount,
-      interChunkAvg: interAvg,
-      interChunkMax: interMax,
-      contentChars: this.contentChars,
-      reasoningChars: this.reasoningChars,
-      estimated
-    };
+  try {
+    const out = await runToolProbes({
+      ...common,
+      onResult: (result, index, total) => {
+        if (aborted) return;
+        write({ type: 'probe', result, index, total });
+      }
+    });
+    write({
+      type: 'summary',
+      endpoint: out.endpoint,
+      model: out.model,
+      elapsed: out.elapsed,
+      capabilities: out.capabilities,
+      conclusion: out.conclusion
+    });
+  } catch (err) {
+    write({ type: 'error', error: friendlyError(err) });
+  } finally {
+    if (!res.writableEnded) res.end();
   }
-}
+});
+
+/**
+ * 模型验真（中转站是否换模型 / 降智 / 混流）
+ *
+ * GET  /api/verify/options        档位、参考库状态、免责声明
+ * GET  /api/verify/bank           参考库版本（轻量轮询用）
+ * POST /api/verify/bank/refresh   重载参考库（上游新增模型后同步，body.force 强制重下载）
+ * POST /api/verify/run            NDJSON 流式检测
+ * GET  /api/verify/history        报告列表
+ * GET  /api/verify/history/:id    单份报告
+ * DEL  /api/verify/history/:id    删除报告
+ */
+app.get('/api/verify/options', (req, res) => {
+  try {
+    res.json({ ok: true, ...verifyOptions() });
+  } catch (err) {
+    res.status(500).json({ error: `读取验真配置失败：${err.message}` });
+  }
+});
+
+app.get('/api/verify/bank', (req, res) => {
+  try {
+    res.json({ ok: true, bank: bankStatus() });
+  } catch (err) {
+    res.status(500).json({ error: `读取参考库状态失败：${err.message}` });
+  }
+});
+
+/**
+ * 重载参考库。
+ * force=false：复用磁盘缓存（SDK 在缓存过期时会先返回旧数据再后台下载），秒回；
+ * force=true ：丢掉缓存强制重新下载，用于「上游确实加了新模型，但本地还是旧的」。
+ */
+app.post('/api/verify/bank/refresh', async (req, res) => {
+  const force = !!(req.body && req.body.force);
+  try {
+    const result = await reloadDetector({ force });
+    res.status(result.ok ? 200 : 502).json({
+      ok: result.ok,
+      bank: bankStatus(),
+      changed: result.changed,
+      previous: result.previous,
+      builtAt: result.builtAt,
+      ...(result.ok ? {} : { error: `参考库刷新失败：${result.error}` })
+    });
+  } catch (err) {
+    res.status(500).json({ error: `参考库刷新失败：${err.message}` });
+  }
+});
+
+app.get('/api/verify/history', async (req, res) => {
+  try {
+    const runs = await verifyStore.listRuns(Number(req.query.limit) || 30);
+    res.json({ ok: true, runs });
+  } catch (err) {
+    res.status(500).json({ error: `读取验真历史失败：${err.message}` });
+  }
+});
+
+/**
+ * 基线：用官方直连跑同一套题，作为能力对比的参照。
+ * 只保存题目结果与配置，不保存完整 Key。
+ */
+app.get('/api/verify/baselines', async (req, res) => {
+  try {
+    const baselines = await baselineStore.listBaselines();
+    res.json({ ok: true, baselines });
+  } catch (err) {
+    res.status(500).json({ error: `读取基线失败：${err.message}` });
+  }
+});
+
+app.delete('/api/verify/baselines/:id', async (req, res) => {
+  try {
+    const ok = await baselineStore.deleteBaseline(req.params.id);
+    if (!ok) return res.status(404).json({ error: '基线不存在' });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: `删除基线失败：${err.message}` });
+  }
+});
+
+app.post('/api/verify/baseline/run', async (req, res) => {
+  const params = req.body || {};
+  if (!params.url || !params.apiKey || !params.model) {
+    return res.status(400).json({ error: '缺少必填参数: url, apiKey, model' });
+  }
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const write = (obj) => {
+    if (res.writableEnded) return;
+    try { res.write(JSON.stringify(obj) + '\n'); } catch { /* 客户端已断开 */ }
+  };
+
+  let aborted = false;
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+      controller.abort();
+    }
+  });
+
+  try {
+    await runBaseline(params, {
+      signal: controller.signal,
+      onEvent: (event) => { if (!aborted) write(event); }
+    });
+  } catch (err) {
+    if (!aborted && !res.writableEnded) {
+      write({ type: 'error', message: err && err.message ? err.message : String(err) });
+    }
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+app.get('/api/verify/history/:id', async (req, res) => {
+  try {
+    const run = await verifyStore.getRun(req.params.id);
+    if (!run) return res.status(404).json({ error: '报告不存在' });
+    res.json({ ok: true, run });
+  } catch (err) {
+    res.status(500).json({ error: `读取报告失败：${err.message}` });
+  }
+});
+
+/**
+ * 单文件 HTML 报告：自带样式、无外部资源，可离线打开 / 发人 / 打印成 PDF。
+ * ?download=1 走附件下载，否则浏览器直接渲染（新窗口查看）。
+ */
+app.get('/api/verify/report/:id', async (req, res) => {
+  try {
+    const run = await verifyStore.getRun(req.params.id);
+    if (!run) return res.status(404).type('text').send('报告不存在');
+
+    const html = renderReportHtml(run);
+    res.type('html');
+    if (req.query.download === '1') {
+      const name = reportFileName(run);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${name}"; filename*=UTF-8''${encodeURIComponent(name)}`
+      );
+    }
+    res.send(html);
+  } catch (err) {
+    res.status(500).type('text').send(`生成报告失败：${err.message}`);
+  }
+});
+
+app.delete('/api/verify/history/:id', async (req, res) => {
+  try {
+    const ok = await verifyStore.deleteRun(req.params.id);
+    if (!ok) return res.status(404).json({ error: '报告不存在' });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: `删除报告失败：${err.message}` });
+  }
+});
+
+app.post('/api/verify/run', async (req, res) => {
+  const params = req.body || {};
+  if (!params.url || !params.apiKey || !params.model) {
+    return res.status(400).json({ error: '缺少必填参数: url, apiKey, model' });
+  }
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const write = (obj) => {
+    if (res.writableEnded) return;
+    try { res.write(JSON.stringify(obj) + '\n'); } catch { /* 客户端已断开 */ }
+  };
+
+  // 同 /api/tool-test：必须监听 res 而不是 req，否则请求体读完就会误判为断开
+  let aborted = false;
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+      controller.abort();
+    }
+  });
+
+  try {
+    await runVerification(params, {
+      signal: controller.signal,
+      onEvent: (event) => { if (!aborted) write(event); }
+    });
+  } catch (err) {
+    // runVerification 内部已经发过 error + done，这里只兜底防止连接挂住
+    if (!aborted && !res.writableEnded) {
+      write({ type: 'error', message: err && err.message ? err.message : String(err) });
+    }
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+});
+
+/*
+ * 流式指标采集器（StreamMetrics）与「速度可信度」判定已抽到 ./speed-metrics.js。
+ * 1000+ t/s 这类虚高值的成因（非真流式整段返回 / 思考内容被吞 / 时间戳失真）
+ * 都在那里统一判定，并由 tests/speed-metrics.test.mjs 覆盖。
+ */
 
 /**
  * 通用流式代理：把上游 OpenAI 兼容 SSE 透传给浏览器，同时用 StreamMetrics 采集速度指标，
@@ -1002,7 +1098,7 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
  * 同时采集速度指标，流结束时以 `data: {"__metrics__": {...}}` 事件回传
  */
 app.post('/api/chat', async (req, res) => {
-  const { url, apiKey, model, messages, maxTokens = 2048, temperature = 0.7, thinking } = req.body;
+  const { url, apiKey, model, messages, maxTokens = 2048, temperature = 0.7, thinking, conversationId, sessionId } = req.body;
 
   if (!url || !apiKey || !model) {
     return res.status(400).json({ error: '缺少必填参数: url, apiKey, model' });
@@ -1018,10 +1114,25 @@ app.post('/api/chat', async (req, res) => {
     max_tokens: maxTokens,
     temperature,
     stream: true,
+    stream_options: { include_usage: true },
     ...buildThinkingParams(thinking, url, model)
   };
+  const cacheSessionId = conversationId || sessionId;
+  const prefixTokens = estimateMessagesTokens(messages);
+  const cacheRouting = resolveCacheRouting({ conversationId: cacheSessionId, url: endpoint, model });
+  applyCacheRouting(body, { conversationId: cacheSessionId, url: endpoint, model });
 
-  return proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec: 180 });
+  return proxyChatStream(req, res, {
+    endpoint,
+    apiKey,
+    body,
+    timeoutSec: 180,
+    extraMetrics: {
+      prefixTokens,
+      cacheMinPrefixTokens: CACHE_MIN_PREFIX_TOKENS,
+      cacheRouting
+    }
+  });
 });
 
 /* ==========================================================================
@@ -2516,7 +2627,7 @@ async function consumeLlmStream({ endpoint, apiKey, body, signal, t0, timeoutSec
 
         const delta = json.choices && json.choices[0] && json.choices[0].delta;
         if (!delta) continue;
-        const reasoning = delta.reasoning_content || delta.reasoning || '';
+        const reasoning = delta.reasoning_content || delta.reasoning || delta.thinking || '';
         const content = delta.content || '';
         if (reasoning && onReasoning) onReasoning(reasoning);
         if (content && onDelta) onDelta(content);
@@ -4136,7 +4247,14 @@ const httpServer = app.listen(PORT, () => {
   console.log(`  ➜ 聊天页面: http://localhost:${PORT}/chat.html`);
   console.log(`  ➜ 语音测试: http://localhost:${PORT}/tts.html`);
   console.log(`  ➜ 链路联调: http://localhost:${PORT}/pipeline.html`);
-  console.log(`  ➜ 语音对话: http://localhost:${PORT}/voice.html\n`);
+  console.log(`  ➜ 语音对话: http://localhost:${PORT}/voice.html`);
+  console.log(`  ➜ 工具调用: http://localhost:${PORT}/tools.html`);
+  console.log(`  ➜ 模型验真: http://localhost:${PORT}/verify.html\n`);
+
+  // 参考库热更新：上游新增模型后数据层自己跟上，不需要改代码重启
+  // （定时器已 unref，不阻塞进程退出；间隔由 VERIFY_BANK_REFRESH_HOURS 控制，默认 6 小时）
+  startBankAutoRefresh();
+
   // 免提模式需要本地 VAD 侧车：异步拉起，失败不影响主服务（页面会给出提示）
   ensureVad()
     .then((st) => {
