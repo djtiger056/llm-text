@@ -7,6 +7,7 @@
 import { callJson } from '../upstream.js';
 import { summarizeCapability } from '../stats.js';
 import { looksLikeThinkingModel } from '../../llm-endpoint.js';
+import { extractSvg } from '../datasets/visual.js';
 
 function contentOf(json) {
   if (!json) return '';
@@ -77,8 +78,22 @@ export async function runCapability(ctx, questions, onResult) {
       }
     }
 
-    const partial = !checkRes.pass && q.type === 'code' && Number(checkRes.passed) > 0;
+    const partial = !checkRes.pass
+      && (q.type === 'code' || q.type === 'visual')
+      && Number(checkRes.passed) > 0;
     const score = checkRes.pass ? 1 : (partial ? 0.5 : 0);
+
+    /*
+     * 可视化题的正文是整段 HTML/SVG，answer 只留 1200 字会把图截断，
+     * 报告里就没法渲染了。所以单独存一份提取后的 SVG（限制 240KB 防止畸形输出撑爆报告）。
+     */
+    let svg = null;
+    if (q.type === 'visual') {
+      try {
+        const raw = extractSvg(answer);
+        if (raw) svg = raw.length > 240_000 ? null : raw;
+      } catch { svg = null; }
+    }
 
     if (answer) {
       samples++;
@@ -97,8 +112,11 @@ export async function runCapability(ctx, questions, onResult) {
       id: q.id,
       type: q.type,
       label: q.label,
-      prompt: q.prompt.slice(0, 300),
+      // 糖果题这类题面带表格，300 字会被截断，放宽到 1200
+      prompt: q.prompt.slice(0, 1200),
       answer: answer.slice(0, 1200),
+      // 可视化题单独的完整 SVG（报告里直接渲染）
+      svg: svg || undefined,
       pass: !!checkRes.pass,
       partial: !!partial,
       score,

@@ -253,6 +253,27 @@ function renderFingerprintSamples(fp) {
   </section>`;
 }
 
+/**
+ * 把模型生成的 SVG 渲染成图。
+ *
+ * 用 <img src="data:image/svg+xml;base64,..."> 而不是内联注入：
+ * 在 img 上下文里 SVG 不会执行脚本，模型输出里带 <script> 也伤不到打开报告的人。
+ */
+function renderSvgFigure(svg, label) {
+  if (!svg) return '';
+  try {
+    const b64 = Buffer.from(String(svg), 'utf8').toString('base64');
+    // 不加 loading="lazy"：报告常被整页打印成 PDF 或直接截图存档，
+    // 懒加载在离屏/无头场景下不会触发，会留下一片白框。
+    return `
+      <div class="svg-box">
+        <img src="data:image/svg+xml;base64,${b64}" alt="${esc(label || '模型生成的 SVG')}">
+      </div>`;
+  } catch {
+    return '';
+  }
+}
+
 function renderCapability(cap) {
   const results = (cap && Array.isArray(cap.results)) ? cap.results : [];
   if (!results.length) return '';
@@ -268,11 +289,12 @@ function renderCapability(cap) {
           <td class="mono">${i + 1}</td>
           <td>${esc(r.label || r.type || '')}</td>
           <td class="q-cell">
-            <details>
+            <details${r.type === 'visual' ? ' open' : ''}>
               <summary>${esc(String(r.prompt || '').slice(0, 90))}${String(r.prompt || '').length > 90 ? '…' : ''}</summary>
               <div class="detail-block">
                 <div class="detail-label">完整题面</div>
                 <pre>${esc(r.prompt || '')}</pre>
+                ${r.svg ? `<div class="detail-label">渲染效果（模型生成的 SVG）</div>${renderSvgFigure(r.svg, r.label)}` : ''}
                 <div class="detail-label">模型回答</div>
                 <pre>${esc(r.answer || '（空）')}</pre>
                 ${r.error ? `<div class="detail-label">判分说明</div><pre class="err">${esc(r.error)}</pre>` : ''}
@@ -425,6 +447,11 @@ export function renderReportHtml(run) {
   .round-block:last-child { margin-bottom: 0; }
   .round-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; font-size: 0.88rem; }
   .preview { color: #c9d1d9; font-size: 0.78rem; word-break: break-word; }
+  .svg-box {
+    margin: 8px 0 4px; padding: 12px; background: #fff; border: 1px solid var(--border);
+    border-radius: 8px; text-align: center;
+  }
+  .svg-box img { max-width: 100%; max-height: 420px; height: auto; display: inline-block; }
   footer { color: var(--muted); font-size: 0.76rem; text-align: center; margin-top: 26px; line-height: 1.8; }
   @media print {
     :root { --bg: #fff; --panel: #fff; --border: #ddd; --text: #111; --muted: #666; }

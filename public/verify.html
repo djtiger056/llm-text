@@ -389,6 +389,43 @@
     .confidence { margin-left: auto; font-size: 0.74rem; color: var(--text-muted); font-family: var(--font-mono); }
 
     .dims { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 9px; }
+    /* 答题明细：默认折叠，点开看题面 / 回答 / SVG */
+    .cap-list { display: flex; flex-direction: column; gap: 6px; }
+    .cap-item {
+      border: 1px solid var(--glass-border); border-radius: 9px;
+      background: rgba(0, 0, 0, 0.15); overflow: hidden;
+    }
+    .cap-head {
+      display: flex; align-items: center; gap: 9px; padding: 8px 11px;
+      cursor: pointer; font-size: 0.78rem; user-select: none;
+    }
+    .cap-head:hover { background: rgba(255, 255, 255, 0.04); }
+    .cap-idx { font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-muted); min-width: 20px; }
+    .cap-label { font-weight: 600; color: var(--text-secondary); }
+    .cap-got { flex: 1; color: var(--text-muted); font-size: 0.72rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cap-flag { font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 5px; }
+    .cap-flag.ok { color: var(--success); background: rgba(63, 185, 80, 0.14); }
+    .cap-flag.warn { color: var(--warning); background: rgba(210, 153, 34, 0.16); }
+    .cap-flag.bad { color: var(--danger); background: rgba(248, 81, 73, 0.14); }
+    .cap-body { display: none; padding: 0 11px 11px; }
+    .cap-item.open .cap-body { display: block; }
+    .cap-block-label {
+      font-size: 0.68rem; color: var(--text-muted); text-transform: uppercase;
+      letter-spacing: 0.04em; margin: 10px 0 5px;
+    }
+    .cap-pre {
+      margin: 0; padding: 9px 11px; background: rgba(0, 0, 0, 0.3);
+      border: 1px solid var(--glass-border); border-radius: 7px;
+      font-family: var(--font-mono); font-size: 0.72rem; line-height: 1.6;
+      white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto;
+      color: var(--text-secondary);
+    }
+    .cap-pre.err { color: var(--danger); }
+    .cap-svg {
+      margin: 6px 0 2px; padding: 10px; background: #fff; border-radius: 8px;
+      text-align: center; border: 1px solid var(--glass-border);
+    }
+    .cap-svg img { max-width: 100%; max-height: 360px; height: auto; display: inline-block; }
     .dim {
       padding: 10px 12px;
       border-radius: 10px;
@@ -632,6 +669,10 @@
       <div>
         <div class="section-title" style="margin-bottom:8px">指纹候选 <span class="spacer"></span><span class="sc-hint" style="margin:0" id="fpNote"></span></div>
         <div class="bars" id="candidates"><div class="empty">没有有效归因</div></div>
+      </div>
+      <div id="capSection" style="display:none">
+        <div class="section-title" style="margin-bottom:8px">答题明细 <span class="spacer"></span><span class="sc-hint" style="margin:0" id="capHint"></span></div>
+        <div class="cap-list" id="capList"></div>
       </div>
       <div class="suggestions" id="suggestions"></div>
       <div class="cost" id="cost"></div>

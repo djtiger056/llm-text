@@ -58,7 +58,10 @@
     $('runBtn').disabled = busy;
     $('collectBaselineBtn').disabled = busy;
     $('cancelBtn').style.display = busy ? '' : 'none';
-    if (busy) $('exportBtn').disabled = true;
+    if (busy) {
+      $('exportBtn').disabled = true;
+      renderCapabilityDetails([]);   // 清掉上一轮的答题明细，避免和新结果混淆
+    }
   }
 
   /**
@@ -436,6 +439,80 @@
       }
     }
     $('cost').textContent = parts.join(' · ');
+
+    renderCapabilityDetails(cap.results || []);
+  }
+
+  /**
+   * 答题明细：默认折叠，点开看完整题面、模型原话，可视化题直接渲染 SVG。
+   *
+   * 折叠而不是全展开，是因为一道糖果题的推理可能有上千字，
+   * 12 题全铺开会把结论挤出屏幕。
+   */
+  function renderCapabilityDetails(results) {
+    var section = $('capSection');
+    var box = $('capList');
+    if (!section || !box) return;
+
+    if (!results.length) {
+      section.style.display = 'none';
+      box.innerHTML = '';
+      return;
+    }
+
+    section.style.display = '';
+    box.innerHTML = '';
+
+    results.forEach(function (r, i) {
+      var tone = r.pass ? 'ok' : (r.partial ? 'warn' : 'bad');
+      var flag = r.pass ? '通过' : (r.partial ? '部分' : '未过');
+
+      var item = document.createElement('div');
+      // 可视化题默认展开：图本身就是结论，折叠起来等于没展示
+      item.className = 'cap-item' + (r.type === 'visual' ? ' open' : '');
+
+      var head = document.createElement('div');
+      head.className = 'cap-head';
+      head.innerHTML =
+        '<span class="cap-idx">' + (i + 1) + '</span>' +
+        '<span class="cap-label">' + esc(r.label || r.type || '') + '</span>' +
+        '<span class="cap-got">' + esc(r.got == null ? '' : r.got) + '</span>' +
+        '<span class="cap-flag ' + tone + '">' + flag + '</span>';
+
+      var body = document.createElement('div');
+      body.className = 'cap-body';
+
+      var html = '';
+      html += '<div class="cap-block-label">题面</div><pre class="cap-pre">' + esc(r.prompt || '') + '</pre>';
+
+      if (r.svg) {
+        // img 上下文里的 SVG 不执行脚本，模型输出带 <script> 也安全
+        var b64 = '';
+        try { b64 = btoa(unescape(encodeURIComponent(r.svg))); } catch (e) { b64 = ''; }
+        if (b64) {
+          html += '<div class="cap-block-label">渲染效果</div>' +
+            '<div class="cap-svg"><img alt="' + esc(r.label || '模型生成的 SVG') +
+            '" src="data:image/svg+xml;base64,' + b64 + '"></div>';
+        }
+      }
+
+      html += '<div class="cap-block-label">模型回答</div><pre class="cap-pre">' + esc(r.answer || '（空）') + '</pre>';
+      if (r.error) {
+        html += '<div class="cap-block-label">判分说明</div><pre class="cap-pre err">' + esc(r.error) + '</pre>';
+      }
+      if (r.finishReason && r.finishReason !== 'stop') {
+        html += '<div class="cap-block-label">finish_reason</div><pre class="cap-pre">' + esc(r.finishReason) + '</pre>';
+      }
+      body.innerHTML = html;
+
+      head.addEventListener('click', function () { item.classList.toggle('open'); });
+
+      item.appendChild(head);
+      item.appendChild(body);
+      box.appendChild(item);
+    });
+
+    $('capHint').textContent = results.length + ' 题，点标题展开看回答';
   }
 
   /* ---------- 请求 ---------- */
@@ -698,7 +775,8 @@
           fingerprint: fpSummary,
           capability: {
             total: run.capability ? run.capability.summary.total : 0,
-            passed: run.capability ? run.capability.summary.passed : 0
+            passed: run.capability ? run.capability.summary.passed : 0,
+            results: run.capability ? (run.capability.results || []) : []
           },
           baseline: run.baseline || null,
           context: run.context || null,
@@ -765,6 +843,11 @@
     loadBaselines();
     checkHealth();
     bindBankRefresh();
+
+    // ?id=<runId> 直接打开某条历史（可收藏 / 分享单次结果）
+    var autoId = '';
+    try { autoId = new URLSearchParams(location.search).get('id') || ''; } catch (e) { autoId = ''; }
+    if (autoId) setTimeout(function () { openReport(autoId); }, 250);
 
     $('runBtn').addEventListener('click', run);
     $('cancelBtn').addEventListener('click', cancel);

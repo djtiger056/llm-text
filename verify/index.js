@@ -520,7 +520,9 @@ export async function runVerification(params, { onEvent, signal } = {}) {
         passRate: capability.summary.passRate,
         byType: capability.summary.byType,
         thinking: capability.thinking,
-        truncation: capability.truncation
+        truncation: capability.truncation,
+        // 逐题明细给页面用（answer 已截断到 1200，svg 单独存），报告另有一份
+        results: capability.results
       },
       context: {
         verdict: contextProbe.verdict,
