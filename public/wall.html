@@ -8,9 +8,15 @@
   <link rel="stylesheet" href="/monitor.css">
 </head>
 <body class="wall">
+  <div class="wall-fx" aria-hidden="true"></div>
   <div class="wall-top">
-    <div class="wall-title">渠道健康监控 <span>·</span> 中控大屏</div>
+    <div class="wall-title">
+      <i class="title-mark"></i>
+      <span class="title-cn">渠道健康监控 <em>/</em> 中控大屏</span>
+      <span class="title-en">CHANNEL HEALTH · OPS CENTER</span>
+    </div>
     <div class="wall-live"><i class="pulse"></i><span id="liveText">连接中</span></div>
+    <div class="sys-badge" id="sysBadge">系统自检中</div>
     <div class="wall-meta">
       <span>数据延迟 <b id="delay">—</b></span>
       <span>第 <b id="pageText">1/1</b> 页</span>
@@ -108,6 +114,13 @@
       $('kpis').innerHTML = cells.map(([k, v, cls]) =>
         '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + cls + '">' + v + '</div></div>'
       ).join('');
+      const badge = $('sysBadge');
+      if (badge) {
+        const down = s.down ?? 0, degraded = s.degraded ?? 0;
+        if (down > 0) { badge.className = 'sys-badge bad'; badge.innerHTML = '<i class="pulse"></i>系统告警 · ' + down + ' 个故障'; }
+        else if (degraded > 0) { badge.className = 'sys-badge warn'; badge.innerHTML = '<i class="pulse"></i>注意 · ' + degraded + ' 个降级'; }
+        else { badge.className = 'sys-badge ok'; badge.innerHTML = '<i class="pulse"></i>系统正常'; }
+      }
     }
 
     function errorLine(c) {
@@ -132,7 +145,7 @@
         '</div>' +
         '<div class="ch-model" title="' + esc(c.model) + '">' + esc(c.model) + '</div>' +
         '<div class="ch-mid">' +
-          '<div class="ch-score ' + scoreCls + '">' + Math.round(c.score || 0) + '<small>健康度</small></div>' +
+          '<div class="ch-score ' + scoreCls + '" style="--pct:' + Math.max(0, Math.min(100, Math.round(c.score || 0))) + '"><span>' + Math.round(c.score || 0) + '</span><small>健康度</small></div>' +
           '<div class="ch-metrics">' +
             '可用率 <b>' + pct(c.availability) + '</b><br>' +
             'P95 <b>' + ms(c.p95) + '</b> · <b>' + ago(c.lastProbeAt) + '</b>' +

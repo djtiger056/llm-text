@@ -344,8 +344,108 @@ body.wall {
 }
 .empty b { color: var(--text); font-size: 1rem; }
 
+/* ---------------- 科技风 / HUD 大屏增强 ---------------- */
+:root {
+  --tech: #22d3ee;
+  --tech2: #3b82f6;
+  --hud: rgba(125, 211, 252, 0.38);
+}
+
+/* 背景网格 + 缓慢下移的扫描光带（纯 CSS，零外链） */
+.wall-fx {
+  position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden;
+  background-image:
+    linear-gradient(rgba(56, 189, 248, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.045) 1px, transparent 1px);
+  background-size: 48px 48px;
+  -webkit-mask-image: radial-gradient(ellipse at 50% 38%, #000 32%, transparent 94%);
+  mask-image: radial-gradient(ellipse at 50% 38%, #000 32%, transparent 94%);
+}
+.wall-fx::after {
+  content: ''; position: absolute; left: 0; right: 0; height: 340px;
+  background: linear-gradient(180deg, transparent 0%, rgba(34, 211, 238, 0.018) 42%, rgba(34, 211, 238, 0.055) 72%, rgba(34, 211, 238, 0.018) 90%, transparent 100%);
+  animation: wall-scan 11s linear infinite;
+}
+@keyframes wall-scan { from { transform: translateY(-220px); } to { transform: translateY(112vh); } }
+
+/* 标题：竖向霓虹标 + 渐变字 + 英文副标 */
+.wall-title { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.title-mark { width: 4px; height: 21px; border-radius: 2px; flex: none; background: linear-gradient(180deg, var(--tech), var(--tech2)); box-shadow: 0 0 13px rgba(34, 211, 238, 0.85); }
+.title-cn {
+  font-size: 1.16rem; font-weight: 700; letter-spacing: 0.06em; white-space: nowrap;
+  background: linear-gradient(92deg, #e6f6ff 15%, #7dd3fc 90%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.title-cn em { font-style: normal; color: var(--tech); opacity: 0.65; margin: 0 5px; }
+.title-en { font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.17em; color: rgba(125, 211, 252, 0.5); border-left: 1px solid var(--line2); padding-left: 12px; white-space: nowrap; }
+
+/* 系统状态徽标 */
+.sys-badge { display: inline-flex; align-items: center; gap: 7px; flex: none; font-size: 0.72rem; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line2); background: rgba(255, 255, 255, 0.05); color: var(--muted); white-space: nowrap; }
+.sys-badge .pulse { width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; animation: pulse 1.8s infinite; }
+.sys-badge.ok { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); }
+.sys-badge.warn { color: #fcd34d; border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.1); }
+.sys-badge.bad { color: #fca5a5; border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.12); }
+
+/* KPI：左侧霓虹刻度 + 数字辉光 */
+.kpi { position: relative; overflow: hidden; padding: 8px 13px; border-color: rgba(125, 211, 252, 0.14); background: linear-gradient(180deg, rgba(255, 255, 255, 0.062), rgba(255, 255, 255, 0.018)); }
+.kpi::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: linear-gradient(180deg, var(--tech), transparent); }
+.kpi .k { letter-spacing: 0.05em; color: #9fb4cc; }
+.kpi .v { text-shadow: 0 0 18px rgba(34, 211, 238, 0.22); }
+
+/* 通用 HUD 角标：左上 / 右下 两对直角，营造仪表舱质感 */
+.kpi::after, .side-card::after, .heat::after, .trend::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background:
+    linear-gradient(var(--hud), var(--hud)) left top / 13px 1px no-repeat,
+    linear-gradient(var(--hud), var(--hud)) left top / 1px 13px no-repeat,
+    linear-gradient(var(--hud), var(--hud)) right bottom / 13px 1px no-repeat,
+    linear-gradient(var(--hud), var(--hud)) right bottom / 1px 13px no-repeat;
+}
+.ch-card::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background:
+    linear-gradient(var(--hud), var(--hud)) left top / 13px 1px no-repeat,
+    linear-gradient(var(--hud), var(--hud)) left top / 1px 13px no-repeat,
+    linear-gradient(var(--hud), var(--hud)) right bottom / 13px 1px no-repeat,
+    linear-gradient(var(--hud), var(--hud)) right bottom / 1px 13px no-repeat;
+}
+.ch-card.s-down { animation: alert-pulse 2.6s ease-in-out infinite; }
+@keyframes alert-pulse { 0%, 100% { box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.1); } 50% { box-shadow: 0 0 20px -4px rgba(248, 113, 113, 0.42); } }
+
+/* 卡片状态色变量（供分数环使用） */
+.ch-card.s-up { --ring: #34d399; }
+.ch-card.s-degraded { --ring: #fbbf24; }
+.ch-card.s-down { --ring: #f87171; }
+.ch-card.s-recovering { --ring: #60a5fa; }
+.ch-card.s-unknown { --ring: #64748b; }
+
+/* 健康度环形进度：conic-gradient 按 --pct 绘制，中心镂空 */
+.ch-score {
+  position: relative; flex: none; width: 54px; height: 54px; border-radius: 50%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background:
+    radial-gradient(circle at center, rgba(10, 14, 26, 0.97) 61%, transparent 62%),
+    conic-gradient(var(--ring, #64748b) calc(var(--pct, 0) * 1%), rgba(255, 255, 255, 0.09) 0);
+  box-shadow: 0 0 14px -4px var(--ring, #64748b), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  font-size: 1.22rem;
+}
+.ch-score > span { line-height: 1; }
+.ch-score small { position: absolute; bottom: 7px; font-size: 0.5rem; letter-spacing: 0.02em; }
+.ch-score.ok { color: #6ee7b7; }
+.ch-score.warn { color: #fcd34d; }
+.ch-score.bad { color: #fca5a5; }
+
+/* 趋势图 / 热力条：坐标轴与色块加轻微辉光 */
+.trend-body .grid-line { stroke: rgba(125, 211, 252, 0.15); }
+.heat-cells i.ok { box-shadow: 0 0 5px rgba(52, 211, 153, 0.3); }
+.heat-cells i.bad { box-shadow: 0 0 5px rgba(248, 113, 113, 0.35); }
+
 body.kiosk .m-nav, body.kiosk .wall-meta .kiosk-hide { display: none; }
 body.kiosk { cursor: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .wall-fx::after, .ch-card.s-down, .sys-badge .pulse, .wall-live .pulse, .ch-card.flash { animation: none; }
+}
 
 @media (max-width: 1400px) {
   .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
