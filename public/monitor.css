@@ -440,15 +440,97 @@ body.wall {
 .heat-cells i.ok { box-shadow: 0 0 5px rgba(52, 211, 153, 0.3); }
 .heat-cells i.bad { box-shadow: 0 0 5px rgba(248, 113, 113, 0.35); }
 
+/* ---------------- 动效系统（GPU-only：transform / opacity） ---------------- */
+/* 卡片错峰入场：--i 由 JS 注入，stagger 55ms */
+@keyframes card-enter { from { opacity: 0; transform: translateY(14px) scale(0.985); } to { opacity: 1; transform: none; } }
+.ch-card { animation: card-enter 0.5s cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i, 0) * 55ms); }
+
+/* 扫光：一条斜向高光周期性掠过卡片，transform 位移不触发布局 */
+.card-sweep { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.card-sweep::before {
+  content: ''; position: absolute; top: -20%; bottom: -20%; left: 0; width: 34%;
+  background: linear-gradient(100deg, transparent, rgba(125, 211, 252, 0.09) 50%, transparent);
+  transform: translateX(-160%) skewX(-18deg);
+  animation: card-sweep 6.5s ease-in-out infinite;
+  animation-delay: calc(var(--i, 0) * -0.8s);
+}
+@keyframes card-sweep { 0%, 55% { transform: translateX(-160%) skewX(-18deg); } 85%, 100% { transform: translateX(380%) skewX(-18deg); } }
+
+/* 故障卡：红色脉冲光环 + 状态灯呼吸，仅 down 态 */
+@keyframes alert-ring { 0% { opacity: 0.7; transform: scale(0.6); } 100% { opacity: 0; transform: scale(2.6); } }
+.ch-card.s-down .dot.bad { position: relative; }
+.ch-card.s-down .dot.bad::after {
+  content: ''; position: absolute; inset: -2px; border-radius: 50%;
+  border: 1px solid rgba(248, 113, 113, 0.7);
+  animation: alert-ring 1.8s ease-out infinite;
+}
+@keyframes dot-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+.ch-card.s-down .dot.bad { animation: dot-breathe 1.4s ease-in-out infinite; }
+
+/* 系统徽标状态切换：缩放淡入 */
+@keyframes badge-swap { from { opacity: 0; transform: scale(0.94); } to { opacity: 1; transform: none; } }
+.sys-badge.badge-swap .pulse { animation: badge-swap 0.4s cubic-bezier(0.16, 1, 0.3, 1); }
+
+/* 标题流光：background-position 属绘制属性，仅作用在小面积标题 */
+@keyframes title-shimmer { 0%, 70% { background-position: 0% 50%; } 100% { background-position: 200% 50%; } }
+.title-cn { background-size: 220% 100%; animation: title-shimmer 7s linear infinite; }
+
+/* KPI 数字入场轻微上浮；数字滚动由 JS 驱动 */
+@keyframes num-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.kpi .num { display: inline-block; animation: num-rise 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+/* 趋势线 SVG 描边：stroke-dashoffset 是 skill 允许的 SVG draw，逐条错峰 */
+@keyframes line-draw { to { stroke-dashoffset: 0; } }
+.trend-line {
+  stroke-dasharray: 100; stroke-dashoffset: 100;
+  animation: line-draw 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation-delay: calc(300ms + var(--i, 0) * 110ms);
+}
+
+/* 热力格瀑布点亮：按列 --i 错峰，仅 opacity/transform */
+@keyframes cell-light { from { opacity: 0; transform: scaleY(0.35); } to { opacity: 1; transform: none; } }
+.heat-cells i { transform-origin: center; animation: cell-light 0.4s ease-out both; animation-delay: calc(180ms + var(--i, 0) * 22ms); }
+
+/* 侧栏条目依次滑入 */
+@keyframes row-in { from { opacity: 0; transform: translateX(10px); } to { opacity: 1; transform: none; } }
+.inc-item, .event-item { animation: row-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.inc-item:nth-child(1), .event-item:nth-child(1) { animation-delay: 0.05s; }
+.inc-item:nth-child(2), .event-item:nth-child(2) { animation-delay: 0.1s; }
+.inc-item:nth-child(3), .event-item:nth-child(3) { animation-delay: 0.15s; }
+.inc-item:nth-child(4), .event-item:nth-child(4) { animation-delay: 0.2s; }
+.inc-item:nth-child(5), .event-item:nth-child(5) { animation-delay: 0.25s; }
+.inc-item:nth-child(6) { animation-delay: 0.3s; }
+
+/* 手动暂停：冻结所有装饰动画（不冻结数据轮询） */
+body.motion-paused .wall-fx::after,
+body.motion-paused .card-sweep::before,
+body.motion-paused .ch-card,
+body.motion-paused .ch-card.s-down .dot.bad,
+body.motion-paused .ch-card.s-down .dot.bad::after,
+body.motion-paused .title-cn,
+body.motion-paused .kpi .num,
+body.motion-paused .trend-line,
+body.motion-paused .heat-cells i,
+body.motion-paused .inc-item,
+body.motion-paused .event-item,
+body.motion-paused .sys-badge .pulse,
+body.motion-paused .wall-live .pulse { animation-play-state: paused !important; }
+
 body.kiosk .m-nav, body.kiosk .wall-meta .kiosk-hide { display: none; }
 body.kiosk { cursor: none; }
 
 @media (prefers-reduced-motion: reduce) {
-  .wall-fx::after, .ch-card.s-down, .sys-badge .pulse, .wall-live .pulse, .ch-card.flash { animation: none; }
+  .wall-fx::after, .ch-card, .card-sweep::before, .ch-card.s-down, .ch-card.s-down .dot.bad,
+  .ch-card.s-down .dot.bad::after, .sys-badge .pulse, .wall-live .pulse, .ch-card.flash,
+  .title-cn, .kpi .num, .trend-line, .heat-cells i, .inc-item, .event-item { animation: none !important; }
+  .trend-line { stroke-dashoffset: 0 !important; }
 }
 
 @media (max-width: 1400px) {
-  .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cards { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-rows: clamp(122px, 14vh, 152px); }
+  .trend { min-height: 100px; }
+  /* 行高压紧后隐藏正常态的次要文字，避免与环形分数重叠；异常信息保留 */
+  .ch-err.calm { display: none; }
   .wall-main { grid-template-columns: minmax(0, 1fr) 270px; }
 }
 @media (max-width: 1100px) {

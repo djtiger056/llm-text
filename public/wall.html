@@ -21,6 +21,7 @@
       <span>数据延迟 <b id="delay">—</b></span>
       <span>第 <b id="pageText">1/1</b> 页</span>
       <span class="wall-clock" id="clock">--:--:--</span>
+      <button class="m-btn sm ghost kiosk-hide" id="motionToggle" title="暂停/继续动效（P 键）" aria-label="暂停或继续动效">暂停动效</button>
       <a class="m-btn sm ghost kiosk-hide" href="/monitor.html">渠道管理</a>
     </div>
   </div>
@@ -72,6 +73,11 @@
     let paused = false;
     let eventSource = null;
 
+    // 动效偏好：系统 reduced-motion 与手动暂停都关闭装饰性动画
+    const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motionOff = () => reduceMotion || paused;
+    const raf = window.requestAnimationFrame.bind(window);
+
     const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const pad = (n) => String(n).padStart(2, '0');
     const clockText = (ts) => { const d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
@@ -98,6 +104,25 @@
       return Math.max(1, Math.ceil(sortedCards().length / pageSize()));
     }
 
+    // 数字从 0 滚到目标值；只改 textContent，不触发布局属性
+    function tickNum(el) {
+      if (!el) return;
+      const target = Number(el.dataset.num);
+      if (!Number.isFinite(target) || motionOff()) { el.textContent = el.dataset.text || ''; return; }
+      const dur = 700, t0 = performance.now();
+      const fmt = (v) => (Number.isInteger(target) ? Math.round(v) : v.toFixed(2));
+      const step = (now) => {
+        if (motionOff()) { el.textContent = el.dataset.text || ''; return; }
+        const p = Math.min(1, (now - t0) / dur);
+        el.textContent = fmt(target * (1 - Math.pow(1 - p, 3)));
+        if (p < 1) raf(step);
+        else el.textContent = el.dataset.text || '';
+      };
+      el.textContent = fmt(0);
+      raf(step);
+    }
+
+    let firstKpiRender = true;
     function renderKpis() {
       if (!S) return;
       const s = S.summary || {};
@@ -111,15 +136,34 @@
         ['24h 可用率', avail == null ? '—' : (avail * 100).toFixed(2) + '<small>%</small>', avail != null && avail < 0.99 ? 'warn' : 'ok'],
         ['P95 首包', p95 == null ? '—' : (p95 >= 1000 ? (p95 / 1000).toFixed(2) + '<small>s</small>' : Math.round(p95) + '<small>ms</small>'), '']
       ];
-      $('kpis').innerHTML = cells.map(([k, v, cls]) =>
-        '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + cls + '">' + v + '</div></div>'
-      ).join('');
+      const box = $('kpis');
+      box.innerHTML = cells.map(([k, v, cls]) => {
+        // 纯整数才做数字滚动；带 <small> 单位的值保留原 HTML
+        const numeric = typeof v === 'number' || /^\d+$/.test(String(v));
+        const inner = numeric
+          ? '<span class="num" data-num="' + Number(v) + '" data-text="' + v + '">' + v + '</span>'
+          : v;
+        return '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + cls + '">' + inner + '</div></div>';
+      }).join('');
+      // 仅首次入场滚动；后续 SSE 刷新直接显示，避免数字反复跳动
+      if (firstKpiRender) {
+        firstKpiRender = false;
+        box.querySelectorAll('.num').forEach(tickNum);
+      }
       const badge = $('sysBadge');
       if (badge) {
         const down = s.down ?? 0, degraded = s.degraded ?? 0;
-        if (down > 0) { badge.className = 'sys-badge bad'; badge.innerHTML = '<i class="pulse"></i>系统告警 · ' + down + ' 个故障'; }
-        else if (degraded > 0) { badge.className = 'sys-badge warn'; badge.innerHTML = '<i class="pulse"></i>注意 · ' + degraded + ' 个降级'; }
-        else { badge.className = 'sys-badge ok'; badge.innerHTML = '<i class="pulse"></i>系统正常'; }
+        const next = down > 0 ? 'bad' : degraded > 0 ? 'warn' : 'ok';
+        const html = down > 0 ? '<i class="pulse"></i>系统告警 · ' + down + ' 个故障'
+          : degraded > 0 ? '<i class="pulse"></i>注意 · ' + degraded + ' 个降级'
+          : '<i class="pulse"></i>系统正常';
+        if (badge.dataset.state !== next) {
+          badge.className = 'sys-badge ' + next;
+          badge.dataset.state = next;
+          badge.innerHTML = html;
+          badge.classList.add('badge-swap');
+          setTimeout(() => badge.classList.remove('badge-swap'), 450);
+        }
       }
     }
 
@@ -134,10 +178,11 @@
       return '<div class="ch-err calm">等待首次探测</div>';
     }
 
-    function cardHtml(c) {
+    function cardHtml(c, i) {
       const scoreCls = c.score >= 80 ? 'ok' : (c.score >= 60 ? 'warn' : 'bad');
       const stateCls = STATE_CLASS[c.state] || 's-unknown';
-      return '<div class="ch-card s-' + esc(c.state) + '" data-id="' + esc(c.id) + '">' +
+      return '<div class="ch-card s-' + esc(c.state) + '" data-id="' + esc(c.id) + '" style="--i:' + (i || 0) + '">' +
+        '<i class="card-sweep" aria-hidden="true"></i>' +
         '<div class="ch-head">' +
           '<i class="dot ' + (c.state === 'up' ? 'ok' : c.state === 'degraded' ? 'warn' : c.state === 'down' ? 'bad' : c.state === 'recovering' ? 'recover' : '') + '"></i>' +
           '<div class="ch-name" title="' + esc(c.channel) + '">' + esc(c.channel) + '</div>' +
@@ -165,7 +210,7 @@
         $('cards').innerHTML = '<div class="empty" style="grid-column:1/-1;"><b>还没有配置渠道</b><span>去 <a href="/monitor.html" style="color:#818cf8">渠道管理</a> 添加第一个渠道，探测结果会自动出现在这里。</span></div>';
         return;
       }
-      $('cards').innerHTML = slice.map(cardHtml).join('');
+      $('cards').innerHTML = slice.map((c, i) => cardHtml(c, i)).join('');
     }
 
     function renderIncidents() {
@@ -219,13 +264,13 @@
         '<span><i style="background:rgba(255,255,255,.07)"></i>无数据</span>' +
       '</div>';
       const body = rows.map((c) => {
-        const cells = (c.series || []).map((h) => {
+        const cells = (c.series || []).map((h, j) => {
           const d = new Date(h.t);
           const label = pad(d.getHours()) + ':00';
-          if (!h.total) return '<i title="' + label + ' 无数据"></i>';
+          if (!h.total) return '<i style="--i:' + j + '" title="' + label + ' 无数据"></i>';
           const r = h.up / h.total;
           const cls = r >= 0.995 ? 'ok' : (r >= 0.9 ? 'warn' : 'bad');
-          return '<i class="' + cls + '" title="' + label + ' 可用率 ' + (r * 100).toFixed(1) + '% · ' + h.total + ' 次"></i>';
+          return '<i class="' + cls + '" style="--i:' + j + '" title="' + label + ' 可用率 ' + (r * 100).toFixed(1) + '% · ' + h.total + ' 次"></i>';
         }).join('');
         return '<div class="heat-row"><div class="heat-name" title="' + esc(c.channel + ' / ' + c.model) + '">' + esc(c.channel) + ' · ' + esc(c.model) + '</div><div class="heat-cells">' + cells + '</div></div>';
       }).join('');
@@ -250,7 +295,7 @@
           ? (i / 23 * 100).toFixed(2) + ',' + (96 - (h.ttft / max) * 88).toFixed(2)
           : null).filter(Boolean).join(' ');
         if (!pts) return '';
-        return '<polyline points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="1.4" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>';
+        return '<polyline class="trend-line" style="--i:' + idx + '" pathLength="100" points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="1.4" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>';
       }).join('');
       const legend = rows.map((c, idx) =>
         '<span><i style="background:' + TREND_COLORS[idx % TREND_COLORS.length] + '"></i>' + esc(c.model) + '</span>'
@@ -375,12 +420,21 @@
       }
     }
 
+    function setPaused(v) {
+      paused = v;
+      document.body.classList.toggle('motion-paused', v);
+      const btn = $('motionToggle');
+      if (btn) btn.textContent = v ? '继续动效' : '暂停动效';
+    }
+    $('motionToggle').addEventListener('click', () => setPaused(!paused));
+
     document.addEventListener('keydown', (e) => {
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       if (e.key === 'f') {
         if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
         else document.exitFullscreen().catch(() => {});
       }
-      if (e.key === 'p') paused = !paused;
+      if (e.key === 'p') setPaused(!paused);
     });
 
     load();
