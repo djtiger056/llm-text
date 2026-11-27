@@ -9,6 +9,16 @@ import { spawn } from 'child_process';
 import net from 'net';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
 import { runToolProbes, PROBES, DEFAULT_PROBE_IDS, selectProbes } from './tool-probe.js';
+import {
+  buildPlan,
+  runConcurrency,
+  summarize,
+  judge,
+  ConcurrencyInputError,
+  DEFAULT_PROMPT,
+  MAX_CONCURRENCY,
+  MAX_TOTAL
+} from './concurrency-test.js';
 import { StreamMetrics, MAX_PLAUSIBLE_TPS } from './speed-metrics.js';
 import {
   extractCacheUsage,
@@ -181,14 +191,14 @@ async function readStaticFile(name) {
 
 /** 预热缓存：启动时把 public 下的 html/js 读进内存 */
 async function warmStaticCache() {
-  const files = ['index.html', 'chat.html', 'tts.html', 'pipeline.html', 'voice.html', 'tools.html', 'verify.html', 'shared.js', 'voice.js', 'vad.js', 'tts-voices.js', 'verify.js'];
+  const files = ['index.html', 'chat.html', 'tts.html', 'pipeline.html', 'voice.html', 'tools.html', 'verify.html', 'concurrency.html', 'wall.html', 'monitor.html', 'monitor.css', 'shared.js', 'voice.js', 'vad.js', 'tts-voices.js', 'verify.js', 'concurrency.js'];
   for (const name of files) {
     const entry = await readStaticFile(name);
     if (entry) staticCache.set(name, entry); // 文件不存在时跳过，不影响启动
   }
 }
 
-app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verify\.html|shared\.js|voice\.js|vad\.js|tts-voices\.js|verify\.js)?$/, async (req, res, next) => {
+app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verify\.html|concurrency\.html|wall\.html|monitor\.html|monitor\.css|shared\.js|voice\.js|vad\.js|tts-voices\.js|verify\.js|concurrency\.js)?$/, async (req, res, next) => {
   const name = req.path === '/' ? 'index.html' : req.path.replace(/^\//, '');
   let cached = staticCache.get(name);
 
@@ -226,6 +236,29 @@ app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verif
 // 其余静态资源（图片等）仍走 express 静态中间件
 app.use(express.static(join(__dirname, 'public'), { maxAge: '1h' }));
 
+/* ---------------- 渠道监控子系统 ----------------
+ * 探测、调度、健康度、告警与大屏都在 monitor/ 内；这里是唯一挂载点。
+ * 用动态 import：Node < 22.5 没有 node:sqlite 时只禁用监控，不影响测速主服务。
+ */
+let monitor;
+try {
+  const { createMonitor } = await import('./monitor/index.js');
+  monitor = createMonitor();
+  app.use('/api/monitor', monitor.router);
+} catch (err) {
+  const msg = err && err.message ? err.message : String(err);
+  console.error(`[monitor] 监控模块未启用：${msg}`);
+  app.use('/api/monitor', (req, res) => res.status(503).json({
+    ok: false,
+    error: `监控模块未启用：${msg}（需要 Node 22.5+ 的 node:sqlite）`
+  }));
+  monitor = {
+    start() {},
+    stop() {},
+    status() { return { enabled: false, error: msg }; }
+  };
+}
+
 /**
  * GET /api/health
  * 健康检查：前端用来确认页面是由本服务提供（而非静态预览），并据此提示正确访问地址。
@@ -235,9 +268,10 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     name: 'llm-speed-test',
-    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'tool-test', 'tps-reliability', 'verify'],
+    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor'],
     // 速度可信度判定的常识上限：超过即判为「不可信」，只展示保守下限
     maxPlausibleTps: MAX_PLAUSIBLE_TPS,
+    monitor: monitor.status(),
     time: Date.now()
   });
 });
@@ -625,6 +659,183 @@ app.post('/api/test-multi', async (req, res) => {
   }
 
   res.json({ results, sessionId: batchSessionId });
+});
+
+/* ==========================================================================
+ * 并发压测
+ * ========================================================================== */
+
+/** 正在跑的压测：runId -> AbortController。同时最多 3 组，避免误点把额度打光 */
+const concurrencyRuns = new Map();
+const CONCURRENCY_PARALLEL_RUNS = 3;
+
+/**
+ * 落盘一份压测报告，便于事后复盘。
+ * 路径刻意用 logs/concurrency/<日期>/<runId>.json（两层），
+ * 免得被 rebuildLogIndex 当成聊天日志扫进 /api/logs —— 那个索引只扫 logs/<日期>/*.json。
+ * 报告里不含 API Key。
+ */
+async function saveConcurrencyReport(doc) {
+  const dir = join(LOG_DIR, 'concurrency', dayKeyOf(Date.now()));
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, `${doc.runId}.json`);
+  await writeFile(file, JSON.stringify(doc, null, 2));
+  return file;
+}
+
+/**
+ * POST /api/concurrency
+ * Body: {
+ *   url, apiKey, model, runId?,
+ *   mode: 'steady' | 'ramp',
+ *   concurrency, total,                                  // steady
+ *   startConcurrency, maxConcurrency, factor, perStage,   // ramp
+ *   prompt, maxTokens, temperature, stream, timeoutSec,
+ *   thinking, uniquePrompt
+ * }
+ *
+ * 返回 NDJSON：{type:'start'} → 若干 {type:'request'} / {type:'stage'} → {type:'summary'} 或 {type:'error'}
+ */
+app.post('/api/concurrency', async (req, res) => {
+  const body = req.body || {};
+  const { url, apiKey, model } = body;
+
+  if (!url || !apiKey || !model) {
+    return res.status(400).json({ error: '缺少必填参数: url, apiKey, model' });
+  }
+  if (concurrencyRuns.size >= CONCURRENCY_PARALLEL_RUNS) {
+    return res.status(429).json({ error: `已有 ${CONCURRENCY_PARALLEL_RUNS} 组压测在跑，先停止再开新的` });
+  }
+
+  let endpoint;
+  try {
+    endpoint = normalizeEndpoint(url);
+  } catch {
+    return res.status(400).json({ error: 'URL 格式无效，应以 http:// 或 https:// 开头' });
+  }
+
+  const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 64, 1), 8192);
+  const temperature = Number.isFinite(Number(body.temperature)) ? Number(body.temperature) : 0.7;
+  const timeoutSec = Math.min(Math.max(Number(body.timeoutSec) || 60, 3), 120);
+  const stream = body.stream === true;
+  const uniquePrompt = body.uniquePrompt !== false;
+  const prompt = String(body.prompt || '').trim() || DEFAULT_PROMPT;
+  const thinkingParams = buildThinkingParams(body.thinking, url, model);
+
+  let plan;
+  try {
+    plan = buildPlan(body, { maxTokens });
+  } catch (err) {
+    if (err instanceof ConcurrencyInputError) return res.status(400).json({ error: err.message });
+    return res.status(400).json({ error: `压测参数无效：${err.message || err}` });
+  }
+
+  const runId = String(body.runId || randomUUID()).slice(0, 64);
+  const controller = new AbortController();
+  concurrencyRuns.set(runId, controller);
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+  const write = (obj) => {
+    if (res.writableEnded) return;
+    try { res.write(JSON.stringify(obj) + '\n'); } catch { /* 客户端已断开 */ }
+  };
+
+  // ⚠️ 必须监听 res 而不是 req：req 的 'close' 在请求体读完后就会触发，
+  // 用它判断会让压测在第一个请求回来前就被当成「已断开」。
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+
+  write({
+    type: 'start',
+    runId,
+    endpoint,
+    model,
+    plan,
+    totalRequests: plan.totalRequests,
+    thinkingParams,
+    stream,
+    startedAt: Date.now(),
+    limits: { maxConcurrency: MAX_CONCURRENCY, maxTotal: MAX_TOTAL }
+  });
+
+  try {
+    const out = await runConcurrency({
+      endpoint,
+      apiKey,
+      model,
+      plan,
+      prompt,
+      maxTokens,
+      temperature,
+      thinkingParams,
+      stream,
+      timeoutSec,
+      uniquePrompt,
+      signal: controller.signal,
+      onEvent: (result) => write({ type: 'request', ...result }),
+      onStage: (stage) => write({ type: 'stage', ...stage })
+    });
+
+    const summary = summarize(out.results, out.elapsedMs);
+    const verdict = judge(summary, { stopped: out.stopped });
+
+    let reportPath = '';
+    try {
+      reportPath = await saveConcurrencyReport({
+        runId,
+        kind: 'concurrency',
+        startedAt: Date.now() - out.elapsedMs,
+        finishedAt: Date.now(),
+        endpoint,
+        model,
+        plan,
+        settings: { prompt, maxTokens, temperature, stream, timeoutSec, uniquePrompt, thinkingParams },
+        summary,
+        verdict,
+        stages: out.stageSummaries,
+        results: out.results
+      });
+    } catch (err) {
+      console.error('[concurrency] 报告落盘失败:', err && err.message ? err.message : err);
+    }
+
+    write({
+      type: 'summary',
+      runId,
+      summary,
+      verdict,
+      stages: out.stageSummaries,
+      elapsedMs: out.elapsedMs,
+      stopped: out.stopped,
+      reportPath
+    });
+  } catch (err) {
+    write({ type: 'error', error: friendlyError(err) });
+  } finally {
+    concurrencyRuns.delete(runId);
+    if (!res.writableEnded) res.end();
+  }
+});
+
+/**
+ * POST /api/concurrency/stop
+ * Body: { runId }
+ * 中止一组压测：在飞请求会立刻 abort，已完成的统计照常回传。
+ */
+app.post('/api/concurrency/stop', (req, res) => {
+  const runId = String((req.body && req.body.runId) || '');
+  const controller = concurrencyRuns.get(runId);
+  if (!controller) {
+    return res.status(404).json({ error: '没有正在运行的压测（可能已经结束）' });
+  }
+  controller.abort();
+  res.json({ ok: true, runId });
 });
 
 /**
@@ -4255,6 +4466,9 @@ const httpServer = app.listen(PORT, () => {
   // （定时器已 unref，不阻塞进程退出；间隔由 VERIFY_BANK_REFRESH_HOURS 控制，默认 6 小时）
   startBankAutoRefresh();
 
+  // 渠道监控：调度器与主服务同进程，数据落 data/monitor/monitor.db
+  monitor.start();
+
   // 免提模式需要本地 VAD 侧车：异步拉起，失败不影响主服务（页面会给出提示）
   ensureVad()
     .then((st) => {
@@ -4312,8 +4526,8 @@ function cleanupVad() {
   killVadProc();
 }
 process.on('exit', cleanupVad);
-process.on('SIGINT', () => { cleanupVad(); process.exit(0); });
-process.on('SIGTERM', () => { cleanupVad(); process.exit(0); });
+process.on('SIGINT', () => { cleanupVad(); monitor.stop(); process.exit(0); });
+process.on('SIGTERM', () => { cleanupVad(); monitor.stop(); process.exit(0); });
 
 // 端口被占时别甩一坨 stack：多数情况是上一次的进程没退干净，给出可直接执行的排查命令
 httpServer.on('error', (err) => {

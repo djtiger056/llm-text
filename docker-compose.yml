@@ -1,0 +1,30 @@
+services:
+  llm-monitor:
+    build: .
+    image: llm-speed-test:latest
+    container_name: llm-monitor
+    restart: unless-stopped
+    ports:
+      - "3210:3210"
+    environment:
+      TZ: Asia/Shanghai
+      PORT: "3210"
+      MONITOR_DATA_DIR: /app/data/monitor
+      # 管理令牌：留空表示不鉴权，建议在内网/反代后面再决定
+      MONITOR_TOKEN: ${MONITOR_TOKEN:-}
+      # 加密渠道 Key 的主密钥；留空会自动生成并写到 data/monitor/.secret
+      MONITOR_SECRET: ${MONITOR_SECRET:-}
+      # 监控本机 new-api / one-api 时置 1
+      MONITOR_ALLOW_PRIVATE: ${MONITOR_ALLOW_PRIVATE:-0}
+      MONITOR_MAX_INFLIGHT: ${MONITOR_MAX_INFLIGHT:-16}
+      MONITOR_PER_HOST: ${MONITOR_PER_HOST:-2}
+      MONITOR_RETENTION_DAYS: ${MONITOR_RETENTION_DAYS:-7}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3210/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s

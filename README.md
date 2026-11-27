@@ -1,10 +1,11 @@
 # LLM Speed Test（LLM 模型速度测试工具）
 
-一个轻量的 LLM 速度测试工具，用于测量各家大模型 API 的**首包延迟（TTFT）、完整回答耗时、Token 生成速度**等关键指标，支持在线聊天体验，并内置**阿里云百炼语音合成（TTS）全参数调试台**、**LLM→TTS 链路联调台**、**带 ASR + 免提 VAD + 多轮记忆的语音对话台**与**上游工具调用（Function Calling）能力探测台**。
+一个轻量的 LLM 速度测试工具，用于测量各家大模型 API 的**首包延迟（TTFT）、完整回答耗时、Token 生成速度**等关键指标，支持在线聊天体验，并内置**阿里云百炼语音合成（TTS）全参数调试台**、**LLM→TTS 链路联调台**、**带 ASR + 免提 VAD + 多轮记忆的语音对话台**、**上游工具调用（Function Calling）能力探测台**与**上游并发承载压测台**。
 
 ## 功能特性
 
-- **七页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话 / 工具调用 / 模型验真」之间一键切换，渠道配置互通
+- **八页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话 / 工具调用 / 模型验真 / 并发压测」之间一键切换，渠道配置互通
+- **并发压测**：用极简请求（默认「只回复 OK」、思考关闭）在服务端压真实并发 —— 定压（并发 N / 总请求 M）与阶梯（1→2→4→8→16 逐档加压）两种模式，实时给出成功率、QPS、P50/P95/P99、延迟时间线与阶梯分档表，按 429 / 5xx / 超时 / 连接失败等类型聚合失败原因，并直接判定「上游接住 / 开始掉 / 接不住」。**并发全部由 Node 派发**：浏览器同源 HTTP/1.1 只有 6 条连接，页面里并发会被浏览器排队，测出来是浏览器而不是上游
 - **模型验真**：判断中转站背后是不是它声称的模型 —— 指纹归因（lmfpd 参考库，覆盖 50+ 主流模型）+ 参数化能力抽检（数学 / 指令 / 代码，程序判分，不靠 LLM 裁判）+ 协议取证 + 多轮混流统计；输出「一致 / 疑似替换 / 疑似降级 / 疑似混流 / 参考库未覆盖 / 证据不足」六档结论，附证据时间线与下一步建议
 - **工具调用探测**：逐项验证上游到底支不支持 Function Calling，以及认哪种格式 —— `tools` 基础写法、`tool_choice` 的 auto / required / 对象三种形态、并行调用、流式 `delta.tool_calls` 分片拼接、旧版 `functions`、`role:"tool"` 结果回填、思考+工具共存、Responses API 与 Anthropic Messages 原生格式；判定分「通过 / 待确认 / 被拒绝 / 出错」，能识别**HTTP 200 但静默丢弃 tools** 这种伪装支持；结果逐项流式回传，可对已保存渠道批量跑并导出 JSON / Markdown 报告
 - **语音对话台**：麦克风录音（16kHz WAV）→ 阿里云百炼 ASR → 多轮 LLM → 流式分句 → TTS → PCM 边收边播，一条完整的自建实时语音链路；每轮结束把**完整日志落盘**（配置 / 请求体 / ASR 结果 / 事件时间线 / 句级指标 / 录音与回复音频），页内可查看、回放、导出 JSON·Markdown
@@ -73,8 +74,10 @@ npm run dev
 | 链路联调页 | `/pipeline.html` | LLM → 分句 → TTS → PCM 播放的整链调试与指标 |
 | 语音对话页 | `/voice.html` | 麦克风 → ASR → 多轮 LLM → TTS 的完整对话，每轮日志落盘 |
 | 工具调用页 | `/tools.html` | 探测上游是否支持 Function Calling 及支持哪种请求格式 |
+| 模型验真页 | `/verify.html` | 判断中转站背后是不是它声称的模型（指纹 + 能力 + 协议） |
+| 并发压测页 | `/concurrency.html` | 定压 / 阶梯加压，看上游在真实并发下能不能接住 |
 
-六个页面顶部都有导航，可直接来回切换；测速页与聊天页共用渠道列表与思考设置，链路联调页与语音对话页都可以从这两页的渠道、以及语音合成页的当前配置**一键导入**。
+八个页面顶部都有导航，可直接来回切换；测速页与聊天页共用渠道列表与思考设置，链路联调页与语音对话页都可以从这两页的渠道、以及语音合成页的当前配置**一键导入**。
 
 > 单轮、逐句级别的链路参数调试仍在「链路联调」页；需要「说话 → 识别 → 多轮回答 → 留档」就用「语音对话」页。
 
@@ -354,6 +357,43 @@ npm run dev
 | DELETE | `/api/verify/baselines/:id` | 删除基线 |
 
 报告落在 `logs/verify/YYYY-MM-DD/<runId>.json`，基线落在 `data/verify-baselines/<id>.json`，两者都只保留 Key 尾 4 位。
+
+## 并发压测（Concurrency Load Test）
+
+并发压测页（`/concurrency.html`）只回答一个问题：**上游 / 中转站在真实并发下能不能接住**。不评测回答质量，请求刻意做得极简。
+
+> 为什么必须服务端发起：浏览器同源 HTTP/1.1 只有 6 条连接，页面里并发 20 个 `fetch` 会被浏览器排队，测出来的是浏览器而不是上游。压测请求全部由 Node 用 worker pool 派发。
+
+### 两种模式
+
+| 模式 | 参数 | 行为 |
+| --- | --- | --- |
+| **定压** | 并发数 N、总请求数 M | N 个 worker 共享 M 个任务，开头瞬间把 N 个请求一起发出去（真正的「一把压上去」），后续始终保持 N 个在飞 |
+| **阶梯** | 起始并发、最大并发、每档请求数 | 按 2 倍递增（1→2→4→8→16），每档单独统计，用来找「从哪一档开始掉」 |
+
+上限：并发 ≤ 64、单轮 ≤ 500 个请求。超出会直接拒绝（HTTP 400）而不是静默截断 —— 参数被悄悄改小，结果就不可信了。
+
+### 请求口径
+
+- 默认 prompt「只回复 OK 两个字」，`max_tokens` 64、思考默认关闭：压测关心接入与排队，不关心答得好不好。
+- **避开缓存**默认开启：每个请求拼一个随机后缀，避免上游对同一 prompt 命中缓存，否则并发能力会被高估。
+- 成功口径：HTTP 2xx 且拿到合法 `choices` / SSE 数据。内容为空（思考吃光 `max_tokens`）也算成功 —— 接住了就是接住了。
+- 延迟百分位**只统计成功请求**：超时请求的延迟恒等于 timeout，混进去会把 P95 直接拉成超时值，反而掩盖真实分布。
+- 勾「流式」可额外采 TTFT；若中转忽略 `stream` 直接回整段 JSON，仍记为成功（标 `streamFallback`），但不再输出 TTFT —— 拿整段耗时冒充首包会误导。
+
+### 指标与结论
+
+- 顶部 KPI：完成进度、成功率、QPS、P50 / P95 / P99、平均与最快/最慢、TTFT。
+- 延迟时间线：横轴完成时刻、纵轴单请求延迟；红点为失败，阶梯模式画分档虚线与并发标签。
+- 阶梯表：每档的完成 / 成功 / 成功率 / P50 / P95 / QPS / 主要错误。
+- 失败原因：按 429 限流 / 5xx / 4xx / 上游业务错误 / 超时 / 连接失败 / 响应异常聚合，附首条样本。
+- 结论阈值：成功率 ≥99% 稳定接住；≥95% 基本接住；≥80% 开始掉请求；<80% 接不住。若失败全是配置类错误（401、模型不存在），会先提示「先修配置」，不误判成并发顶不住。
+
+### 停止与报告
+
+- 停止：在飞请求立刻 abort，已完成的统计照常回传，结论标为「已停止」（不拿半程成功率评判上游）。
+- 每轮自动落盘 `logs/concurrency/YYYY-MM-DD/<runId>.json`（含逐请求明细，**不含 API Key**），页面可另存 JSON。
+- 成本量级：`请求数 × max_tokens` 就是最坏情况下的输出 token 消耗，页面按钮右侧会实时估算。
 
 ## 语音合成测试（阿里云百炼 TTS）
 
@@ -751,6 +791,8 @@ logs/
 | `/api/test-multi` | POST | 连续测试 N 次（默认 3 次，最多 10 次），返回所有结果 |
 | `/api/tool-probes` | GET | 工具调用探测项清单：`{ probes: [{ id, label, format, desc, advanced, defaultOn }] }`，前端据此渲染多选 |
 | `/api/tool-test` | POST | 工具调用能力探测：默认返回 **NDJSON 流**（`start` / `probe` / `summary` 三种事件逐项落地），传 `stream: false` 则一次性返回 JSON；请求体 `{ url, apiKey, model, probes, timeoutSec, maxTokens, thinking }` |
+| `/api/concurrency` | POST | 并发压测：请求体 `{ url, apiKey, model, mode: 'steady'\|'ramp', concurrency, total, startConcurrency, maxConcurrency, perStage, prompt, maxTokens, temperature, stream, timeoutSec, thinking, uniquePrompt }`；返回 **NDJSON**：`start`（计划）→ `request`×N（单请求结果）→ `stage`×档位（每档汇总）→ `summary`（总汇总 + 结论 + 报告路径） |
+| `/api/concurrency/stop` | POST | 中止一轮压测（`{ runId }`）：在飞请求立刻 abort，已完成的结果照常汇总；没有该轮次时返回 404 |
 | `/api/speed-history` | GET | 测速历史列表：`{ ok, records, total, max }`，按时间倒序，最多 1000 条 |
 | `/api/speed-history` | DELETE | 清空全部测速历史（服务端为原子落盘失败会回滚并返回 500） |
 | `/api/speed-history/import` | POST | 迁移旧版 `localStorage` 记录（`{ records: [...] }`，自动去重、清洗并截断到 1000 条） |
@@ -922,6 +964,7 @@ logs/
 ├── cache-usage.js     # Prompt Cache：usage 字段归一化 / 前缀估算 / 渠道路由标识
 ├── llm-endpoint.js    # 端点补全 + 思考参数构造（Node 侧唯一实现，前端 shared.js 仍需同步）
 ├── tool-probe.js      # 工具调用探测：11 项探测定义 / SSE 分片拼接 / 三态判定 / 能力汇总
+├── concurrency-test.js # 并发压测：计划生成 / worker pool / 延迟与状态统计 / 错误分类 / 结论判定
 ├── verify/            # 模型验真
 │   ├── index.js       # 编排器：档位、基线对齐、诱饵、NDJSON 事件、报告落盘
 │   ├── lmfpd.js       # 指纹库懒加载 / 本地缓存 / 失败降级 / 定时热更新
@@ -949,6 +992,7 @@ logs/
 │   ├── verify-report.test.mjs   # 报告渲染：区块完整 / 转义 / 模型名归一化 / 旧报告容错
 │   ├── verify-fingerprint.test.mjs # 指纹截断重试 / 有效样本归因（真实截断场景复现）
 │   ├── verify-reasoning.test.mjs   # 糖果题答案穷举对拍 / 鹈鹕题面与人工审核标记
+│   ├── concurrency-test.test.mjs   # 并发压测：计划 / 统计 / 结论 / 真实并发度 / 超时中止 / 接口 NDJSON
 │   └── test-multi.test.mjs     # /api/test-multi 接口回归测试
 ├── package.json
 ├── vad_service/       # 免提 VAD 侧车（Python，移植自 realtime-voice-agent）
@@ -968,6 +1012,8 @@ logs/
     ├── tools.html     # 工具调用页（探测矩阵 + 能力矩阵 + 批量跑 + 导出报告）
     ├── verify.html    # 模型验真页（档位 + 证据时间线 + 候选条形图 + 历史）
     ├── verify.js      # 验真页逻辑（NDJSON 消费 / 结论渲染 / 历史报告）
+    ├── concurrency.html # 并发压测页（定压/阶梯 + 实时 KPI + 延迟时间线 + 阶梯表 + 明细）
+    ├── concurrency.js   # 压测页逻辑（NDJSON 消费 / 本地统计复算 / canvas 绘图 / 导出报告）
     ├── voice.js       # 语音对话页逻辑：免提编排 / 录音 / 播放器 / 轮次 / 日志渲染
     ├── vad.js         # 免提客户端：麦克风采集 / 16k 推流 / 语音段缓冲 / 并段
     ├── tts-voices.js  # 语音合成音色库（按模型分组的静态数据）
@@ -982,9 +1028,12 @@ logs/
 ├── audio/<runId>.{in,out}.wav
 ├── speed-history.json        # 测速历史（最多 1000 条，不含 Key / Prompt / 回复正文）
 ├── verify/YYYY-MM-DD/<runId>.json  # 验真报告（探针原始数据、指纹候选、结论；Key 只留尾 4 位）
+├── concurrency/YYYY-MM-DD/<runId>.json  # 并发压测报告（计划、逐请求明细、汇总与结论；不含 Key）
 └── vad-service.log           # VAD 侧车的 stdout/stderr（排查启动/崩溃）
 ```
 
+> ⚠️ 新增页面 / 前端脚本时，`warmStaticCache()` 的文件列表与静态路由白名单（`app.get(/^\/(?:...)$/)`）**两处都要加**，否则页面会落到 `express.static` 的 1 小时强缓存，改完不生效。
+>
 > ⚠️ 修改思考参数规则时，Node 侧改 `llm-endpoint.js`，并同步 `public/shared.js` 里的同名函数（浏览器不能 import Node 模块），否则页面预览的参数和实际下发的不一致。
 >
 > ⚠️ 修改 TTS 端点路径规则时，`server.js` 的 `TTS_FAMILY_PATH` / `normalizeTtsEndpoint` 与 `tts.html` 里 `MODELS` 的 `family` 字段**必须保持一致**，否则端点预览与实际下发不符。

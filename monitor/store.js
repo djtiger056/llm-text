@@ -1,0 +1,634 @@
+/**
+ * 监控子系统的存储层（SQLite，Node 22+ 内置 node:sqlite，零原生依赖）。
+ *
+ * 设计要点：
+ * - probes 只留原始明细（默认 7 天），rollups 按分钟聚合后长期保留；
+ * - target_state 单独一张表，调度器每秒扫它，避免 JOIN 大表；
+ * - 渠道 Key 加密后落盘，任何查询都不返回密文。
+ */
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'crypto';
+import { DB_FILE, RETENTION_DAYS, ROLLUP_RETENTION_DAYS } from './config.js';
+import { encrypt, decrypt } from './crypto.js';
+
+const MINUTE = 60;
+
+export const DEFAULT_SETTINGS = {
+  paused: false,
+  alertEnabled: true,
+  consecutiveFail: 3,
+  recoverSuccess: 2,
+  availabilityWindowMin: 15,
+  availabilityThreshold: 90,
+  slowTtftMs: 8000,
+  silenceSec: 1800,
+  retentionDays: RETENTION_DAYS,
+  allowPrivate: false,
+  probePrompt: '只回复 OK',
+  costPerMTokIn: 0,
+  costPerMTokOut: 0
+};
+
+function clampNumber(v, min, max, fallback) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+export function normalizeSettings(raw) {
+  const s = { ...DEFAULT_SETTINGS, ...(raw || {}) };
+  return {
+    paused: !!s.paused,
+    alertEnabled: !!s.alertEnabled,
+    consecutiveFail: Math.round(clampNumber(s.consecutiveFail, 1, 20, 3)),
+    recoverSuccess: Math.round(clampNumber(s.recoverSuccess, 1, 10, 2)),
+    availabilityWindowMin: Math.round(clampNumber(s.availabilityWindowMin, 1, 1440, 15)),
+    availabilityThreshold: clampNumber(s.availabilityThreshold, 1, 100, 90),
+    slowTtftMs: Math.round(clampNumber(s.slowTtftMs, 500, 120000, 8000)),
+    silenceSec: Math.round(clampNumber(s.silenceSec, 0, 86400, 1800)),
+    retentionDays: Math.round(clampNumber(s.retentionDays, 1, 365, RETENTION_DAYS)),
+    allowPrivate: !!s.allowPrivate,
+    probePrompt: String(s.probePrompt || DEFAULT_SETTINGS.probePrompt).slice(0, 200),
+    costPerMTokIn: clampNumber(s.costPerMTokIn, 0, 1e6, 0),
+    costPerMTokOut: clampNumber(s.costPerMTokOut, 0, 1e6, 0)
+  };
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS channels (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  api_key_enc TEXT NOT NULL DEFAULT '',
+  provider TEXT NOT NULL DEFAULT 'auto',
+  group_name TEXT NOT NULL DEFAULT '默认',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS targets (
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  interval_sec INTEGER NOT NULL DEFAULT 300,
+  timeout_ms INTEGER NOT NULL DEFAULT 30000,
+  max_tokens INTEGER NOT NULL DEFAULT 8,
+  levels TEXT NOT NULL DEFAULT 'l1,l2,l3',
+  deep_interval_sec INTEGER NOT NULL DEFAULT 21600,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(channel_id, model)
+);
+
+CREATE TABLE IF NOT EXISTS target_state (
+  target_id TEXT PRIMARY KEY REFERENCES targets(id) ON DELETE CASCADE,
+  state TEXT NOT NULL DEFAULT 'unknown',
+  score INTEGER NOT NULL DEFAULT 0,
+  since INTEGER NOT NULL,
+  consecutive_fail INTEGER NOT NULL DEFAULT 0,
+  consecutive_ok INTEGER NOT NULL DEFAULT 0,
+  last_probe_at INTEGER,
+  last_ok_at INTEGER,
+  last_error_kind TEXT,
+  last_error_msg TEXT,
+  last_ttft_ms INTEGER,
+  next_probe_at INTEGER NOT NULL DEFAULT 0,
+  last_l1_at INTEGER NOT NULL DEFAULT 0,
+  last_l2_at INTEGER NOT NULL DEFAULT 0,
+  last_l3_at INTEGER NOT NULL DEFAULT 0,
+  last_l4_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS probes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+  ts INTEGER NOT NULL,
+  level TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  http_status INTEGER,
+  ttft_ms INTEGER,
+  total_ms INTEGER,
+  tokens_in INTEGER,
+  tokens_out INTEGER,
+  error_kind TEXT,
+  error_msg TEXT,
+  sample TEXT,
+  flags TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_probes_target_ts ON probes(target_id, ts);
+
+CREATE TABLE IF NOT EXISTS rollups (
+  target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+  bucket INTEGER NOT NULL,
+  total INTEGER NOT NULL DEFAULT 0,
+  success INTEGER NOT NULL DEFAULT 0,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  ttft_sum INTEGER NOT NULL DEFAULT 0,
+  ttft_n INTEGER NOT NULL DEFAULT 0,
+  ttft_max INTEGER NOT NULL DEFAULT 0,
+  total_sum INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (target_id, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+  severity TEXT NOT NULL,
+  cause TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  acked_at INTEGER,
+  acked_by TEXT,
+  last_notified_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_incidents_target ON incidents(target_id, started_at);
+
+CREATE TABLE IF NOT EXISTS notify_targets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL,
+  url TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
+`;
+
+export class MonitorStore {
+  constructor(file = DB_FILE) {
+    this.db = new DatabaseSync(file);
+    this.db.exec('PRAGMA journal_mode=WAL;');
+    this.db.exec('PRAGMA synchronous=NORMAL;');
+    this.db.exec('PRAGMA foreign_keys=ON;');
+    this.db.exec('PRAGMA busy_timeout=3000;');
+    this.db.exec(SCHEMA);
+    this._views = new Map();
+    this._prepareViews();
+  }
+
+  _prepareViews() {
+    const q = (sql) => this.db.prepare(sql);
+    this._views.set('listChannels', q('SELECT * FROM channels ORDER BY created_at ASC'));
+    this._views.set('listTargets', q('SELECT * FROM targets ORDER BY created_at ASC'));
+    this._views.set('listTargetsByChannel', q('SELECT * FROM targets WHERE channel_id = ? ORDER BY created_at ASC'));
+    this._views.set('getChannel', q('SELECT * FROM channels WHERE id = ?'));
+    this._views.set('getTarget', q(`
+      SELECT t.*, c.name AS channel_name, c.base_url, c.provider, c.group_name,
+             c.api_key_enc, c.enabled AS channel_enabled
+      FROM targets t JOIN channels c ON c.id = t.channel_id WHERE t.id = ?`));
+    this._views.set('getState', q('SELECT * FROM target_state WHERE target_id = ?'));
+    this._views.set('listCards', q(`
+      SELECT t.id, t.channel_id, t.model, t.interval_sec, t.timeout_ms, t.max_tokens, t.levels,
+             t.deep_interval_sec, t.enabled, t.created_at,
+             c.name AS channel_name, c.base_url, c.provider, c.group_name,
+             c.enabled AS channel_enabled,
+             s.state, s.score, s.since, s.consecutive_fail, s.consecutive_ok,
+             s.last_probe_at, s.last_ok_at, s.last_error_kind, s.last_error_msg,
+             s.last_ttft_ms, s.next_probe_at,
+             s.last_l1_at, s.last_l2_at, s.last_l3_at, s.last_l4_at
+      FROM targets t
+      JOIN channels c ON c.id = t.channel_id
+      LEFT JOIN target_state s ON s.target_id = t.id
+      ORDER BY c.created_at ASC, t.created_at ASC`));
+    this._views.set('listRunnable', q(`
+      SELECT t.*, c.name AS channel_name, c.base_url, c.provider, c.group_name,
+             c.api_key_enc, c.enabled AS channel_enabled,
+             COALESCE(s.state, 'unknown') AS state,
+             COALESCE(s.score, 0) AS score,
+             COALESCE(s.since, 0) AS since,
+             COALESCE(s.consecutive_fail, 0) AS consecutive_fail,
+             COALESCE(s.consecutive_ok, 0) AS consecutive_ok,
+             s.last_probe_at, s.last_ok_at, s.last_error_kind, s.last_error_msg,
+             s.last_ttft_ms, COALESCE(s.next_probe_at, 0) AS next_probe_at,
+             COALESCE(s.last_l1_at, 0) AS last_l1_at,
+             COALESCE(s.last_l2_at, 0) AS last_l2_at,
+             COALESCE(s.last_l3_at, 0) AS last_l3_at,
+             COALESCE(s.last_l4_at, 0) AS last_l4_at
+      FROM targets t
+      JOIN channels c ON c.id = t.channel_id
+      LEFT JOIN target_state s ON s.target_id = t.id
+      WHERE t.enabled = 1 AND c.enabled = 1
+      ORDER BY COALESCE(s.next_probe_at, 0) ASC`));
+  }
+
+  /* ---------------- 渠道 ---------------- */
+
+  listChannels() {
+    return this._views.get('listChannels').all();
+  }
+
+  getChannel(id) {
+    return this._views.get('getChannel').get(id) || null;
+  }
+
+  createChannel(input) {
+    const now = Date.now();
+    const id = randomUUID();
+    const row = {
+      id,
+      name: String(input.name || '').trim() || '未命名渠道',
+      base_url: String(input.baseUrl || input.url || '').trim(),
+      api_key_enc: encrypt(input.apiKey || ''),
+      provider: String(input.provider || 'auto'),
+      group_name: String(input.group || '默认').trim() || '默认',
+      enabled: input.enabled === false ? 0 : 1,
+      notes: String(input.notes || ''),
+      created_at: now,
+      updated_at: now
+    };
+    this.db.prepare(`INSERT INTO channels
+      (id,name,base_url,api_key_enc,provider,group_name,enabled,notes,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+      row.id, row.name, row.base_url, row.api_key_enc, row.provider,
+      row.group_name, row.enabled, row.notes, row.created_at, row.updated_at
+    );
+    return id;
+  }
+
+  updateChannel(id, patch) {
+    const current = this.getChannel(id);
+    if (!current) return false;
+    const sets = [];
+    const vals = [];
+    const add = (col, val) => { sets.push(`${col} = ?`); vals.push(val); };
+    if (patch.name != null) add('name', String(patch.name).trim() || current.name);
+    if (patch.baseUrl != null) add('base_url', String(patch.baseUrl).trim());
+    if (patch.apiKey != null && String(patch.apiKey).trim() !== '') add('api_key_enc', encrypt(patch.apiKey));
+    if (patch.provider != null) add('provider', String(patch.provider));
+    if (patch.group != null) add('group_name', String(patch.group).trim() || '默认');
+    if (patch.enabled != null) add('enabled', patch.enabled ? 1 : 0);
+    if (patch.notes != null) add('notes', String(patch.notes));
+    if (!sets.length) return true;
+    add('updated_at', Date.now());
+    vals.push(id);
+    this.db.prepare(`UPDATE channels SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    return true;
+  }
+
+  deleteChannel(id) {
+    return this.db.prepare('DELETE FROM channels WHERE id = ?').run(id).changes > 0;
+  }
+
+  /* ---------------- 探测目标 ---------------- */
+
+  listTargets(channelId) {
+    return channelId
+      ? this._views.get('listTargetsByChannel').all(channelId)
+      : this._views.get('listTargets').all();
+  }
+
+  getTarget(id) {
+    return this._views.get('getTarget').get(id) || null;
+  }
+
+  createTarget(channelId, input) {
+    const now = Date.now();
+    const id = randomUUID();
+    this.db.prepare(`INSERT INTO targets
+      (id,channel_id,model,interval_sec,timeout_ms,max_tokens,levels,deep_interval_sec,enabled,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+      id,
+      channelId,
+      String(input.model || '').trim(),
+      Math.round(clampNumber(input.intervalSec, 30, 86400, 300)),
+      Math.round(clampNumber(input.timeoutMs, 1000, 180000, 30000)),
+      Math.round(clampNumber(input.maxTokens, 1, 512, 8)),
+      String(input.levels || 'l1,l2,l3'),
+      Math.round(clampNumber(input.deepIntervalSec, 600, 604800, 21600)),
+      input.enabled === false ? 0 : 1,
+      now,
+      now
+    );
+    this.ensureState(id);
+    return id;
+  }
+
+  updateTarget(id, patch) {
+    const current = this.db.prepare('SELECT * FROM targets WHERE id = ?').get(id);
+    if (!current) return false;
+    const sets = [];
+    const vals = [];
+    const add = (col, val) => { sets.push(`${col} = ?`); vals.push(val); };
+    if (patch.model != null) add('model', String(patch.model).trim());
+    if (patch.intervalSec != null) add('interval_sec', Math.round(clampNumber(patch.intervalSec, 30, 86400, current.interval_sec)));
+    if (patch.timeoutMs != null) add('timeout_ms', Math.round(clampNumber(patch.timeoutMs, 1000, 180000, current.timeout_ms)));
+    if (patch.maxTokens != null) add('max_tokens', Math.round(clampNumber(patch.maxTokens, 1, 512, current.max_tokens)));
+    if (patch.levels != null) add('levels', String(patch.levels));
+    if (patch.deepIntervalSec != null) add('deep_interval_sec', Math.round(clampNumber(patch.deepIntervalSec, 600, 604800, current.deep_interval_sec)));
+    if (patch.enabled != null) add('enabled', patch.enabled ? 1 : 0);
+    if (!sets.length) return true;
+    add('updated_at', Date.now());
+    vals.push(id);
+    this.db.prepare(`UPDATE targets SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    return true;
+  }
+
+  deleteTarget(id) {
+    return this.db.prepare('DELETE FROM targets WHERE id = ?').run(id).changes > 0;
+  }
+
+  /* ---------------- 状态 ---------------- */
+
+  ensureState(targetId) {
+    const now = Date.now();
+    this.db.prepare(`INSERT OR IGNORE INTO target_state
+      (target_id,state,score,since,next_probe_at,updated_at)
+      VALUES (?,?,?,?,?,?)`).run(targetId, 'unknown', 0, now, now, now);
+  }
+
+  getState(targetId) {
+    return this._views.get('getState').get(targetId) || null;
+  }
+
+  saveState(targetId, state) {
+    const now = Date.now();
+    this.db.prepare(`UPDATE target_state SET
+      state=?, score=?, since=?, consecutive_fail=?, consecutive_ok=?,
+      last_probe_at=?, last_ok_at=?, last_error_kind=?, last_error_msg=?,
+      last_ttft_ms=?, next_probe_at=?, last_l1_at=?, last_l2_at=?, last_l3_at=?, last_l4_at=?,
+      updated_at=?
+      WHERE target_id=?`).run(
+      state.state, Math.round(state.score || 0), state.since || now,
+      state.consecutive_fail || 0, state.consecutive_ok || 0,
+      state.last_probe_at ?? null, state.last_ok_at ?? null,
+      state.last_error_kind ?? null, state.last_error_msg ?? null,
+      state.last_ttft_ms ?? null, state.next_probe_at ?? 0,
+      state.last_l1_at ?? 0, state.last_l2_at ?? 0, state.last_l3_at ?? 0, state.last_l4_at ?? 0,
+      now, targetId
+    );
+  }
+
+  listCards() {
+    return this._views.get('listCards').all();
+  }
+
+  listRunnable() {
+    return this._views.get('listRunnable').all();
+  }
+
+  /* ---------------- 探测明细 ---------------- */
+
+  insertProbe(p) {
+    const info = this.db.prepare(`INSERT INTO probes
+      (target_id,ts,level,ok,state,http_status,ttft_ms,total_ms,tokens_in,tokens_out,error_kind,error_msg,sample,flags)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      p.target_id, p.ts, p.level, p.ok ? 1 : 0, p.state || 'unknown',
+      p.http_status ?? null, p.ttft_ms ?? null, p.total_ms ?? null,
+      p.tokens_in ?? null, p.tokens_out ?? null,
+      p.error_kind ?? null, String(p.error_msg || '').slice(0, 500),
+      String(p.sample || '').slice(0, 200),
+      p.flags ? JSON.stringify(p.flags).slice(0, 1000) : null
+    );
+    return Number(info.lastInsertRowid);
+  }
+
+  bumpRollup(p) {
+    const bucket = Math.floor(p.ts / 1000 / MINUTE) * MINUTE;
+    const success = p.ok && p.state !== 'degraded' ? 1 : 0;
+    const degraded = p.ok && p.state === 'degraded' ? 1 : 0;
+    const failed = p.ok ? 0 : 1;
+    const ttftSum = Number.isFinite(p.ttft_ms) ? p.ttft_ms : 0;
+    const ttftN = Number.isFinite(p.ttft_ms) ? 1 : 0;
+    const ttftMax = Number.isFinite(p.ttft_ms) ? p.ttft_ms : 0;
+    const totalSum = Number.isFinite(p.total_ms) ? p.total_ms : 0;
+    this.db.prepare(`INSERT INTO rollups
+      (target_id,bucket,total,success,degraded,failed,ttft_sum,ttft_n,ttft_max,total_sum)
+      VALUES (?,?,1,?,?,?,?,?,?,?)
+      ON CONFLICT(target_id,bucket) DO UPDATE SET
+        total = total + 1,
+        success = success + excluded.success,
+        degraded = degraded + excluded.degraded,
+        failed = failed + excluded.failed,
+        ttft_sum = ttft_sum + excluded.ttft_sum,
+        ttft_n = ttft_n + excluded.ttft_n,
+        ttft_max = MAX(ttft_max, excluded.ttft_max),
+        total_sum = total_sum + excluded.total_sum`).run(
+      p.target_id, bucket, success, degraded, failed, ttftSum, ttftN, ttftMax, totalSum
+    );
+  }
+
+  aggregate(targetId, fromBucket) {
+    // 调用方通常传毫秒时间戳；rollups.bucket 存的是「秒」。
+    // 这里统一归一化，避免出现 1.7e12 与 2.9e7 比较导致永远查不到数据。
+    const from = fromBucket > 1e12 ? Math.floor(fromBucket / 1000) : fromBucket;
+    const row = this.db.prepare(`SELECT
+      COALESCE(SUM(total),0) AS total,
+      COALESCE(SUM(success),0) AS success,
+      COALESCE(SUM(degraded),0) AS degraded,
+      COALESCE(SUM(failed),0) AS failed,
+      COALESCE(SUM(ttft_sum),0) AS ttftSum,
+      COALESCE(SUM(ttft_n),0) AS ttftN,
+      COALESCE(SUM(total_sum),0) AS totalSum
+      FROM rollups WHERE target_id = ? AND bucket >= ?`).get(targetId, from);
+    const total = Number(row.total || 0);
+    return {
+      total,
+      success: Number(row.success || 0),
+      degraded: Number(row.degraded || 0),
+      failed: Number(row.failed || 0),
+      ttftAvg: row.ttftN ? Math.round(Number(row.ttftSum) / Number(row.ttftN)) : null,
+      totalAvg: total ? Math.round(Number(row.totalSum) / total) : null
+    };
+  }
+
+  hourlySeries(targetId, fromBucket) {
+    const from = fromBucket > 1e12 ? Math.floor(fromBucket / 1000) : fromBucket;
+    const rows = this.db.prepare(`SELECT
+      (bucket / 3600) * 3600 AS hour,
+      SUM(total) AS total, SUM(success) AS success,
+      SUM(degraded) AS degraded, SUM(failed) AS failed,
+      SUM(ttft_sum) AS ttftSum, SUM(ttft_n) AS ttftN
+      FROM rollups WHERE target_id = ? AND bucket >= ?
+      GROUP BY hour ORDER BY hour`).all(targetId, from);
+    return rows.map((r) => ({
+      hour: Number(r.hour) * 1000,
+      total: Number(r.total || 0),
+      success: Number(r.success || 0),
+      degraded: Number(r.degraded || 0),
+      failed: Number(r.failed || 0),
+      ttftAvg: r.ttftN ? Math.round(Number(r.ttftSum) / Number(r.ttftN)) : null
+    }));
+  }
+
+  recentProbes(targetId, limit = 60, level = 'l3') {
+    return this.db.prepare(`SELECT ts, level, ok, state, http_status, ttft_ms, total_ms,
+      error_kind, error_msg FROM probes
+      WHERE target_id = ? AND level = ? ORDER BY ts DESC LIMIT ?`)
+      .all(targetId, level, Math.min(500, Math.max(1, limit)))
+      .reverse();
+  }
+
+  errorsSince(targetId, fromTs, limit = 5) {
+    return this.db.prepare(`SELECT ts, error_kind, error_msg FROM probes
+      WHERE target_id = ? AND ok = 0 AND ts >= ? ORDER BY ts DESC LIMIT ?`)
+      .all(targetId, fromTs, limit);
+  }
+
+  /* ---------------- 事件 ---------------- */
+
+  getOpenIncident(targetId) {
+    return this.db.prepare('SELECT * FROM incidents WHERE target_id = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1')
+      .get(targetId) || null;
+  }
+
+  openIncident(targetId, severity, cause, detail) {
+    const existing = this.getOpenIncident(targetId);
+    if (existing) return null;
+    const now = Date.now();
+    const info = this.db.prepare(`INSERT INTO incidents
+      (target_id,severity,cause,detail,started_at) VALUES (?,?,?,?,?)`)
+      .run(targetId, severity, String(cause).slice(0, 200), String(detail || '').slice(0, 1000), now);
+    return Number(info.lastInsertRowid);
+  }
+
+  closeIncidents(targetId, at = Date.now()) {
+    return this.db.prepare('UPDATE incidents SET ended_at = ? WHERE target_id = ? AND ended_at IS NULL')
+      .run(at, targetId).changes;
+  }
+
+  ackIncident(id, by = 'admin') {
+    return this.db.prepare('UPDATE incidents SET acked_at = ?, acked_by = ? WHERE id = ? AND acked_at IS NULL')
+      .run(Date.now(), by, id).changes > 0;
+  }
+
+  listIncidents(limit = 50, openOnly = false) {
+    const sql = `SELECT i.*, t.model, c.name AS channel_name, c.base_url
+      FROM incidents i JOIN targets t ON t.id = i.target_id JOIN channels c ON c.id = t.channel_id
+      ${openOnly ? 'WHERE i.ended_at IS NULL' : ''}
+      ORDER BY i.started_at DESC LIMIT ?`;
+    return this.db.prepare(sql).all(Math.min(500, Math.max(1, limit)));
+  }
+
+  markIncidentNotified(id, at = Date.now()) {
+    this.db.prepare('UPDATE incidents SET last_notified_at = ? WHERE id = ?').run(at, id);
+  }
+
+  /* ---------------- 通知渠道 ---------------- */
+
+  listNotifyTargets() {
+    return this.db.prepare('SELECT id,name,type,url,enabled,created_at FROM notify_targets ORDER BY created_at ASC').all();
+  }
+
+  createNotifyTarget(input) {
+    const id = randomUUID();
+    this.db.prepare('INSERT INTO notify_targets (id,name,type,url,enabled,created_at) VALUES (?,?,?,?,?,?)')
+      .run(id, String(input.name || '未命名').slice(0, 40), String(input.type || 'webhook'),
+        String(input.url || ''), input.enabled === false ? 0 : 1, Date.now());
+    return id;
+  }
+
+  updateNotifyTarget(id, patch) {
+    const sets = [];
+    const vals = [];
+    if (patch.name != null) { sets.push('name = ?'); vals.push(String(patch.name).slice(0, 40)); }
+    if (patch.type != null) { sets.push('type = ?'); vals.push(String(patch.type)); }
+    if (patch.url != null) { sets.push('url = ?'); vals.push(String(patch.url)); }
+    if (patch.enabled != null) { sets.push('enabled = ?'); vals.push(patch.enabled ? 1 : 0); }
+    if (!sets.length) return false;
+    vals.push(id);
+    return this.db.prepare(`UPDATE notify_targets SET ${sets.join(', ')} WHERE id = ?`).run(...vals).changes > 0;
+  }
+
+  deleteNotifyTarget(id) {
+    return this.db.prepare('DELETE FROM notify_targets WHERE id = ?').run(id).changes > 0;
+  }
+
+  /* ---------------- 设置 ---------------- */
+
+  getSettings() {
+    const rows = this.db.prepare('SELECT k,v FROM settings').all();
+    const raw = {};
+    for (const r of rows) {
+      try { raw[r.k] = JSON.parse(r.v); } catch { raw[r.k] = r.v; }
+    }
+    return normalizeSettings(raw);
+  }
+
+  saveSettings(patch) {
+    const merged = normalizeSettings({ ...this.getSettings(), ...(patch || {}) });
+    const stmt = this.db.prepare(`INSERT INTO settings (k,v) VALUES (?,?)
+      ON CONFLICT(k) DO UPDATE SET v = excluded.v`);
+    for (const [k, v] of Object.entries(merged)) {
+      stmt.run(k, JSON.stringify(v));
+    }
+    return merged;
+  }
+
+  /* ---------------- 导入 / 清理 ---------------- */
+
+  /** 从浏览器 localStorage 的渠道记录导入：按 base_url + api_key 合并，模型挂成 target */
+  importChannels(records) {
+    const result = { channels: 0, targets: 0, skipped: 0 };
+    if (!Array.isArray(records)) return result;
+    const existing = this.listChannels();
+    for (const rec of records.slice(0, 500)) {
+      const url = String(rec && (rec.url || rec.baseUrl) || '').trim();
+      const key = String(rec && rec.apiKey || '').trim();
+      const model = String(rec && rec.model || '').trim();
+      if (!url || !model) { result.skipped++; continue; }
+      let channel = existing.find((c) => c.base_url === url && decrypt(c.api_key_enc) === key);
+      if (!channel) {
+        const id = this.createChannel({
+          name: rec.name || url,
+          baseUrl: url,
+          apiKey: key,
+          provider: 'auto',
+          group: '导入'
+        });
+        channel = this.getChannel(id);
+        existing.push(channel);
+        result.channels++;
+      }
+      const has = this.db.prepare('SELECT 1 FROM targets WHERE channel_id = ? AND model = ?')
+        .get(channel.id, model);
+      if (!has) {
+        this.createTarget(channel.id, {
+          model,
+          intervalSec: 300,
+          maxTokens: Number(rec.maxTokens) || 8
+        });
+        result.targets++;
+      } else {
+        result.skipped++;
+      }
+    }
+    return result;
+  }
+
+  cleanup(settings) {
+    const days = Math.max(1, Number(settings.retentionDays) || RETENTION_DAYS);
+    const now = Date.now();
+    const probeCut = now - days * 86400_000;
+    const rollupCut = now - ROLLUP_RETENTION_DAYS * 86400_000;
+    const incidentCut = now - 90 * 86400_000;
+    const a = this.db.prepare('DELETE FROM probes WHERE ts < ?').run(probeCut).changes;
+    const b = this.db.prepare('DELETE FROM rollups WHERE bucket < ?').run(Math.floor(rollupCut / 1000)).changes;
+    const c = this.db.prepare('DELETE FROM incidents WHERE ended_at IS NOT NULL AND ended_at < ?').run(incidentCut).changes;
+    return { probes: Number(a), rollups: Number(b), incidents: Number(c) };
+  }
+
+  stats() {
+    const one = (sql) => Number(this.db.prepare(sql).get().n || 0);
+    return {
+      channels: one('SELECT COUNT(*) AS n FROM channels'),
+      targets: one('SELECT COUNT(*) AS n FROM targets'),
+      probes: one('SELECT COUNT(*) AS n FROM probes'),
+      openIncidents: one('SELECT COUNT(*) AS n FROM incidents WHERE ended_at IS NULL')
+    };
+  }
+
+  close() {
+    try { this.db.close(); } catch { /* 已关闭 */ }
+  }
+}

@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>渠道监控 · 管理台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/monitor.css">
+</head>
+<body class="admin">
+<div class="admin-wrap">
+  <div class="admin-top">
+    <div class="m-brand">
+      <h1>渠道监控 · 管理台</h1>
+      <p>添加渠道 → 自动分级探测 → 大屏与告警</p>
+    </div>
+    <div class="admin-actions">
+      <a class="m-btn ghost" href="/wall.html">中控大屏</a>
+      <a class="m-btn ghost" href="/">返回测速</a>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab on" data-tab="channels">渠道与模型</button>
+    <button class="tab" data-tab="incidents">事件</button>
+    <button class="tab" data-tab="notify">通知出口</button>
+    <button class="tab" data-tab="settings">设置</button>
+  </div>
+
+  <section class="panel on" id="p-channels">
+    <div class="m-card form-card">
+      <div class="form-title">
+        <h2 id="formTitle">新增渠道</h2>
+        <span class="m-hint" id="formHint">Base URL 只填域名或 /v1 都可以，阿里云会自动补 /compatible-mode/v1</span>
+      </div>
+      <div class="form-grid">
+        <div class="m-field c3"><label>渠道名称</label><input class="m-input" id="f-name" placeholder="例如：yunwu 主站"></div>
+        <div class="m-field c5"><label>Base URL</label><input class="m-input" id="f-url" placeholder="https://api.example.com/v1" spellcheck="false"></div>
+        <div class="m-field c4"><label>API Key</label><input class="m-input" id="f-key" type="password" placeholder="sk-..." spellcheck="false"></div>
+        <div class="m-field c3"><label>接口类型</label>
+          <select class="m-select" id="f-provider">
+            <option value="auto">自动识别</option>
+            <option value="openai">OpenAI 兼容</option>
+            <option value="anthropic">Anthropic Messages</option>
+          </select>
+        </div>
+        <div class="m-field c3"><label>分组</label><input class="m-input" id="f-group" placeholder="默认"></div>
+        <div class="m-field c6"><label>模型（逗号分隔，可一次加多个）</label><input class="m-input" id="f-models" placeholder="gpt-5.5, claude-opus-4.8"></div>
+        <div class="m-field c3"><label>探测间隔（秒）</label><input class="m-input" id="f-interval" type="number" min="30" value="300"></div>
+        <div class="m-field c3"><label>超时（毫秒）</label><input class="m-input" id="f-timeout" type="number" min="1000" value="30000"></div>
+        <div class="m-field c3"><label>max_tokens</label><input class="m-input" id="f-max" type="number" min="1" max="512" value="8"></div>
+        <div class="m-field c3"><label>探测层级</label>
+          <div class="level-box">
+            <label><input type="checkbox" id="lv-l1" checked> L1 连通</label>
+            <label><input type="checkbox" id="lv-l2" checked> L2 模型</label>
+            <label><input type="checkbox" id="lv-l3" checked> L3 生成</label>
+            <label><input type="checkbox" id="lv-l4"> L4 工具</label>
+          </div>
+        </div>
+      </div>
+      <div class="form-actions">
+        <button class="m-btn primary" id="saveChannel">保存渠道</button>
+        <button class="m-btn" id="testChannel">测试连接</button>
+        <button class="m-btn ghost" id="cancelEdit" hidden>取消编辑</button>
+        <button class="m-btn ghost" id="importLocal">从本机浏览器导入已存渠道</button>
+      </div>
+      <div class="result-box" id="testResult"></div>
+    </div>
+    <div class="ch-list" id="chList"></div>
+  </section>
+
+  <section class="panel" id="p-incidents">
+    <div class="m-card" style="padding:12px 14px;">
+      <div class="form-title"><h2>事件时间线</h2><span class="m-hint">未恢复事件会一直留在大屏右侧</span></div>
+      <table class="inc-table">
+        <thead><tr><th>开始时间</th><th>渠道 / 模型</th><th>级别</th><th>原因</th><th>持续</th><th></th></tr></thead>
+        <tbody id="incBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel" id="p-notify">
+    <div class="m-card form-card">
+      <div class="form-title"><h2>新增通知出口</h2><span class="m-hint">告警只发一次；恢复时再发一次</span></div>
+      <div class="form-grid">
+        <div class="m-field c3"><label>名称</label><input class="m-input" id="n-name" placeholder="运维群"></div>
+        <div class="m-field c3"><label>类型</label>
+          <select class="m-select" id="n-type">
+            <option value="wecom">企业微信群机器人</option>
+            <option value="feishu">飞书群机器人</option>
+            <option value="dingtalk">钉钉群机器人</option>
+            <option value="bark">Bark</option>
+            <option value="webhook">通用 Webhook</option>
+          </select>
+        </div>
+        <div class="m-field c6"><label>Webhook 地址</label><input class="m-input" id="n-url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." spellcheck="false"></div>
+      </div>
+      <div class="form-actions"><button class="m-btn primary" id="saveNotify">添加通知</button></div>
+    </div>
+    <div class="notify-list" id="notifyList"></div>
+  </section>
+
+  <section class="panel" id="p-settings">
+    <div class="m-card form-card">
+      <div class="form-title"><h2>全局设置</h2><span class="m-hint" id="tokenHint"></span></div>
+      <div class="form-grid settings-grid">
+        <div class="m-field"><label>连续失败多少次判故障</label><input class="m-input" id="s-fail" type="number" min="1" max="20"></div>
+        <div class="m-field"><label>连续成功多少次算恢复</label><input class="m-input" id="s-recover" type="number" min="1" max="10"></div>
+        <div class="m-field"><label>首包慢阈值（毫秒）</label><input class="m-input" id="s-slow" type="number" min="500" max="120000"></div>
+        <div class="m-field"><label>告警静默（秒）</label><input class="m-input" id="s-silence" type="number" min="0" max="86400"></div>
+        <div class="m-field"><label>明细保留天数</label><input class="m-input" id="s-retention" type="number" min="1" max="365"></div>
+        <div class="m-field"><label>探测 Prompt</label><input class="m-input" id="s-prompt" placeholder="只回复 OK"></div>
+        <div class="m-field" style="grid-column:1/-1; gap:8px;">
+          <label class="check-line"><input type="checkbox" id="s-paused"> 暂停全部探测（大屏继续显示最后状态）</label>
+          <label class="check-line"><input type="checkbox" id="s-alert"> 启用告警通知</label>
+          <label class="check-line"><input type="checkbox" id="s-private"> 允许探测私网 / 本机地址（监控本机 new-api 时打开）</label>
+        </div>
+      </div>
+      <div class="form-actions"><button class="m-btn primary" id="saveSettings">保存设置</button></div>
+      <p class="m-hint" style="margin-top:10px;">Key 以 AES-256-GCM 加密存储在 data/monitor/monitor.db；大屏与管理台建议放在内网或 Nginx Basic Auth 后面。</p>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const TOKEN = new URLSearchParams(location.search).get('token') || '';
+  const API = '/api/monitor';
+
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const ago = (ts) => {
+    if (!ts) return '—';
+    const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+    if (s < 60) return s + 's 前';
+    if (s < 3600) return Math.round(s / 60) + 'm 前';
+    return Math.round(s / 3600) + 'h 前';
+  };
+  const timeText = (ts) => {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getMonth() + 1 + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  };
+  const stateCls = (s) => s === 'up' ? 'ok' : (s === 'degraded' ? 'warn' : (s === 'down' ? 'bad' : 'mute'));
+
+  let channels = [];
+  let incidents = [];
+  let notify = [];
+  let settings = {};
+  let editing = null;
+  let currentTab = 'channels';
+
+  async function api(path, opts = {}) {
+    const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers || {}) };
+    if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
+    const res = await fetch(API + path, { ...opts, headers });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  let toastTimer;
+  function toast(msg, type = '') {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast show ' + type;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = 'toast ' + type; }, 3200);
+  }
+
+  function readForm() {
+    const levels = ['l1', 'l2', 'l3', 'l4'].filter((l) => $('lv-' + l).checked).join(',') || 'l1';
+    return {
+      name: $('f-name').value.trim(),
+      baseUrl: $('f-url').value.trim(),
+      apiKey: $('f-key').value,
+      provider: $('f-provider').value,
+      group: $('f-group').value.trim() || '默认',
+      models: $('f-models').value.trim(),
+      intervalSec: Number($('f-interval').value) || 300,
+      timeoutMs: Number($('f-timeout').value) || 30000,
+      maxTokens: Number($('f-max').value) || 8,
+      levels
+    };
+  }
+
+  function resetForm() {
+    editing = null;
+    $('formTitle').textContent = '新增渠道';
+    $('formHint').textContent = 'Base URL 只填域名或 /v1 都可以，阿里云会自动补 /compatible-mode/v1';
+    $('f-name').value = '';
+    $('f-url').value = '';
+    $('f-key').value = '';
+    $('f-provider').value = 'auto';
+    $('f-group').value = '';
+    $('f-models').value = '';
+    $('f-models').disabled = false;
+    $('f-interval').value = 300;
+    $('f-timeout').value = 30000;
+    $('f-max').value = 8;
+    ['l1', 'l2', 'l3'].forEach((l) => { $('lv-' + l).checked = true; });
+    $('lv-l4').checked = false;
+    $('cancelEdit').hidden = true;
+    $('testResult').className = 'result-box';
+    $('testResult').textContent = '';
+  }
+
+  function fillForm(id) {
+    const c = channels.find((x) => x.id === id);
+    if (!c) return;
+    editing = id;
+    $('formTitle').textContent = '编辑渠道';
+    $('formHint').textContent = '模型列表在下方单独管理；Key 留空表示不修改';
+    $('f-name').value = c.name;
+    $('f-url').value = c.baseUrl;
+    $('f-key').value = '';
+    $('f-provider').value = c.provider || 'auto';
+    $('f-group').value = c.group || '';
+    $('f-models').value = c.targets.map((t) => t.model).join(', ');
+    $('f-models').disabled = true;
+    $('cancelEdit').hidden = false;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function targetRow(c, t) {
+    const err = t.lastErrorKind ? ((t.lastErrorLabel || t.lastErrorKind) + (t.lastErrorMsg ? ' · ' + t.lastErrorMsg : '')) : '';
+    return '<div class="target-row">' +
+      '<i class="dot ' + (t.state === 'up' ? 'ok' : t.state === 'degraded' ? 'warn' : t.state === 'down' ? 'bad' : '') + '"></i>' +
+      '<span class="model" title="' + esc(t.model) + '">' + esc(t.model) + '</span>' +
+      '<span class="m-badge ' + stateCls(t.state) + '">' + esc(t.stateLabel || t.state) + '</span>' +
+      '<span class="meta">分数 ' + Math.round(t.score || 0) + '</span>' +
+      '<span class="meta">间隔 ' + t.intervalSec + 's</span>' +
+      '<span class="meta">' + (t.lastProbeAt ? ago(t.lastProbeAt) : '未探测') + '</span>' +
+      (err ? '<span class="target-err" title="' + esc(err) + '">' + esc(err) + '</span>' : '') +
+      '<span class="spacer"></span>' +
+      '<button class="m-btn sm" data-act="test" data-id="' + esc(t.id) + '">测试</button>' +
+      '<button class="m-btn sm ghost" data-act="toggle-target" data-id="' + esc(t.id) + '" data-enabled="' + (t.enabled ? 1 : 0) + '">' + (t.enabled ? '停用' : '启用') + '</button>' +
+      '<button class="m-btn sm danger" data-act="del-target" data-id="' + esc(t.id) + '">删</button>' +
+    '</div>';
+  }
+
+  function channelHtml(c) {
+    const inner = c.targets.length
+      ? c.targets.map((t) => targetRow(c, t)).join('')
+      : '<div class="m-hint">还没有模型，在下面添加一个。</div>';
+    return '<div class="m-card ch-item">' +
+      '<div class="ch-item-head">' +
+        '<span class="name">' + esc(c.name) + '</span>' +
+        '<span class="m-badge ' + (c.enabled ? 'ok' : 'mute') + '">' + (c.enabled ? '启用' : '停用') + '</span>' +
+        '<span class="m-badge mute">' + esc(c.provider) + '</span>' +
+        '<span class="url" title="' + esc(c.baseUrl) + '">' + esc(c.baseUrl) + '</span>' +
+        '<span class="spacer"></span>' +
+        '<button class="m-btn sm" data-act="edit" data-id="' + esc(c.id) + '">编辑</button>' +
+        '<button class="m-btn sm ghost" data-act="toggle" data-id="' + esc(c.id) + '">' + (c.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="m-btn sm danger" data-act="del" data-id="' + esc(c.id) + '">删除</button>' +
+      '</div>' +
+      '<div class="ch-item-meta">' +
+        '<span>分组：' + esc(c.group) + '</span>' +
+        '<span>Key：' + esc(c.keyMasked || '未设置') + '</span>' +
+        '<span>' + c.targets.length + ' 个模型</span>' +
+      '</div>' +
+      '<div class="targets">' + inner + '</div>' +
+      '<div class="add-model">' +
+        '<input class="m-input" data-model-input="' + esc(c.id) + '" placeholder="模型名，如 gpt-5.5">' +
+        '<button class="m-btn sm" data-act="add-model" data-id="' + esc(c.id) + '">添加模型</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderChannels() {
+    $('chList').innerHTML = channels.length
+      ? channels.map(channelHtml).join('')
+      : '<div class="m-card" style="padding:18px;color:#94a3b8;font-size:0.84rem;">还没有渠道。先在上方新增，或从本机浏览器导入。</div>';
+  }
+
+  function renderIncidents() {
+    const rows = incidents.slice(0, 200);
+    $('incBody').innerHTML = rows.length ? rows.map((i) => {
+      const open = !i.endedAt;
+      const dur = Math.max(1, Math.round(((i.endedAt || Date.now()) - i.startedAt) / 60000));
+      return '<tr>' +
+        '<td class="t">' + timeText(i.startedAt) + '</td>' +
+        '<td>' + esc(i.channel) + ' / <span class="mono">' + esc(i.model) + '</span></td>' +
+        '<td><span class="m-badge ' + (i.severity === 'critical' ? 'bad' : 'warn') + '">' + (i.severity === 'critical' ? '故障' : '降级') + '</span></td>' +
+        '<td title="' + esc(i.detail || '') + '">' + esc(i.causeLabel || i.cause) + (i.detail ? ' · ' + esc(i.detail) : '') + '</td>' +
+        '<td class="t">' + dur + ' 分钟' + (open ? '' : '（已恢复）') + '</td>' +
+        '<td>' + (open && !i.ackedAt ? '<button class="m-btn sm" data-act="ack" data-id="' + i.id + '">确认</button>' : (i.ackedAt ? '<span class="dim">已确认</span>' : '')) + '</td>' +
+      '</tr>';
+    }).join('') : '<tr><td colspan="6" class="dim" style="padding:16px;">还没有事件。</td></tr>';
+  }
+
+  function renderNotify() {
+    $('notifyList').innerHTML = notify.length ? notify.map((n) => '<div class="m-card notify-item">' +
+      '<span class="m-badge ' + (n.enabled ? 'ok' : 'mute') + '">' + esc(n.type) + '</span>' +
+      '<div style="min-width:0;"><div style="font-size:0.84rem;">' + esc(n.name) + '</div><div class="url" title="' + esc(n.url) + '">' + esc(n.url) + '</div></div>' +
+      '<span class="spacer"></span>' +
+      '<button class="m-btn sm" data-act="test-notify" data-id="' + esc(n.id) + '">发测试</button>' +
+      '<button class="m-btn sm danger" data-act="del-notify" data-id="' + esc(n.id) + '">删除</button>' +
+    '</div>').join('') : '<div class="m-card" style="padding:16px;color:#94a3b8;font-size:0.84rem;">还没有通知出口。不配也能用，只是不会主动告警。</div>';
+  }
+
+  function renderSettings() {
+    $('s-fail').value = settings.consecutiveFail ?? 3;
+    $('s-recover').value = settings.recoverSuccess ?? 2;
+    $('s-slow').value = settings.slowTtftMs ?? 8000;
+    $('s-silence').value = settings.silenceSec ?? 1800;
+    $('s-retention').value = settings.retentionDays ?? 7;
+    $('s-prompt').value = settings.probePrompt || '只回复 OK';
+    $('s-paused').checked = !!settings.paused;
+    $('s-alert').checked = !!settings.alertEnabled;
+    $('s-private').checked = !!settings.allowPrivate;
+    $('tokenHint').textContent = TOKEN ? '已使用 URL 中的 token 访问' : '若服务端设了 MONITOR_TOKEN，请用 /monitor.html?token=xxx 打开';
+  }
+
+  async function loadChannels() {
+    const d = await api('/channels');
+    channels = d.channels || [];
+    renderChannels();
+  }
+  async function loadIncidents() {
+    const d = await api('/incidents?limit=200');
+    incidents = d.incidents || [];
+    renderIncidents();
+  }
+  async function loadNotify() {
+    const d = await api('/notify-targets');
+    notify = d.targets || [];
+    renderNotify();
+  }
+  async function loadSettings() {
+    const d = await api('/settings');
+    settings = d.settings || {};
+    renderSettings();
+  }
+
+  async function refreshAll() {
+    try {
+      await Promise.all([loadChannels(), loadIncidents(), loadNotify(), loadSettings()]);
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  document.querySelectorAll('.tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b === btn));
+      document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('on', p.id === 'p-' + btn.dataset.tab));
+      currentTab = btn.dataset.tab;
+      if (currentTab === 'incidents') loadIncidents().catch((e) => toast(e.message, 'err'));
+      if (currentTab === 'notify') loadNotify().catch((e) => toast(e.message, 'err'));
+      if (currentTab === 'settings') loadSettings().catch((e) => toast(e.message, 'err'));
+    });
+  });
+
+  $('saveChannel').addEventListener('click', async () => {
+    try {
+      const p = readForm();
+      if (!p.name) return toast('请填写渠道名称', 'err');
+      if (!p.baseUrl) return toast('请填写 Base URL', 'err');
+      if (editing) {
+        const body = { name: p.name, baseUrl: p.baseUrl, provider: p.provider, group: p.group };
+        if (p.apiKey.trim()) body.apiKey = p.apiKey;
+        await api('/channels/' + editing, { method: 'PATCH', body: JSON.stringify(body) });
+        toast('渠道已更新', 'ok');
+      } else {
+        if (!p.models) return toast('请至少填一个模型', 'err');
+        await api('/channels', { method: 'POST', body: JSON.stringify(p) });
+        toast('渠道已创建，首次探测会在一分钟内开始', 'ok');
+      }
+      resetForm();
+      await loadChannels();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('testChannel').addEventListener('click', async () => {
+    const p = readForm();
+    const model = String(p.models || '').split(/[,，]/).map((s) => s.trim()).filter(Boolean)[0];
+    if (!p.baseUrl || !model) return toast('先填 Base URL 和至少一个模型', 'err');
+    const btn = $('testChannel');
+    btn.disabled = true;
+    btn.textContent = '测试中…';
+    try {
+      const d = await api('/probe-temp', {
+        method: 'POST',
+        body: JSON.stringify({ baseUrl: p.baseUrl, apiKey: p.apiKey, provider: p.provider, model, level: 'l3', timeoutMs: p.timeoutMs, maxTokens: p.maxTokens })
+      });
+      const r = d.result || {};
+      const box = $('testResult');
+      box.className = 'result-box show';
+      box.textContent = [
+        'level=' + r.level + '  state=' + r.state + '  http=' + (r.http_status ?? '—'),
+        'ttft=' + (r.ttft_ms ?? '—') + 'ms  total=' + (r.total_ms ?? '—') + 'ms  tokens=' + (r.tokens_out ?? '—'),
+        r.error_kind ? ('error=' + r.error_kind + (r.errorLabel ? ' (' + r.errorLabel + ')' : '') + (r.error_msg ? '  ' + r.error_msg : '')) : 'error=—',
+        r.sample ? ('sample=' + r.sample) : ''
+      ].filter(Boolean).join('\n');
+      toast(r.state === 'up' ? '连通性正常' : ('探测结果：' + (r.errorLabel || r.error_kind || r.state)), r.state === 'up' ? 'ok' : 'err');
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '测试连接';
+    }
+  });
+
+  $('cancelEdit').addEventListener('click', resetForm);
+
+  $('importLocal').addEventListener('click', async () => {
+    let records = [];
+    try { records = JSON.parse(localStorage.getItem('llm-channels-v1') || '[]'); } catch { records = []; }
+    if (!Array.isArray(records) || !records.length) return toast('本机浏览器里没有已保存的渠道', 'err');
+    try {
+      const d = await api('/import', { method: 'POST', body: JSON.stringify({ records }) });
+      toast('导入完成：新增 ' + d.channels + ' 个渠道 / ' + d.targets + ' 个模型', 'ok');
+      await loadChannels();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('saveNotify').addEventListener('click', async () => {
+    const name = $('n-name').value.trim();
+    const type = $('n-type').value;
+    const url = $('n-url').value.trim();
+    if (!name || !url) return toast('名称和 Webhook 地址都要填', 'err');
+    try {
+      await api('/notify-targets', { method: 'POST', body: JSON.stringify({ name, type, url }) });
+      $('n-name').value = '';
+      $('n-url').value = '';
+      toast('通知出口已添加', 'ok');
+      await loadNotify();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('saveSettings').addEventListener('click', async () => {
+    try {
+      const body = {
+        consecutiveFail: Number($('s-fail').value),
+        recoverSuccess: Number($('s-recover').value),
+        slowTtftMs: Number($('s-slow').value),
+        silenceSec: Number($('s-silence').value),
+        retentionDays: Number($('s-retention').value),
+        probePrompt: $('s-prompt').value.trim() || '只回复 OK',
+        paused: $('s-paused').checked,
+        alertEnabled: $('s-alert').checked,
+        allowPrivate: $('s-private').checked
+      };
+      const d = await api('/settings', { method: 'PUT', body: JSON.stringify(body) });
+      settings = d.settings || settings;
+      toast('设置已保存，下个探测周期生效', 'ok');
+      renderSettings();
+    } catch (err) { toast(err.message, 'err'); }
+  });
+
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const id = btn.dataset.id;
+    try {
+      if (act === 'edit') return fillForm(id);
+
+      if (act === 'toggle') {
+        const c = channels.find((x) => x.id === id);
+        if (!c) return;
+        await api('/channels/' + id, { method: 'PATCH', body: JSON.stringify({ enabled: !c.enabled }) });
+        return loadChannels();
+      }
+
+      if (act === 'del') {
+        const c = channels.find((x) => x.id === id);
+        if (!c) return;
+        if (!confirm('删除渠道「' + c.name + '」及其全部模型、历史与事件？此操作不可恢复。')) return;
+        await api('/channels/' + id, { method: 'DELETE' });
+        toast('已删除', 'ok');
+        return loadChannels();
+      }
+
+      if (act === 'add-model') {
+        const input = document.querySelector('[data-model-input="' + CSS.escape(id) + '"]');
+        const model = input ? input.value.trim() : '';
+        if (!model) return toast('先填模型名', 'err');
+        await api('/channels/' + id + '/targets', { method: 'POST', body: JSON.stringify({ models: model }) });
+        toast('已添加模型，首次探测会在一分钟内开始', 'ok');
+        return loadChannels();
+      }
+
+      if (act === 'test') {
+        btn.disabled = true;
+        btn.textContent = '测试中…';
+        try {
+          const d = await api('/targets/' + id + '/probe', { method: 'POST', body: JSON.stringify({ level: 'l3' }) });
+          const r = d.result || {};
+          toast('L3 ' + (r.state === 'up' ? '正常' : (r.errorLabel || r.state)) + ' · ttft ' + (r.ttft ?? '—') + 'ms', r.state === 'up' ? 'ok' : 'err');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '测试';
+        }
+        return loadChannels();
+      }
+
+      if (act === 'toggle-target') {
+        const enabled = btn.dataset.enabled === '1';
+        await api('/targets/' + id, { method: 'PATCH', body: JSON.stringify({ enabled: !enabled }) });
+        return loadChannels();
+      }
+
+      if (act === 'del-target') {
+        if (!confirm('删除这个模型目标及其历史？')) return;
+        await api('/targets/' + id, { method: 'DELETE' });
+        return loadChannels();
+      }
+
+      if (act === 'ack') {
+        await api('/incidents/' + id + '/ack', { method: 'POST', body: JSON.stringify({ by: 'admin' }) });
+        return loadIncidents();
+      }
+
+      if (act === 'test-notify') {
+        btn.disabled = true;
+        btn.textContent = '发送中…';
+        try {
+          const d = await api('/notify-targets/' + id + '/test', { method: 'POST', body: '{}' });
+          toast(d.ok ? '测试消息已发出' : ('发送失败：' + (d.result && d.result.error)), d.ok ? 'ok' : 'err');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = '发测试';
+        }
+        return;
+      }
+
+      if (act === 'del-notify') {
+        if (!confirm('删除这个通知出口？')) return;
+        await api('/notify-targets/' + id, { method: 'DELETE' });
+        return loadNotify();
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  refreshAll();
+  setInterval(() => {
+    const el = document.activeElement;
+    if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return; // 正在输入时不要重绘，避免清空
+    if (currentTab === 'channels' && !editing) loadChannels().catch(() => {});
+  }, 20000);
+</script>
+</body>
+</html>

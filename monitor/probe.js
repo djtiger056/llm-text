@@ -1,0 +1,712 @@
+/**
+ * 分级探测：L1 连通性 / L2 鉴权与模型 / L3 最小真实生成 / L4 工具调用。
+ *
+ * 判定口径和项目里其它模块保持一致：
+ * - HTTP 200 不算成功，必须真的收到 content 或 reasoning token；
+ * - 429 是「限流」不是「故障」，只降级不判死；
+ * - 上游忽略 stream 直接回整包 JSON 时，ttft 记为 null（不能拿整段耗时冒充首包）。
+ */
+import dns from 'dns/promises';
+import net from 'net';
+import tls from 'tls';
+import { performance } from 'perf_hooks';
+import { normalizeEndpoint, buildThinkingParams, isAlwaysThinkingModel, looksLikeThinkingModel } from '../llm-endpoint.js';
+import { StreamMetrics } from '../speed-metrics.js';
+
+const MAX_BODY = 64 * 1024;
+
+function timeoutError(ms) {
+  const err = new Error(`请求超时（${ms}ms）`);
+  err.code = 'ETIMEDOUT';
+  return err;
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(timeoutError(ms)), ms); })
+  ]);
+}
+
+export function isPrivateHost(host) {
+  const h = String(host || '').toLowerCase();
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (net.isIP(h) === 4) {
+    const p = h.split('.').map(Number);
+    if (p[0] === 10 || p[0] === 127 || p[0] === 0) return true;
+    if (p[0] === 169 && p[1] === 254) return true;
+    if (p[0] === 192 && p[1] === 168) return true;
+    if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+  }
+  if (net.isIP(h) === 6) {
+    if (h === '::1' || h === '::') return true;
+    if (/^f[cd][0-9a-f]{2}:/i.test(h) || /^fe80:/i.test(h)) return true;
+  }
+  return false;
+}
+
+export function validateChannelUrl(rawUrl, allowPrivate) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch {
+    return { ok: false, error: '地址格式无效，应以 http:// 或 https:// 开头' };
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    return { ok: false, error: '只支持 http / https 地址' };
+  }
+  if (!allowPrivate && isPrivateHost(u.hostname)) {
+    return { ok: false, error: '默认禁止探测私网/本机地址；监控本机服务请把「允许私网」打开或设置 MONITOR_ALLOW_PRIVATE=1' };
+  }
+  return { ok: true, url: u };
+}
+
+export function detectProvider(baseUrl, configured) {
+  if (configured && configured !== 'auto') return configured;
+  try {
+    const u = new URL(baseUrl);
+    if (/(^|\.)anthropic\.com$/i.test(u.hostname)) return 'anthropic';
+    if (/\/messages$/i.test(u.pathname)) return 'anthropic';
+  } catch { /* 地址无效时按 openai 处理 */ }
+  return 'openai';
+}
+
+export function buildChatEndpoint(baseUrl, provider) {
+  if (provider === 'anthropic') {
+    const u = new URL(baseUrl);
+    let path = u.pathname.replace(/\/+$/, '');
+    if (/\/messages$/i.test(path)) return `${u.origin}${path}${u.search}`;
+    if (!/\/v\d+$/i.test(path)) path = `${path}/v1`;
+    return `${u.origin}${path}/messages${u.search}`;
+  }
+  return normalizeEndpoint(baseUrl);
+}
+
+function buildHeaders(provider, apiKey) {
+  if (provider === 'anthropic') {
+    return {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01'
+    };
+  }
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${apiKey}`
+  };
+}
+
+function classifyHttp(status, body) {
+  const text = String(body || '');
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 402) return 'quota';
+  if (status === 429) return 'rate_limit';
+  if (status === 404) return /model/i.test(text) ? 'model_not_found' : 'not_found';
+  if (status >= 500) return 'server';
+  if (status === 400) {
+    if (/model/i.test(text) && /(not|unsupported|exist|available)/i.test(text)) return 'model_not_found';
+    if (/tool/i.test(text) && /(not|unsupported|support)/i.test(text)) return 'tools_unsupported';
+    if (/thinking|reasoning/i.test(text)) return 'bad_thinking_param';
+    return 'bad_request';
+  }
+  return 'http';
+}
+
+function classifyNetworkError(err, ms) {
+  if (!err) return { kind: 'network', msg: '未知网络错误' };
+  if (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ETIMEDOUT') {
+    return { kind: 'timeout', msg: `请求超时（${ms}ms）` };
+  }
+  const cause = err.cause || err;
+  const code = cause.code || cause.errno || '';
+  const map = {
+    ENOTFOUND: '域名解析失败',
+    EAI_AGAIN: 'DNS 解析超时',
+    ECONNREFUSED: '连接被拒绝',
+    ECONNRESET: '连接被重置',
+    EHOSTUNREACH: '主机不可达',
+    ENETUNREACH: '网络不可达',
+    CERT_HAS_EXPIRED: 'TLS 证书已过期',
+    DEPTH_ZERO_SELF_SIGNED_CERT: 'TLS 自签名证书',
+    UNABLE_TO_VERIFY_LEAF_SIGNATURE: 'TLS 证书校验失败',
+    ERR_TLS_CERT_ALTNAME_INVALID: 'TLS 域名与证书不匹配'
+  };
+  const base = map[code] || cause.message || err.message || '网络错误';
+  return { kind: /CERT|TLS|SSL/i.test(String(code)) ? 'tls' : 'network', msg: `${base}${code ? `（${code}）` : ''}` };
+}
+
+function connectTcp(host, port, ms) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host, port });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(timeoutError(ms));
+    }, ms);
+    socket.once('connect', () => { clearTimeout(timer); resolve(socket); });
+    socket.once('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+}
+
+function connectTls(host, port, ms) {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host,
+      port,
+      servername: net.isIP(host) ? undefined : host,
+      rejectUnauthorized: false
+    });
+    const timer = setTimeout(() => {
+      socket.destroy();
+      reject(timeoutError(ms));
+    }, ms);
+    socket.once('secureConnect', () => { clearTimeout(timer); resolve(socket); });
+    socket.once('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+}
+
+function emptyResult(level, ms) {
+  return {
+    level,
+    ok: false,
+    state: 'down',
+    http_status: null,
+    ttft_ms: null,
+    total_ms: ms,
+    tokens_in: null,
+    tokens_out: null,
+    error_kind: 'unknown',
+    error_msg: '',
+    sample: '',
+    flags: {}
+  };
+}
+
+/* ---------------- L1：DNS / TCP / TLS / HTTP ---------------- */
+
+export async function probeL1({ baseUrl, timeoutMs = 8000, allowPrivate = false }) {
+  const t0 = performance.now();
+  let u;
+  try {
+    u = new URL(baseUrl);
+  } catch {
+    return { ...emptyResult('l1', 0), error_kind: 'bad_url', error_msg: '渠道地址不是合法 URL' };
+  }
+
+  const host = u.hostname;
+  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+  const flags = { dnsMs: null, tcpMs: null, tlsMs: null, certDays: null, authorized: null, httpStatus: null };
+
+  try {
+    const dnsStart = performance.now();
+    const addrs = await withTimeout(dns.lookup(host, { all: true }), timeoutMs);
+    flags.dnsMs = Math.round(performance.now() - dnsStart);
+    if (!allowPrivate) {
+      const priv = addrs.find((a) => isPrivateHost(a.address));
+      if (priv) {
+        return {
+          ...emptyResult('l1', Math.round(performance.now() - t0)),
+          error_kind: 'private_address',
+          error_msg: `域名解析到私网地址 ${priv.address}，已拒绝探测`,
+          flags
+        };
+      }
+    }
+
+    const tcpStart = performance.now();
+    const tcp = await connectTcp(host, port, timeoutMs);
+    flags.tcpMs = Math.round(performance.now() - tcpStart);
+    tcp.destroy();
+
+    let degradedKind = '';
+    let degradedMsg = '';
+    if (u.protocol === 'https:') {
+      const tlsStart = performance.now();
+      const secure = await connectTls(host, port, timeoutMs);
+      flags.tlsMs = Math.round(performance.now() - tlsStart);
+      flags.authorized = !!secure.authorized;
+      try {
+        const cert = secure.getPeerCertificate();
+        if (cert && cert.valid_to) {
+          flags.certDays = Math.floor((Date.parse(cert.valid_to) - Date.now()) / 86400000);
+          if (flags.certDays < 0) {
+            degradedKind = 'cert_expired';
+            degradedMsg = `TLS 证书已过期 ${Math.abs(flags.certDays)} 天`;
+          } else if (flags.certDays <= 7) {
+            degradedKind = 'cert_expiring';
+            degradedMsg = `TLS 证书 ${flags.certDays} 天后到期`;
+          }
+        }
+      } catch { /* 部分服务不返回证书详情 */ }
+      secure.destroy();
+    }
+
+    const httpStart = performance.now();
+    let httpStatus = null;
+    try {
+      const res = await fetch(`${u.origin}/`, {
+        method: 'HEAD',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 10000))
+      });
+      httpStatus = res.status;
+      flags.httpStatus = res.status;
+      if (res.status >= 500 && !degradedKind) {
+        degradedKind = 'server';
+        degradedMsg = `入口返回 HTTP ${res.status}`;
+      }
+    } catch (err) {
+      // TCP/TLS 已经通了；HEAD 失败可能只是 CDN 拒绝该方法，不据此判死
+      flags.httpError = classifyNetworkError(err, timeoutMs).msg;
+    }
+    flags.httpMs = Math.round(performance.now() - httpStart);
+
+    return {
+      level: 'l1',
+      ok: true,
+      state: degradedKind ? 'degraded' : 'up',
+      http_status: httpStatus,
+      ttft_ms: null,
+      total_ms: Math.round(performance.now() - t0),
+      tokens_in: null,
+      tokens_out: null,
+      error_kind: degradedKind || null,
+      error_msg: degradedMsg,
+      sample: '',
+      flags
+    };
+  } catch (err) {
+    const netErr = classifyNetworkError(err, timeoutMs);
+    return {
+      ...emptyResult('l1', Math.round(performance.now() - t0)),
+      error_kind: netErr.kind,
+      error_msg: netErr.msg,
+      flags
+    };
+  }
+}
+
+/* ---------------- L2：/models ---------------- */
+
+export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10000 }) {
+  const t0 = performance.now();
+  let url;
+  try {
+    const chat = buildChatEndpoint(baseUrl, provider);
+    url = chat.replace(/\/(chat\/completions|messages)$/i, '/models');
+  } catch {
+    return { ...emptyResult('l2', 0), error_kind: 'bad_url', error_msg: '渠道地址不是合法 URL' };
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: buildHeaders(provider, apiKey),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const text = await res.text();
+    const contentType = res.headers.get('content-type') || '';
+    const elapsed = Math.round(performance.now() - t0);
+
+    if (res.status === 404 || res.status === 405) {
+      return {
+        level: 'l2', ok: true, state: 'unknown', http_status: res.status,
+        ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
+        error_kind: 'models_unsupported', error_msg: '上游未实现 /models，跳过模型列表校验',
+        sample: '', flags: { skipped: true }
+      };
+    }
+    if (!res.ok) {
+      const kind = classifyHttp(res.status, text);
+      return {
+        level: 'l2', ok: false, state: 'down', http_status: res.status,
+        ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
+        error_kind: kind, error_msg: `HTTP ${res.status}: ${text.slice(0, 200)}`,
+        sample: '', flags: {}
+      };
+    }
+    if (/text\/html/i.test(contentType)) {
+      return {
+        level: 'l2', ok: false, state: 'down', http_status: res.status,
+        ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
+        error_kind: 'bad_response', error_msg: '返回的是网页而不是 JSON（接口路径可能不对）',
+        sample: text.slice(0, 120), flags: {}
+      };
+    }
+
+    let ids = [];
+    try {
+      const data = JSON.parse(text);
+      const list = Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []);
+      ids = list.map((m) => String(m.id || m.name || '')).filter(Boolean)
+        .map((id) => id.replace(/^models\//, ''));
+    } catch {
+      return {
+        level: 'l2', ok: true, state: 'unknown', http_status: res.status,
+        ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
+        error_kind: 'models_unparsable', error_msg: '模型列表无法解析，跳过',
+        sample: text.slice(0, 120), flags: { skipped: true }
+      };
+    }
+
+    if (!ids.length) {
+      return {
+        level: 'l2', ok: true, state: 'unknown', http_status: res.status,
+        ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
+        error_kind: 'models_empty', error_msg: '模型列表为空，跳过',
+        sample: '', flags: { skipped: true }
+      };
+    }
+
+    const want = String(model || '').toLowerCase();
+    const found = ids.some((id) => {
+      const v = id.toLowerCase();
+      return v === want || v.endsWith(`/${want}`) || want.endsWith(`/${v}`);
+    });
+    return {
+      level: 'l2', ok: true, state: found ? 'up' : 'degraded', http_status: res.status,
+      ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
+      error_kind: found ? null : 'model_not_found',
+      error_msg: found ? '' : `模型不在上游列表里（共 ${ids.length} 个）`,
+      sample: found ? '' : ids.slice(0, 6).join(', '),
+      flags: { modelCount: ids.length }
+    };
+  } catch (err) {
+    const netErr = classifyNetworkError(err, timeoutMs);
+    return {
+      ...emptyResult('l2', Math.round(performance.now() - t0)),
+      error_kind: netErr.kind,
+      error_msg: netErr.msg
+    };
+  }
+}
+
+/* ---------------- L3：最小真实生成 ---------------- */
+
+function buildL3Body({ provider, model, maxTokens, prompt, endpoint }) {
+  const text = String(prompt || '只回复 OK').slice(0, 200);
+  // 思考模型会先烧思考 token：给太少会只剩 reasoning、没有正文，
+  // 被判成「只返回思考」而不是「渠道坏了」。这里按模型类型抬到安全值。
+  let tokens = maxTokens;
+  if (isAlwaysThinkingModel(model)) tokens = Math.max(128, tokens);
+  else if (looksLikeThinkingModel(model)) tokens = Math.max(64, tokens);
+  if (provider === 'anthropic') {
+    return {
+      model,
+      max_tokens: Math.max(16, tokens),
+      messages: [{ role: 'user', content: text }],
+      stream: true
+    };
+  }
+  const body = {
+    model,
+    messages: [{ role: 'user', content: text }],
+    max_tokens: tokens,
+    stream: true
+  };
+  // 不传 stream_options：部分严格实现会因未知字段直接 400，
+  // 而 token 用量对健康判定不是必需的（StreamMetrics 会按字符估算）。
+  Object.assign(body, buildThinkingParams({ enabled: false }, endpoint, model));
+  return body;
+}
+
+function normalizeAnthropicEvent(obj) {
+  if (!obj || obj.type !== 'content_block_delta' || !obj.delta) return null;
+  if (obj.delta.type === 'thinking_delta') {
+    return { choices: [{ delta: { reasoning_content: obj.delta.thinking || '' } }] };
+  }
+  if (obj.delta.type === 'text_delta') {
+    return { choices: [{ delta: { content: obj.delta.text || '' } }] };
+  }
+  return null;
+}
+
+export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8, prompt, timeoutMs = 30000, slowTtftMs = 8000 }) {
+  const t0 = performance.now();
+  let endpoint;
+  try {
+    endpoint = buildChatEndpoint(baseUrl, provider);
+  } catch {
+    return { ...emptyResult('l3', 0), error_kind: 'bad_url', error_msg: '渠道地址不是合法 URL' };
+  }
+  const body = buildL3Body({ provider, model, maxTokens, prompt, endpoint });
+  const metrics = new StreamMetrics(performance.now());
+  let errorMsg = '';
+  let finishReason = null;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(provider, apiKey),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok) {
+      const text = (await res.text()).slice(0, 1000);
+      const kind = classifyHttp(res.status, text);
+      return {
+        ...emptyResult('l3', Math.round(performance.now() - t0)),
+        http_status: res.status,
+        error_kind: kind,
+        error_msg: `HTTP ${res.status}: ${text.slice(0, 300)}`,
+        sample: text.slice(0, 160)
+      };
+    }
+    if (/text\/html/i.test(contentType)) {
+      const text = (await res.text()).slice(0, 500);
+      return {
+        ...emptyResult('l3', Math.round(performance.now() - t0)),
+        http_status: res.status,
+        error_kind: 'bad_response',
+        error_msg: '返回的是网页而不是接口（通常是地址少写了 /v1 或路径不对）',
+        sample: text.slice(0, 160)
+      };
+    }
+
+    const isSse = /text\/event-stream/i.test(contentType);
+    if (!isSse) {
+      const text = await res.text();
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        return {
+          ...emptyResult('l3', Math.round(performance.now() - t0)),
+          http_status: res.status,
+          error_kind: 'bad_response',
+          error_msg: '响应既不是 SSE 也不是 JSON',
+          sample: text.slice(0, 160)
+        };
+      }
+      if (data && data.error) {
+        errorMsg = data.error.message || JSON.stringify(data.error).slice(0, 200);
+      }
+      // Anthropic 原生非流式：{ content: [{type:'text', text:'...'}], stop_reason }
+      if (data && Array.isArray(data.content)) {
+        const textParts = data.content.filter((c) => c && c.type === 'text').map((c) => c.text || '').join('');
+        metrics.ingest({ choices: [{ message: { content: textParts } }], usage: data.usage });
+      } else {
+        metrics.ingest(data);
+      }
+      finishReason = data?.choices?.[0]?.finish_reason || data?.stop_reason || null;
+      const final = metrics.finalize();
+      const alive = final.contentChars > 0 || final.reasoningChars > 0;
+      return {
+        level: 'l3',
+        ok: alive,
+        state: !alive ? 'down' : (final.contentChars ? (final.ttft && final.ttft > slowTtftMs ? 'degraded' : 'up') : 'degraded'),
+        http_status: res.status,
+        ttft_ms: null,
+        total_ms: final.totalTime,
+        tokens_in: final.inputTokens || null,
+        tokens_out: final.outputTokens || null,
+        error_kind: !alive ? (errorMsg ? 'upstream_error' : 'empty') : (final.contentChars ? (final.ttft && final.ttft > slowTtftMs ? 'slow' : null) : 'reasoning_only'),
+        error_msg: !alive ? (errorMsg || (finishReason === 'length' ? 'max_tokens 太小或思考占用配额，没有生成正文' : '上游返回空内容')) : (final.contentChars ? '' : '只返回 reasoning 内容，没有正文'),
+        sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
+        flags: { streamFallback: true, reasoningOnly: !final.contentChars && final.reasoningChars > 0, finishReason, contentChars: final.contentChars, reasoningChars: final.reasoningChars, model: data?.model || '' }
+      };
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let dataLines = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).replace(/\r$/, '');
+        buffer = buffer.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (!raw || raw === '[DONE]') continue;
+        dataLines++;
+        let obj;
+        try { obj = JSON.parse(raw); } catch { continue; }
+        metrics.noteLine(dataLines === 1);
+        if (obj.error) {
+          errorMsg = obj.error.message || JSON.stringify(obj.error).slice(0, 200);
+          continue;
+        }
+        if (provider === 'anthropic' || obj.type) {
+          const normalized = normalizeAnthropicEvent(obj);
+          if (normalized) metrics.ingest(normalized);
+          else if (obj.usage) metrics.ingest({ usage: obj.usage });
+          else if (obj.type === 'message_start' && obj.message && obj.message.usage) {
+            metrics.ingest({ usage: obj.message.usage });
+          }
+          if (obj.type === 'message_delta' && obj.delta && obj.delta.stop_reason) finishReason = obj.delta.stop_reason;
+          continue;
+        }
+        const choice = obj.choices && obj.choices[0];
+        if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+        metrics.ingest(obj);
+      }
+    }
+
+    const final = metrics.finalize();
+    const alive = final.contentChars > 0 || final.reasoningChars > 0;
+    const reasoningOnly = !final.contentChars && final.reasoningChars > 0;
+    const slow = final.contentChars > 0 && final.ttft != null && final.ttft > slowTtftMs;
+
+    let errorKind = null;
+    let errorText = '';
+    let state = 'up';
+    if (!alive) {
+      state = 'down';
+      if (errorMsg) { errorKind = 'upstream_error'; errorText = errorMsg; }
+      else if (finishReason === 'length') { errorKind = 'empty_truncated'; errorText = 'max_tokens 太小或思考占用配额，没有生成正文'; }
+      else if (finishReason === 'content_filter') { errorKind = 'blocked'; errorText = '内容被上游安全策略拦截'; }
+      else { errorKind = 'empty'; errorText = '上游返回 200，但没有生成任何 token'; }
+    } else if (reasoningOnly) {
+      state = 'degraded';
+      errorKind = 'reasoning_only';
+      errorText = '只返回 reasoning 内容，没有正文';
+    } else if (slow) {
+      state = 'degraded';
+      errorKind = 'slow';
+      errorText = `首包 ${final.ttft}ms，超过阈值 ${slowTtftMs}ms`;
+    }
+
+    return {
+      level: 'l3',
+      ok: alive,
+      state,
+      http_status: res.status,
+      ttft_ms: final.contentChars ? final.ttft : null,
+      total_ms: final.totalTime,
+      tokens_in: final.inputTokens || null,
+      tokens_out: final.outputTokens || null,
+      error_kind: errorKind,
+      error_msg: errorText,
+      sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
+      flags: {
+        reasoningOnly,
+        finishReason,
+        contentChars: final.contentChars,
+        reasoningChars: final.reasoningChars,
+        firstChunk: final.firstChunk,
+        chunkCount: final.chunkCount
+      }
+    };
+  } catch (err) {
+    const netErr = classifyNetworkError(err, timeoutMs);
+    return {
+      ...emptyResult('l3', Math.round(performance.now() - t0)),
+      error_kind: netErr.kind,
+      error_msg: netErr.msg
+    };
+  }
+}
+
+/* ---------------- L4：工具调用（可选，低频） ---------------- */
+
+export async function probeL4({ baseUrl, provider, apiKey, model, timeoutMs = 45000 }) {
+  const t0 = performance.now();
+  let endpoint;
+  try {
+    endpoint = buildChatEndpoint(baseUrl, provider);
+  } catch {
+    return { ...emptyResult('l4', 0), error_kind: 'bad_url', error_msg: '渠道地址不是合法 URL' };
+  }
+  if (provider === 'anthropic') {
+    return {
+      level: 'l4', ok: true, state: 'unknown', http_status: null,
+      ttft_ms: null, total_ms: 0, tokens_in: null, tokens_out: null,
+      error_kind: 'not_supported', error_msg: 'Anthropic 原生接口暂不做 L4 工具探测',
+      sample: '', flags: { skipped: true }
+    };
+  }
+  const body = {
+    model,
+    messages: [{ role: 'user', content: '请调用 ping 工具，参数 x 设为 1。只调用工具，不要解释。' }],
+    max_tokens: 128,
+    tools: [{
+      type: 'function',
+      function: {
+        name: 'ping',
+        description: '测试工具调用是否可用',
+        parameters: {
+          type: 'object',
+          properties: { x: { type: 'integer', description: '任意整数' } },
+          required: ['x']
+        }
+      }
+    }],
+    tool_choice: 'auto',
+    stream: false
+  };
+  Object.assign(body, buildThinkingParams({ enabled: false }, endpoint, model));
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(provider, apiKey),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const text = await res.text();
+    const elapsed = Math.round(performance.now() - t0);
+    if (!res.ok) {
+      const kind = classifyHttp(res.status, text);
+      return {
+        ...emptyResult('l4', elapsed),
+        http_status: res.status,
+        error_kind: kind === 'bad_request' ? 'tools_unsupported' : kind,
+        error_msg: `HTTP ${res.status}: ${text.slice(0, 300)}`,
+        sample: text.slice(0, 160)
+      };
+    }
+    let data;
+    try { data = JSON.parse(text); } catch {
+      return { ...emptyResult('l4', elapsed), http_status: res.status, error_kind: 'bad_response', error_msg: '响应不是 JSON', sample: text.slice(0, 160) };
+    }
+    const choice = data?.choices?.[0];
+    const calls = choice?.message?.tool_calls || [];
+    const hasCall = Array.isArray(calls) && calls.length > 0;
+    return {
+      level: 'l4',
+      ok: true,
+      state: hasCall ? 'up' : 'degraded',
+      http_status: res.status,
+      ttft_ms: null,
+      total_ms: elapsed,
+      tokens_in: data?.usage?.prompt_tokens || null,
+      tokens_out: data?.usage?.completion_tokens || null,
+      error_kind: hasCall ? null : 'tools_stripped',
+      error_msg: hasCall ? '' : '上游没有返回 tool_calls，可能被静默剥离',
+      sample: (choice?.message?.content || '').slice(0, 80),
+      flags: { toolCalls: calls.length }
+    };
+  } catch (err) {
+    const netErr = classifyNetworkError(err, timeoutMs);
+    return { ...emptyResult('l4', Math.round(performance.now() - t0)), error_kind: netErr.kind, error_msg: netErr.msg };
+  }
+}
+
+export async function runProbe(level, ctx) {
+  // provider=auto 时必须先解析：Anthropic 原生接口的路径/请求体与 OpenAI 完全不同
+  const provider = detectProvider(ctx.baseUrl, ctx.provider);
+  const opts = {
+    baseUrl: ctx.baseUrl,
+    provider,
+    apiKey: ctx.apiKey,
+    model: ctx.model,
+    timeoutMs: ctx.timeoutMs,
+    allowPrivate: ctx.allowPrivate,
+    maxTokens: ctx.maxTokens,
+    prompt: ctx.prompt,
+    slowTtftMs: ctx.slowTtftMs
+  };
+  if (level === 'l1') return probeL1(opts);
+  if (level === 'l2') return probeL2(opts);
+  if (level === 'l3') return probeL3(opts);
+  if (level === 'l4') return probeL4(opts);
+  return { ...emptyResult(level, 0), error_kind: 'bad_level', error_msg: `未知探测层级：${level}` };
+}

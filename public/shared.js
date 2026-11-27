@@ -23,7 +23,9 @@
     // 工具调用探测页：不涉及测试 Prompt，extra 留空即可（保存渠道时写 ''）
     tools: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName', maxTokens: 'maxTokens' },
     // 模型验真页：只需要地址 / Key / 模型名
-    verify: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName' }
+    verify: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName' },
+    // 并发压测页：字段命名与首页一致（prompt 也随渠道保存）
+    concurrency: { url: 'apiUrl', apiKey: 'apiKey', model: 'modelName', maxTokens: 'maxTokens', temperature: 'temperature', extra: 'testPrompt' }
   };
 
   // 思考强度 -> 思考预算 tokens（用于 thinking_budget / budget_tokens）

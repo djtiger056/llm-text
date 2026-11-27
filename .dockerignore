@@ -1,0 +1,15 @@
+node_modules
+.git
+.gitignore
+data
+logs
+tests
+docs
+__pycache__
+**/__pycache__
+*.pyc
+*.log
+result_*.jpg
+*.apk
+.workbuddy
+.env
