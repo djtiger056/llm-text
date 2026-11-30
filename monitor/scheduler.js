@@ -10,7 +10,8 @@ import { EventEmitter } from 'events';
 import { runProbe } from './probe.js';
 import { decrypt } from './crypto.js';
 import { computeScore, nextState, severityOf } from './score.js';
-import { MAX_INFLIGHT, PER_HOST_INFLIGHT, TICK_MS } from './config.js';
+import { MAX_INFLIGHT, PER_HOST_INFLIGHT, TICK_MS, LOG_DIR } from './config.js';
+import { appendProbeLog, pruneLogs } from './archive.js';
 
 function hostOf(baseUrl) {
   try { return new URL(baseUrl).hostname.toLowerCase(); } catch { return 'invalid'; }
@@ -157,7 +158,8 @@ export class MonitorScheduler {
       provider: t.provider,
       apiKey,
       model: t.model,
-      timeoutMs: Number(t.timeout_ms) || 30000,
+      // 模型自己的 timeout_ms 优先；老数据是 30000 时也允许全局设置兜底调整
+      timeoutMs: Number(t.timeout_ms) || Number(settings.probeTimeoutMs) || 30000,
       maxTokens: Number(t.max_tokens) || 8,
       prompt: settings.probePrompt,
       slowTtftMs: settings.slowTtftMs,
@@ -175,6 +177,10 @@ export class MonitorScheduler {
         result.ts = Date.now();
         result.target_id = t.id;
         result.level = level;
+        // 真实返回按设置截断：思考模型一次可能吐几十 KB，全存会把库撑爆
+        result.raw = settings.saveRaw === false
+          ? ''
+          : String(result.raw || '').slice(0, Number(settings.rawLimit) || 4000);
         results.push(result);
 
         if (level === 'l1') state.last_l1_at = result.ts;
@@ -183,6 +189,7 @@ export class MonitorScheduler {
         if (level === 'l4') state.last_l4_at = result.ts;
 
         this.store.insertProbe(result);
+        this.archiveProbe(t, result, settings);
         this.events.emit('probe', {
           targetId: t.id,
           level,
@@ -284,9 +291,11 @@ export class MonitorScheduler {
     }
   }
 
-  scheduleNext(t, state, settings, now = Date.now()) {
+  scheduleNext(t, state, settings = {}, now = Date.now()) {
     const base = Math.max(30_000, (Number(t.interval_sec) || 300) * 1000);
-    const wait = state.state === 'down' ? Math.min(base, 60_000) : base;
+    // 故障时按设置里的复探间隔加快（默认 60s），但不会比模型自己的间隔更慢
+    const downMs = Math.max(15, Number(settings.downIntervalSec) || 60) * 1000;
+    const wait = state.state === 'down' ? Math.min(base, downMs) : base;
     state.next_probe_at = Math.round(now + wait * (0.9 + Math.random() * 0.2));
   }
 
@@ -357,10 +366,40 @@ export class MonitorScheduler {
     return this.runTargetRow(t, { manual: true, levels, settings: this.getSettings() });
   }
 
+  /** 逐条写 JSONL：SQLite 之外再留一份纯文本，库被清理/迁移也不至于查不到历史 */
+  archiveProbe(t, result, settings) {
+    if (settings.archiveLogs === false) return;
+    appendProbeLog({
+      ts: result.ts,
+      targetId: t.id,
+      channelId: t.channel_id,
+      channel: t.channel_name || '',
+      model: t.model,
+      level: result.level,
+      ok: !!result.ok,
+      state: result.state,
+      httpStatus: result.http_status ?? null,
+      ttftMs: result.ttft_ms ?? null,
+      totalMs: result.total_ms ?? null,
+      tokensIn: result.tokens_in ?? null,
+      tokensOut: result.tokens_out ?? null,
+      errorKind: result.error_kind || null,
+      errorMsg: result.error_msg || '',
+      sample: result.sample || '',
+      raw: result.raw || '',
+      flags: result.flags || {}
+    }, LOG_DIR);
+  }
+
   cleanup() {
     const settings = this.getSettings();
     const result = this.store.cleanup(settings);
     this.lastCleanup = Date.now();
+    pruneLogs(LOG_DIR, settings.retentionDays).then((logs) => {
+      if (logs.files) {
+        this.logger.log(`[monitor] 清理归档日志：${logs.files} 个文件 / ${(logs.bytes / 1048576).toFixed(1)}MB`);
+      }
+    }).catch(() => { /* 归档清理失败不影响主库 */ });
     if (result.probes || result.rollups || result.incidents) {
       this.logger.log(`[monitor] 清理旧数据：probes=${result.probes} rollups=${result.rollups} incidents=${result.incidents}`);
     }

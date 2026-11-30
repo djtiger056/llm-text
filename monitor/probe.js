@@ -14,6 +14,8 @@ import { normalizeEndpoint, buildThinkingParams, isAlwaysThinkingModel, looksLik
 import { StreamMetrics } from '../speed-metrics.js';
 
 const MAX_BODY = 64 * 1024;
+/** 原始返回的硬上限；设置里的 rawLimit 通常更小，这里只防止把整包 HTML 带进内存 */
+const RAW_CAP = 20000;
 
 function timeoutError(ms) {
   const err = new Error(`请求超时（${ms}ms）`);
@@ -179,6 +181,7 @@ function emptyResult(level, ms) {
     error_kind: 'unknown',
     error_msg: '',
     sample: '',
+    raw: '',
     flags: {}
   };
 }
@@ -314,7 +317,7 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
         level: 'l2', ok: true, state: 'unknown', http_status: res.status,
         ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
         error_kind: 'models_unsupported', error_msg: '上游未实现 /models，跳过模型列表校验',
-        sample: '', flags: { skipped: true }
+        sample: '', raw: text.slice(0, RAW_CAP), flags: { skipped: true }
       };
     }
     if (!res.ok) {
@@ -323,7 +326,7 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
         level: 'l2', ok: false, state: 'down', http_status: res.status,
         ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
         error_kind: kind, error_msg: `HTTP ${res.status}: ${text.slice(0, 200)}`,
-        sample: '', flags: {}
+        sample: '', raw: text.slice(0, RAW_CAP), flags: {}
       };
     }
     if (/text\/html/i.test(contentType)) {
@@ -331,7 +334,7 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
         level: 'l2', ok: false, state: 'down', http_status: res.status,
         ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
         error_kind: 'bad_response', error_msg: '返回的是网页而不是 JSON（接口路径可能不对）',
-        sample: text.slice(0, 120), flags: {}
+        sample: text.slice(0, 120), raw: text.slice(0, RAW_CAP), flags: {}
       };
     }
 
@@ -346,7 +349,7 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
         level: 'l2', ok: true, state: 'unknown', http_status: res.status,
         ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
         error_kind: 'models_unparsable', error_msg: '模型列表无法解析，跳过',
-        sample: text.slice(0, 120), flags: { skipped: true }
+        sample: text.slice(0, 120), raw: text.slice(0, RAW_CAP), flags: { skipped: true }
       };
     }
 
@@ -355,7 +358,7 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
         level: 'l2', ok: true, state: 'unknown', http_status: res.status,
         ttft_ms: null, total_ms: elapsed, tokens_in: null, tokens_out: null,
         error_kind: 'models_empty', error_msg: '模型列表为空，跳过',
-        sample: '', flags: { skipped: true }
+        sample: '', raw: text.slice(0, RAW_CAP), flags: { skipped: true }
       };
     }
 
@@ -370,6 +373,8 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
       error_kind: found ? null : 'model_not_found',
       error_msg: found ? '' : `模型不在上游列表里（共 ${ids.length} 个）`,
       sample: found ? '' : ids.slice(0, 6).join(', '),
+      // 模型列表可能几百 KB，只留前 20KB 足以定位问题
+      raw: text.slice(0, RAW_CAP),
       flags: { modelCount: ids.length }
     };
   } catch (err) {
@@ -452,7 +457,8 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         http_status: res.status,
         error_kind: kind,
         error_msg: `HTTP ${res.status}: ${text.slice(0, 300)}`,
-        sample: text.slice(0, 160)
+        sample: text.slice(0, 160),
+        raw: text.slice(0, RAW_CAP)
       };
     }
     if (/text\/html/i.test(contentType)) {
@@ -462,7 +468,8 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         http_status: res.status,
         error_kind: 'bad_response',
         error_msg: '返回的是网页而不是接口（通常是地址少写了 /v1 或路径不对）',
-        sample: text.slice(0, 160)
+        sample: text.slice(0, 160),
+        raw: text.slice(0, RAW_CAP)
       };
     }
 
@@ -478,7 +485,8 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
           http_status: res.status,
           error_kind: 'bad_response',
           error_msg: '响应既不是 SSE 也不是 JSON',
-          sample: text.slice(0, 160)
+          sample: text.slice(0, 160),
+          raw: text.slice(0, RAW_CAP)
         };
       }
       if (data && data.error) {
@@ -506,6 +514,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         error_kind: !alive ? (errorMsg ? 'upstream_error' : 'empty') : (final.contentChars ? (final.ttft && final.ttft > slowTtftMs ? 'slow' : null) : 'reasoning_only'),
         error_msg: !alive ? (errorMsg || (finishReason === 'length' ? 'max_tokens 太小或思考占用配额，没有生成正文' : '上游返回空内容')) : (final.contentChars ? '' : '只返回 reasoning 内容，没有正文'),
         sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
+        raw: text.slice(0, RAW_CAP),
         flags: { streamFallback: true, reasoningOnly: !final.contentChars && final.reasoningChars > 0, finishReason, contentChars: final.contentChars, reasoningChars: final.reasoningChars, model: data?.model || '' }
       };
     }
@@ -514,6 +523,15 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
     const decoder = new TextDecoder();
     let buffer = '';
     let dataLines = 0;
+    // 保留上游 SSE 原文（data: 行），出问题时能和渠道方对账，而不是只看我们解析后的结论
+    const rawLines = [];
+    let rawSize = 0;
+    const keepRaw = (line) => {
+      if (!line || rawSize >= RAW_CAP) return;
+      const piece = line.slice(0, RAW_CAP - rawSize);
+      rawLines.push(piece);
+      rawSize += piece.length + 1;
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -524,6 +542,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         const line = buffer.slice(0, idx).replace(/\r$/, '');
         buffer = buffer.slice(idx + 1);
         if (!line.startsWith('data:')) continue;
+        keepRaw(line);
         const raw = line.slice(5).trim();
         if (!raw || raw === '[DONE]') continue;
         dataLines++;
@@ -586,6 +605,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
       error_kind: errorKind,
       error_msg: errorText,
       sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
+      raw: rawLines.join('\n'),
       flags: {
         reasoningOnly,
         finishReason,
@@ -660,12 +680,13 @@ export async function probeL4({ baseUrl, provider, apiKey, model, timeoutMs = 45
         http_status: res.status,
         error_kind: kind === 'bad_request' ? 'tools_unsupported' : kind,
         error_msg: `HTTP ${res.status}: ${text.slice(0, 300)}`,
-        sample: text.slice(0, 160)
+        sample: text.slice(0, 160),
+        raw: text.slice(0, RAW_CAP)
       };
     }
     let data;
     try { data = JSON.parse(text); } catch {
-      return { ...emptyResult('l4', elapsed), http_status: res.status, error_kind: 'bad_response', error_msg: '响应不是 JSON', sample: text.slice(0, 160) };
+      return { ...emptyResult('l4', elapsed), http_status: res.status, error_kind: 'bad_response', error_msg: '响应不是 JSON', sample: text.slice(0, 160), raw: text.slice(0, RAW_CAP) };
     }
     const choice = data?.choices?.[0];
     const calls = choice?.message?.tool_calls || [];
@@ -682,6 +703,7 @@ export async function probeL4({ baseUrl, provider, apiKey, model, timeoutMs = 45
       error_kind: hasCall ? null : 'tools_stripped',
       error_msg: hasCall ? '' : '上游没有返回 tool_calls，可能被静默剥离',
       sample: (choice?.message?.content || '').slice(0, 80),
+      raw: text.slice(0, RAW_CAP),
       flags: { toolCalls: calls.length }
     };
   } catch (err) {

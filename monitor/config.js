@@ -40,6 +40,8 @@ function loadSecret() {
 
 export const SECRET = loadSecret();
 export const DB_FILE = join(DATA_DIR, 'monitor.db');
+/** 逐条探测的 JSONL 归档目录：SQLite 之外再留一份纯文本，便于长期留存与 grep */
+export const LOG_DIR = join(DATA_DIR, 'logs');
 
 /** 管理接口令牌，留空表示不鉴权（建议只在内网/反代后面暴露） */
 export const AUTH_TOKEN = process.env.MONITOR_TOKEN || '';
@@ -49,7 +51,8 @@ export const MAX_INFLIGHT = Math.max(1, Number(process.env.MONITOR_MAX_INFLIGHT)
 /** 单个上游域名同时探测数上限，避免把同一中转站打爆 */
 export const PER_HOST_INFLIGHT = Math.max(1, Number(process.env.MONITOR_PER_HOST) || 2);
 export const TICK_MS = Math.max(250, Number(process.env.MONITOR_TICK_MS) || 1000);
-export const RETENTION_DAYS = Math.max(1, Number(process.env.MONITOR_RETENTION_DAYS) || 7);
+/** 明细默认保留一年；老部署若显式设了 MONITOR_RETENTION_DAYS 仍以环境变量为准 */
+export const RETENTION_DAYS = Math.max(1, Number(process.env.MONITOR_RETENTION_DAYS) || 365);
 export const ROLLUP_RETENTION_DAYS = Math.max(30, Number(process.env.MONITOR_ROLLUP_DAYS) || 400);
 
 /** 默认禁止探测私网地址，防 SSRF；监控本机 new-api 时置 1 */

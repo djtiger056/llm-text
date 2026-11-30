@@ -8,7 +8,8 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'crypto';
-import { DB_FILE, RETENTION_DAYS, ROLLUP_RETENTION_DAYS } from './config.js';
+import { statSync } from 'fs';
+import { DB_FILE, LOG_DIR, RETENTION_DAYS, ROLLUP_RETENTION_DAYS } from './config.js';
 import { encrypt, decrypt } from './crypto.js';
 import { normalizeEndpoint } from '../llm-endpoint.js';
 
@@ -41,7 +42,24 @@ export const DEFAULT_SETTINGS = {
   availabilityThreshold: 90,
   slowTtftMs: 8000,
   silenceSec: 1800,
+  /** 明细默认保留一年；重启不会丢，只有超过保留期才会清理 */
   retentionDays: RETENTION_DAYS,
+  /** 分钟级聚合的保留期，实际生效值不会短于明细保留期 */
+  rollupRetentionDays: ROLLUP_RETENTION_DAYS,
+  /** 新建模型的默认超时，已有模型仍用自己的 timeout_ms */
+  probeTimeoutMs: 30000,
+  /** 新建 / 导入目标的默认探测间隔（秒），已有目标仍用自己的 interval_sec */
+  defaultIntervalSec: 300,
+  /** 判定故障后的快速复探间隔（秒），原来硬编码 60s */
+  downIntervalSec: 60,
+  /** 降级（单次失败未到故障阈值）是否也发告警 */
+  alertDegraded: true,
+  /** 是否把上游原始返回写进 probes.raw 与 JSONL 归档 */
+  saveRaw: true,
+  /** 单条原始返回的最大字符数，防止思考模型把库撑大 */
+  rawLimit: 4000,
+  /** 是否额外写 data/monitor/logs/YYYY-MM-DD.jsonl */
+  archiveLogs: true,
   allowPrivate: false,
   probePrompt: '只回复 OK',
   costPerMTokIn: 0,
@@ -65,12 +83,31 @@ export function normalizeSettings(raw) {
     availabilityThreshold: clampNumber(s.availabilityThreshold, 1, 100, 90),
     slowTtftMs: Math.round(clampNumber(s.slowTtftMs, 500, 120000, 8000)),
     silenceSec: Math.round(clampNumber(s.silenceSec, 0, 86400, 1800)),
-    retentionDays: Math.round(clampNumber(s.retentionDays, 1, 365, RETENTION_DAYS)),
+    // 一年是默认值，允许拉到 10 年；旧的 1..365 上限会把「长期保存」卡死
+    retentionDays: Math.round(clampNumber(s.retentionDays, 1, 3650, RETENTION_DAYS)),
+    rollupRetentionDays: Math.round(clampNumber(s.rollupRetentionDays, 30, 3650, ROLLUP_RETENTION_DAYS)),
+    probeTimeoutMs: Math.round(clampNumber(s.probeTimeoutMs, 3000, 300000, 30000)),
+    defaultIntervalSec: Math.round(clampNumber(s.defaultIntervalSec, 30, 86400, 300)),
+    downIntervalSec: Math.round(clampNumber(s.downIntervalSec, 15, 3600, 60)),
+    alertDegraded: s.alertDegraded !== false,
+    saveRaw: s.saveRaw !== false,
+    rawLimit: Math.round(clampNumber(s.rawLimit, 200, 20000, 4000)),
+    archiveLogs: s.archiveLogs !== false,
     allowPrivate: !!s.allowPrivate,
     probePrompt: String(s.probePrompt || DEFAULT_SETTINGS.probePrompt).slice(0, 200),
     costPerMTokIn: clampNumber(s.costPerMTokIn, 0, 1e6, 0),
     costPerMTokOut: clampNumber(s.costPerMTokOut, 0, 1e6, 0)
   };
+}
+
+/** 通知出口可订阅的事件；空值视为「故障 + 恢复」，和旧行为一致 */
+export const NOTIFY_EVENTS = ['down', 'degraded', 'recover'];
+
+export function normalizeEvents(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(',');
+  const set = new Set(list.map((s) => String(s).trim().toLowerCase()).filter((e) => NOTIFY_EVENTS.includes(e)));
+  if (!set.size) ['down', 'recover'].forEach((e) => set.add(e));
+  return NOTIFY_EVENTS.filter((e) => set.has(e)).join(',');
 }
 
 const SCHEMA = `
@@ -137,6 +174,7 @@ CREATE TABLE IF NOT EXISTS probes (
   error_kind TEXT,
   error_msg TEXT,
   sample TEXT,
+  raw TEXT,
   flags TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_probes_target_ts ON probes(target_id, ts);
@@ -175,6 +213,11 @@ CREATE TABLE IF NOT EXISTS notify_targets (
   type TEXT NOT NULL,
   url TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
+  events TEXT NOT NULL DEFAULT 'down,recover',
+  config TEXT NOT NULL DEFAULT '{}',
+  last_ok INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_sent_at INTEGER,
   created_at INTEGER NOT NULL
 );
 
@@ -182,18 +225,65 @@ CREATE TABLE IF NOT EXISTS settings (
   k TEXT PRIMARY KEY,
   v TEXT NOT NULL
 );
+
+-- 官方 QQ 机器人：群 / 单聊的 openid 只能从消息事件里拿到，
+-- 收到消息时落库，管理台就能直接选，不用去翻 WebSocket 日志。
+CREATE TABLE IF NOT EXISTS qq_chats (
+  app_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  openid TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  last_msg_id TEXT,
+  last_msg_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (app_id, kind, openid)
+);
 `;
 
 export class MonitorStore {
   constructor(file = DB_FILE) {
+    this.file = file;
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL;');
     this.db.exec('PRAGMA synchronous=NORMAL;');
     this.db.exec('PRAGMA foreign_keys=ON;');
     this.db.exec('PRAGMA busy_timeout=3000;');
     this.db.exec(SCHEMA);
+    this._migrate();
     this._views = new Map();
     this._prepareViews();
+  }
+
+  /** 旧库升级：probes.raw 是后加的列，SCHEMA 的 CREATE TABLE IF NOT EXISTS 不会补 */
+  _migrate() {
+    this._ensureColumns('probes', [['raw', 'TEXT']]);
+    // 通知出口的事件订阅与最近发送结果是后加的，老库里没有
+    this._ensureColumns('notify_targets', [
+      ['events', "TEXT NOT NULL DEFAULT 'down,recover'"],
+      // QQ（OneBot）需要 access_token / 目标类型 / 群号，统一塞进 JSON
+      ['config', "TEXT NOT NULL DEFAULT '{}'"],
+      ['last_ok', 'INTEGER'],
+      ['last_error', "TEXT NOT NULL DEFAULT ''"],
+      ['last_sent_at', 'INTEGER']
+    ]);
+  }
+
+  _ensureColumns(table, cols) {
+    let have = [];
+    try {
+      have = this.db.prepare(`PRAGMA table_info(${table})`).all().map((c) => String(c.name));
+    } catch {
+      have = [];
+    }
+    if (!have.length) return;
+    for (const [name, type] of cols) {
+      if (have.includes(name)) continue;
+      try {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+      } catch (err) {
+        if (!/duplicate column/i.test(String(err && err.message))) throw err;
+      }
+    }
   }
 
   _prepareViews() {
@@ -400,13 +490,15 @@ export class MonitorStore {
 
   insertProbe(p) {
     const info = this.db.prepare(`INSERT INTO probes
-      (target_id,ts,level,ok,state,http_status,ttft_ms,total_ms,tokens_in,tokens_out,error_kind,error_msg,sample,flags)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      (target_id,ts,level,ok,state,http_status,ttft_ms,total_ms,tokens_in,tokens_out,error_kind,error_msg,sample,raw,flags)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       p.target_id, p.ts, p.level, p.ok ? 1 : 0, p.state || 'unknown',
       p.http_status ?? null, p.ttft_ms ?? null, p.total_ms ?? null,
       p.tokens_in ?? null, p.tokens_out ?? null,
       p.error_kind ?? null, String(p.error_msg || '').slice(0, 500),
       String(p.sample || '').slice(0, 200),
+      // 设置里的 rawLimit 通常更小；这里再兜一层，避免误把整包 HTML 写进来
+      p.raw ? String(p.raw).slice(0, 20000) : null,
       p.flags ? JSON.stringify(p.flags).slice(0, 1000) : null
     );
     return Number(info.lastInsertRowid);
@@ -488,6 +580,17 @@ export class MonitorStore {
       .reverse();
   }
 
+  /** 探测历史：hours=0 表示不限时间，只受保留期约束 */
+  listProbes(targetId, { hours = 24, level = 'l3', limit = 200 } = {}) {
+    const n = Math.min(2000, Math.max(1, Number(limit) || 200));
+    const h = Number(hours);
+    const since = Number.isFinite(h) && h > 0 ? Date.now() - h * 3600_000 : 0;
+    return this.db.prepare(`SELECT ts, level, ok, state, http_status, ttft_ms, total_ms,
+      tokens_in, tokens_out, error_kind, error_msg, sample, raw, flags
+      FROM probes WHERE target_id = ? AND level = ? AND ts >= ?
+      ORDER BY ts DESC LIMIT ?`).all(targetId, level, since, n).reverse();
+  }
+
   errorsSince(targetId, fromTs, limit = 5) {
     return this.db.prepare(`SELECT ts, error_kind, error_msg FROM probes
       WHERE target_id = ? AND ok = 0 AND ts >= ? ORDER BY ts DESC LIMIT ?`)
@@ -536,14 +639,19 @@ export class MonitorStore {
   /* ---------------- 通知渠道 ---------------- */
 
   listNotifyTargets() {
-    return this.db.prepare('SELECT id,name,type,url,enabled,created_at FROM notify_targets ORDER BY created_at ASC').all();
+    return this.db.prepare(`SELECT id,name,type,url,enabled,events,config,last_ok,last_error,last_sent_at,created_at
+      FROM notify_targets ORDER BY created_at ASC`).all();
   }
 
   createNotifyTarget(input) {
     const id = randomUUID();
-    this.db.prepare('INSERT INTO notify_targets (id,name,type,url,enabled,created_at) VALUES (?,?,?,?,?,?)')
+    // config 只存 QQ 这类需要额外参数的出口；JSON 化后统一读，避免加一堆空列
+    const config = JSON.stringify(input.config && typeof input.config === 'object' ? input.config : {});
+    this.db.prepare(`INSERT INTO notify_targets (id,name,type,url,enabled,events,config,created_at)
+      VALUES (?,?,?,?,?,?,?,?)`)
       .run(id, String(input.name || '未命名').slice(0, 40), String(input.type || 'webhook'),
-        String(input.url || ''), input.enabled === false ? 0 : 1, Date.now());
+        String(input.url || ''), input.enabled === false ? 0 : 1,
+        normalizeEvents(input.events), config, Date.now());
     return id;
   }
 
@@ -554,13 +662,59 @@ export class MonitorStore {
     if (patch.type != null) { sets.push('type = ?'); vals.push(String(patch.type)); }
     if (patch.url != null) { sets.push('url = ?'); vals.push(String(patch.url)); }
     if (patch.enabled != null) { sets.push('enabled = ?'); vals.push(patch.enabled ? 1 : 0); }
+    if (patch.events != null) { sets.push('events = ?'); vals.push(normalizeEvents(patch.events)); }
+    if (patch.config != null) {
+      sets.push('config = ?');
+      vals.push(JSON.stringify(patch.config && typeof patch.config === 'object' ? patch.config : {}));
+    }
     if (!sets.length) return false;
     vals.push(id);
     return this.db.prepare(`UPDATE notify_targets SET ${sets.join(', ')} WHERE id = ?`).run(...vals).changes > 0;
   }
 
+  /** 记录最近一次发送结果，设置页可直接看到出口是不是通的 */
+  markNotifyResult(id, ok, error = '') {
+    return this.db.prepare(`UPDATE notify_targets SET last_ok = ?, last_error = ?, last_sent_at = ? WHERE id = ?`)
+      .run(ok ? 1 : 0, String(error || '').slice(0, 300), Date.now(), id).changes > 0;
+  }
+
   deleteNotifyTarget(id) {
     return this.db.prepare('DELETE FROM notify_targets WHERE id = ?').run(id).changes > 0;
+  }
+
+  /* ---------------- 官方 QQ 机器人会话（openid 采集） ---------------- */
+
+  /**
+   * 群 / 单聊每来一条消息就记一次。
+   * title 只有单聊能拿到昵称；群聊没有群名，前端用 openid 兜底。
+   */
+  upsertQQChat({ appId, kind, openid, title = '', msgId = '', at = Date.now() }) {
+    this.db.prepare(`INSERT INTO qq_chats (app_id,kind,openid,title,last_msg_id,last_msg_at,updated_at)
+      VALUES (?,?,?,?,?,?,?)
+      ON CONFLICT(app_id,kind,openid) DO UPDATE SET
+        title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE qq_chats.title END,
+        last_msg_id = CASE WHEN excluded.last_msg_id <> '' THEN excluded.last_msg_id ELSE qq_chats.last_msg_id END,
+        last_msg_at = COALESCE(excluded.last_msg_at, qq_chats.last_msg_at),
+        updated_at = excluded.updated_at`)
+      .run(String(appId), String(kind), String(openid),
+        String(title || '').slice(0, 80), String(msgId || ''),
+        msgId ? at : null, at);
+  }
+
+  listQQChats(appId) {
+    return this.db.prepare(`SELECT app_id,kind,openid,title,last_msg_id,last_msg_at,updated_at
+      FROM qq_chats WHERE app_id = ? ORDER BY updated_at DESC LIMIT 200`).all(String(appId || ''));
+  }
+
+  getQQChat(appId, kind, openid) {
+    return this.db.prepare(`SELECT app_id,kind,openid,title,last_msg_id,last_msg_at,updated_at
+      FROM qq_chats WHERE app_id = ? AND kind = ? AND openid = ?`)
+      .get(String(appId || ''), String(kind), String(openid));
+  }
+
+  deleteQQChat(appId, kind, openid) {
+    return this.db.prepare('DELETE FROM qq_chats WHERE app_id = ? AND kind = ? AND openid = ?')
+      .run(String(appId || ''), String(kind), String(openid)).changes > 0;
   }
 
   /* ---------------- 设置 ---------------- */
@@ -653,6 +807,8 @@ export class MonitorStore {
       this.createTarget(channel.id, {
         model,
         intervalSec: opts.intervalSec || 300,
+        // 导入的渠道没有自己的超时设置，沿用全局默认
+        timeoutMs: opts.timeoutMs,
         maxTokens: Number(rec.maxTokens) || 8
       });
       result.targets++;
@@ -661,16 +817,43 @@ export class MonitorStore {
     return result;
   }
 
-  cleanup(settings) {
+  cleanup(settings = {}) {
     const days = Math.max(1, Number(settings.retentionDays) || RETENTION_DAYS);
+    // 聚合不能比明细先过期：否则时间轴上还有历史，点开却没有任何数据
+    const rollupDays = Math.max(30, days, Number(settings.rollupRetentionDays) || ROLLUP_RETENTION_DAYS);
+    const incidentDays = Math.max(90, days);
     const now = Date.now();
     const probeCut = now - days * 86400_000;
-    const rollupCut = now - ROLLUP_RETENTION_DAYS * 86400_000;
-    const incidentCut = now - 90 * 86400_000;
+    const rollupCut = now - rollupDays * 86400_000;
+    const incidentCut = now - incidentDays * 86400_000;
     const a = this.db.prepare('DELETE FROM probes WHERE ts < ?').run(probeCut).changes;
     const b = this.db.prepare('DELETE FROM rollups WHERE bucket < ?').run(Math.floor(rollupCut / 1000)).changes;
     const c = this.db.prepare('DELETE FROM incidents WHERE ended_at IS NOT NULL AND ended_at < ?').run(incidentCut).changes;
-    return { probes: Number(a), rollups: Number(b), incidents: Number(c) };
+    return {
+      probes: Number(a),
+      rollups: Number(b),
+      incidents: Number(c),
+      retentionDays: days,
+      rollupDays
+    };
+  }
+
+  /** 设置页展示用：库在哪、多大、存了多久，避免「重启就丢」的误解 */
+  storageInfo() {
+    const span = this.db.prepare('SELECT MIN(ts) AS oldest, MAX(ts) AS newest, COUNT(*) AS n FROM probes').get();
+    let dbBytes = 0;
+    // WAL 模式下新写入还在 -wal 里，只算主库会显示成 4KB，容易让人以为没存下来
+    for (const f of [this.file, `${this.file}-wal`, `${this.file}-shm`]) {
+      try { dbBytes += statSync(f).size; } catch { /* 文件尚未落盘 */ }
+    }
+    return {
+      dbFile: this.file,
+      dbBytes,
+      logDir: LOG_DIR,
+      probes: Number(span.n || 0),
+      oldestTs: span.oldest ? Number(span.oldest) : null,
+      newestTs: span.newest ? Number(span.newest) : null
+    };
   }
 
   stats() {
