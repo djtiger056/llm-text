@@ -291,8 +291,18 @@ export class MonitorScheduler {
     }
   }
 
+  rescheduleTarget(targetId) {
+    const target = this.store.getTarget(targetId);
+    const state = this.store.getState(targetId);
+    if (!target || !state) return;
+    this.scheduleNext(target, state, this.store.getSettings());
+    this.store.saveState(targetId, state);
+  }
+
   scheduleNext(t, state, settings = {}, now = Date.now()) {
-    const base = Math.max(30_000, (Number(t.interval_sec) || 300) * 1000);
+    // A probe may have started before the user edited its interval.
+    const current = (t.id && this.store.getTarget(t.id)) || t;
+    const base = Math.max(30_000, (Number(current.interval_sec) || 300) * 1000);
     // 故障时按设置里的复探间隔加快（默认 60s），但不会比模型自己的间隔更慢
     const downMs = Math.max(15, Number(settings.downIntervalSec) || 60) * 1000;
     const wait = state.state === 'down' ? Math.min(base, downMs) : base;

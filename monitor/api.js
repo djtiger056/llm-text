@@ -355,6 +355,17 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
       if (!valid.ok) return bad(res, valid.error);
     }
     store.updateChannel(c.id, b);
+    // Probe fields in the channel editor apply to its existing model targets.
+    const targetPatch = {};
+    for (const key of ['intervalSec', 'timeoutMs', 'maxTokens', 'levels', 'deepIntervalSec']) {
+      if (b[key] != null) targetPatch[key] = b[key];
+    }
+    if (Object.keys(targetPatch).length) {
+      for (const target of store.listTargets(c.id)) {
+        store.updateTarget(target.id, targetPatch);
+        if (targetPatch.intervalSec != null) scheduler.rescheduleTarget(target.id);
+      }
+    }
     invalidate();
     res.json({ ok: true, channel: channelView(store, store.getChannel(c.id)) });
   });
@@ -395,7 +406,9 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
   router.patch('/targets/:id', auth, (req, res) => {
     const t = store.getTarget(req.params.id);
     if (!t) return res.status(404).json({ ok: false, error: '模型目标不存在' });
-    store.updateTarget(t.id, req.body || {});
+    const patch = req.body || {};
+    store.updateTarget(t.id, patch);
+    if (patch.intervalSec != null) scheduler.rescheduleTarget(t.id);
     invalidate();
     res.json({ ok: true });
   });

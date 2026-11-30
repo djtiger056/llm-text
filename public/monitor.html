@@ -414,6 +414,15 @@
   let settings = {};
   let storage = {};
   let editing = null;
+  let editingProbeBaseline = {};
+  function probeFormValues() {
+    return {
+      intervalSec: $('f-interval').value,
+      timeoutMs: $('f-timeout').value,
+      maxTokens: $('f-max').value,
+      levels: ['l1', 'l2', 'l3', 'l4'].filter((l) => $('lv-' + l).checked).join(',')
+    };
+  }
   let editingNotify = null;
   let currentTab = 'channels';
 
@@ -490,7 +499,7 @@
     if (!c) return;
     editing = id;
     $('formTitle').textContent = '编辑渠道';
-    $('formHint').textContent = '模型列表在下方单独管理；Key 留空表示不修改';
+    $('formHint').textContent = '模型列表在下方单独管理；Key 留空不修改。修改探测参数将应用到本渠道全部模型；未改动项保留各模型原值。';
     $('f-name').value = c.name;
     $('f-url').value = c.baseUrl;
     $('f-key').value = '';
@@ -498,6 +507,15 @@
     $('f-group').value = c.group || '';
     $('f-models').value = c.targets.map((t) => t.model).join(', ');
     $('f-models').disabled = true;
+    for (const [field, prop] of [['f-interval', 'intervalSec'], ['f-timeout', 'timeoutMs'], ['f-max', 'maxTokens']]) {
+      const values = c.targets.map((t) => t[prop]);
+      const mixed = values.some((v) => v !== values[0]);
+      $(field).value = values.length && !mixed ? values[0] : '';
+      $(field).placeholder = mixed ? '各模型不同；留空保留' : '留空保留';
+    }
+    const currentLevels = c.targets[0] ? c.targets[0].levels : 'l1,l2,l3';
+    ['l1', 'l2', 'l3', 'l4'].forEach((l) => { $('lv-' + l).checked = String(currentLevels).split(',').includes(l); });
+    editingProbeBaseline = probeFormValues();
     $('cancelEdit').hidden = false;
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -1076,6 +1094,11 @@
       if (editing) {
         const body = { name: p.name, baseUrl: p.baseUrl, provider: p.provider, group: p.group };
         if (p.apiKey.trim()) body.apiKey = p.apiKey;
+        const currentProbe = probeFormValues();
+        for (const key of Object.keys(currentProbe)) {
+          if (currentProbe[key] === editingProbeBaseline[key] || currentProbe[key] === '') continue;
+          body[key] = key === 'levels' ? currentProbe[key] : Number(currentProbe[key]);
+        }
         await api('/channels/' + editing, { method: 'PATCH', body: JSON.stringify(body) });
         toast('渠道已更新', 'ok');
       } else {
