@@ -11,6 +11,9 @@ data/verify-baselines/
 # 渠道监控运行数据（SQLite + 加密后的渠道 Key，绝不入库）
 data/monitor/
 
+# 语言评测运行数据（逐轮对话与人工标签，含渠道尾号）
+data/eval/
+
 __pycache__/
 *.py[cod]
 .venv/
