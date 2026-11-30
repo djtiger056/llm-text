@@ -872,10 +872,30 @@ logs/
 | L3 | 最小真实生成 | **可用率只按 L3 统计**；L1/L2 成功不能把 degraded 抬回 up |
 | L4 | 工具调用 | 可选，检查是否静默剥掉 `tools` |
 
+**自动化策略与通知**
+
+- **探测节奏**：设置里的「默认探测间隔」（默认 300s）只作用于新建 / 导入的模型；每个模型可以有自己的间隔，点模型行的 `300s · 30s` 就能改。判定故障后按「故障复探间隔」（默认 60s）加快复探，但不会比模型自己的间隔更慢。
+- **成功 / 失败怎么处理**：连续失败达到「连续失败多少次判故障」（默认 3）后状态转 `down` 并开一条事件；连续成功达到「连续成功多少次算恢复」（默认 2）后恢复，中间状态是 `recovering`。单次失败但未到阈值只是 `degraded`，不会直接判死。
+- **告警时机**：一个事件只在 **opened**（故障 / 降级）和 **recovered**（恢复 / 恢复中）各发一次，不会每轮探测都轰炸；`silenceSec` 控制同一事件的最短发车间隔。关掉「降级也发告警」后只发故障与恢复。
+- **通知出口可配**：支持企微 / 飞书 / 钉钉 / **QQ 机器人（OneBot v11）** / **QQ 官方机器人（QQ 开放平台）** / Bark / 通用 Webhook，每个出口可以单独订阅 **故障 / 降级 / 恢复** 中的任意组合，可编辑、启停、发测试；列表会显示最近一次发送是成功还是失败（失败带原因），不用去翻服务端日志。
+- **QQ 用 OneBot 接**：类型选「QQ 机器人（OneBot v11）」，填 NapCat / Lagrange / LLOneBot 的 HTTP API 地址（如 `http://127.0.0.1:3000`）、可选的 `access_token`、发到群还是私聊、以及群号 / QQ 号。服务端会调 `POST /send_group_msg` 或 `/send_private_msg`，按 OneBot 的 `retcode` 判成败。Docker 部署时注意容器里的 `127.0.0.1` 不是宿主机，要填 `host.docker.internal` 或局域网地址。
+- **QQ 官方机器人**：类型选「QQ 官方机器人（QQ 开放平台）」，填 AppID / AppSecret、发到群还是单聊、以及 `group_openid` / `user_openid`。官方**没有** webhook 直发入口，而且**发消息要求机器人保持 WebSocket 在线**：服务端会自动换 `access_token`（缓存 7200s、到期前 60s 续期）、连接 `/gateway`、按 `heartbeat_interval` 心跳并在断线后指数退避重连，不需要另开进程。AppSecret 与渠道 Key 一样用 **AES-256-GCM** 落库，接口只回显 `SECR****23` 这样的掩码，编辑时留空表示不修改。
+- **openid 怎么来**：官方后台不展示群的 openid，只能从消息事件里拿。填好 AppID / AppSecret 后先点 **「连接 / 刷新会话」**（保存前也能连，服务端会建一条临时网关），把机器人拉进群并 @ 它一次，或先给它发一条私聊，openid 就会出现在输入框的下拉里；只读到一个会话时会自动填上。55 分钟内收到过消息时优先用 `msg_id` 做**被动回复**（群 60 分钟 / 5 次，开发者是群主或管理员时 50 次；单聊 4 次），不占主动额度；超出窗口或次数会自动退回主动消息。
+- **官方侧还要配三处**：开放平台的 **IP 白名单**（填服务端出口 IP）、群里把机器人加进去、以及申请**主动消息**权限。缺权限时管理台会直接显示 `code 40034105 · 没有主动消息权限`，IP 不对通常表现为网关反复重连或发送被拒。沙箱环境的 openid 与正式环境不通用，调试时勾「使用沙箱环境」。
+- 通知发送失败只记 `last_error` 并写 warning 日志，不会重试，也不会影响探测与状态机。
+
+**日志与保留**
+
+- **原始返回可见**：L2 / L3 / L4 会把上游真实报文写进 `probes.raw`（SSE 保留原始 `data:` 行，整包 JSON 原样保留），管理台模型行的「测试」和「历史」都能展开查看，排查 4xx/5xx、空回复、思考吃光配额时不用再靠猜。单条默认截断到 4000 字符，可在设置里调（200–20000）或关闭。
+- **默认留一年**：明细写入 `data/monitor/monitor.db`（SQLite，WAL），默认保留 **365 天**，可配 1–3650 天；分钟级聚合不会短于明细，避免图上有时间轴却查不到数据。设置页会显示库路径、实际占用与时间跨度。
+- **JSONL 归档**：开启后每条探测额外写一行到 `data/monitor/logs/YYYY-MM-DD.jsonl`（含 `raw`），SQLite 被清理或迁移后仍能 `grep` / `jq` 查历史；归档文件按同一保留期删除。
+- **重启不丢**：数据与归档都在磁盘上，进程重启只重新加载；Docker 部署时 `./data:/app/data` 已挂载，重建容器也不丢。需要立即回收空间时，设置页有「立即清理过期数据」。
+- 探测超时可全局设置（默认 30s，新建渠道继承），已有模型可按自己的值运行，点模型行的 `300s · 30s` 可单独修改间隔与超时。
+
 **大屏与部署**
 
 - `/wall.html` 是 SSE 实时大屏；Nginx 必须给它 `proxy_buffering off`，否则像卡死。`?kiosk=1` 进入投屏模式（隐藏入口），按 **Esc** 或点「退出大屏」退出。
-- 数据在 `data/monitor/monitor.db`（Key 用 AES-256-GCM 加密，密钥取 `MONITOR_SECRET` 或 `data/monitor/.secret`），可用 `MONITOR_DATA_DIR` 换目录。
+- 数据在 `data/monitor/monitor.db`（Key 用 AES-256-GCM 加密，密钥取 `MONITOR_SECRET` 或 `data/monitor/.secret`），可用 `MONITOR_DATA_DIR` 换目录；同目录下的 `logs/` 是 JSONL 归档。
 - 默认禁止探测私网 / 本机地址；要监控本机 new-api，在设置里打开「允许私网」或设 `MONITOR_ALLOW_PRIVATE=1`。
 - Docker：`Dockerfile` + `docker-compose.yml` + `deploy/nginx.conf.example`。容器里没有 Python，VAD / 语音功能不可用，监控与测速不受影响。
 
@@ -930,8 +950,13 @@ logs/
 | `/overview` | GET | 大屏快照：KPI / 卡片 / 24h 序列 / 未恢复事件 |
 | `/incidents` | GET | 事件时间线，`open=1` 只看未恢复 |
 | `/incidents/:id/ack` | POST | 确认事件 |
-| `/settings` | GET / PUT | 全局设置（失败阈值 / 恢复次数 / 慢阈值 / 保留天数 / 私网开关） |
-| `/notify-targets` | GET / POST | 通知出口；`/notify-targets/:id/test` 发测试消息 |
+| `/probes` | GET | 探测明细（含 `raw` 原始返回）；`hours` 支持 `0`/`all` 表示不限时间，`limit` 最大 2000 |
+| `/settings` | GET / PUT | 全局设置（失败阈值 / 恢复次数 / 慢阈值 / 默认与故障复探间隔 / 探测超时 / 降级告警开关 / 原始返回开关与上限 / 明细与聚合保留天数 / 归档开关 / 私网开关）；GET 同时返回 `storage`（库路径、大小、时间跨度、归档占用） |
+| `/settings/prune` | POST | 按当前保留期立即清理一次明细、聚合、事件与归档，返回清理条数与最新 `storage` |
+| `/notify-targets` | GET / POST | 通知出口（含 `events` 订阅、QQ 的 `config`、`last_ok` / `last_error` / `last_sent_at`）；`PATCH` 改名称 / URL / 事件 / 启停，`/notify-targets/:id/test` 发测试并记录结果；官方 QQ 的 AppSecret 加密落库、只返回掩码，编辑时留空表示沿用 |
+| `/qq/status` | GET | 官方 QQ 机器人的网关状态（在线 / 连接中 / 重连中 / 已停止、最近错误） |
+| `/qq/chats` | GET | 已采集到的群 / 单聊 openid（`?appId=`），供管理台下拉选择 |
+| `/qq/reconnect` | POST | 手动重建网关连接（改完 IP 白名单 / 权限后不用重启服务） |
 | `/stream` | GET | SSE：`overview` / `probe` / `state` / `incident` / `heartbeat` |
 
 ### 语音合成接口
@@ -1091,10 +1116,12 @@ logs/
 │   ├── scheduler.js   # 逐秒调度、分级探测、状态机与事件广播
 │   ├── probe.js       # L1-L4 探测实现与错误分类
 │   ├── score.js       # 健康分、可用率、百分位
-│   ├── alerts.js      # 企微 / 飞书 / 钉钉 / Bark / 通用 Webhook
+│   ├── alerts.js      # 企微 / 飞书 / 钉钉 / Bark / 通用 Webhook / QQ（OneBot、官方）
+│   ├── qq-official.js # 官方 QQ 机器人：access_token、WebSocket 网关保活、openid 采集、被动回复
 │   ├── api.js         # /api/monitor 路由：渠道 CRUD / 同步导入导出 / SSE
 │   ├── hub.js         # SSE 客户端管理
 │   ├── crypto.js      # 渠道 Key 的 AES-256-GCM
+│   ├── archive.js     # JSONL 归档：按天一行、按保留期清理、归档占用统计
 │   └── config.js      # 数据目录 / 主密钥 / 并发上限 / 鉴权 token
 ├── verify/            # 模型验真
 │   ├── index.js       # 编排器：档位、基线对齐、诱饵、NDJSON 事件、报告落盘
@@ -1125,6 +1152,9 @@ logs/
 │   ├── verify-reasoning.test.mjs   # 糖果题答案穷举对拍 / 鹈鹕题面与人工审核标记
 │   ├── concurrency-test.test.mjs   # 并发压测：计划 / 统计 / 结论 / 真实并发度 / 超时中止 / 接口 NDJSON
 │   ├── monitor-sync.test.mjs   # 渠道同步：地址归一化 / 幂等合并 / 空 Key 补齐
+│   ├── monitor-log.test.mjs    # 探测日志：raw 落库 / 旧库迁移 / 保留期清理 / JSONL 归档
+│   ├── monitor-notify.test.mjs # 通知出口：事件订阅 / 最近结果 / 旧库迁移 / 复探间隔 / 降级开关
+│   ├── monitor-qq-official.test.mjs # 官方 QQ：token 缓存 / 群与单聊参数 / 被动回复降级 / 网关握手与 openid 采集
 │   └── test-multi.test.mjs     # /api/test-multi 接口回归测试
 ├── package.json
 ├── vad_service/       # 免提 VAD 侧车（Python，移植自 realtime-voice-agent）

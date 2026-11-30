@@ -102,7 +102,7 @@
 
   <section class="panel" id="p-notify">
     <div class="m-card form-card">
-      <div class="form-title"><h2>新增通知出口</h2><span class="m-hint">告警只发一次；恢复时再发一次</span></div>
+      <div class="form-title"><h2 id="notifyFormTitle">新增通知出口</h2><span class="m-hint">故障 / 恢复各发一次，可按出口订阅事件</span></div>
       <div class="form-grid">
         <div class="m-field c3"><label>名称</label><input class="m-input" id="n-name" placeholder="运维群"></div>
         <div class="m-field c3"><label>类型</label>
@@ -111,13 +111,75 @@
             <option value="feishu">飞书群机器人</option>
             <option value="dingtalk">钉钉群机器人</option>
             <option value="bark">Bark</option>
+            <option value="qq">QQ 机器人（OneBot v11）</option>
+            <option value="qq-official">QQ 官方机器人（QQ 开放平台）</option>
             <option value="webhook">通用 Webhook</option>
           </select>
         </div>
-        <div class="m-field c6"><label>Webhook 地址</label><input class="m-input" id="n-url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." spellcheck="false"></div>
+        <div class="m-field c6" id="n-url-field"><label id="n-url-label">Webhook 地址</label><input class="m-input" id="n-url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." spellcheck="false"></div>
+        <div class="m-field c4 qq-only" hidden>
+          <label>Access Token（OneBot 留空则不带）</label>
+          <input class="m-input" id="n-qq-token" placeholder="NapCat / Lagrange 的 access_token" spellcheck="false">
+        </div>
+        <div class="m-field c4 qq-only" hidden>
+          <label>发送到</label>
+          <select class="m-select" id="n-qq-type">
+            <option value="group">QQ 群</option>
+            <option value="private">私聊</option>
+          </select>
+        </div>
+        <div class="m-field c4 qq-only" hidden>
+          <label>群号 / QQ 号</label>
+          <input class="m-input" id="n-qq-id" placeholder="如 123456789" inputmode="numeric">
+        </div>
+
+        <div class="m-field c4 qqo-only" hidden>
+          <label>AppID</label>
+          <input class="m-input" id="n-qqo-appid" placeholder="开放平台 → 开发管理" spellcheck="false">
+        </div>
+        <div class="m-field c4 qqo-only" hidden>
+          <label>AppSecret</label>
+          <input class="m-input" id="n-qqo-secret" type="password" placeholder="留空表示沿用已保存的密钥" spellcheck="false" autocomplete="new-password">
+        </div>
+        <div class="m-field c4 qqo-only" hidden>
+          <label>发送到</label>
+          <select class="m-select" id="n-qqo-type">
+            <option value="group">QQ 群</option>
+            <option value="c2c">单聊</option>
+          </select>
+        </div>
+        <div class="m-field c8 qqo-only" hidden>
+          <label>群 group_openid / 用户 user_openid</label>
+          <div class="qqo-idrow">
+            <input class="m-input" id="n-qqo-id" list="qqChatList" placeholder="点右侧「连接」后，在群里 @ 一次机器人即可读到" spellcheck="false">
+            <button class="m-btn sm ghost" id="n-qqo-connect" type="button">连接 / 刷新会话</button>
+          </div>
+          <datalist id="qqChatList"></datalist>
+        </div>
+        <div class="m-field c4 qqo-only" hidden>
+          <label>连接选项</label>
+          <label class="check-line"><input type="checkbox" id="n-qqo-sandbox"> 使用沙箱环境</label>
+          <label class="check-line"><input type="checkbox" id="n-qqo-passive" checked> 优先被动回复（省主动额度）</label>
+        </div>
+        <p class="m-hint qqo-only" id="n-qqo-hint" hidden style="grid-column:1/-1;">
+          官方机器人必须保持 WebSocket 在线才能发消息。先点「连接 / 刷新会话」把网关连上（保存后服务端会接管），
+          再把机器人拉进群 @ 一次或给它发条私聊，openid 就会出现在输入框的下拉里。AppSecret 只以掩码回显，编辑时留空表示不修改。
+        </p>
+        <div class="m-field" style="grid-column:1/-1;">
+          <label>接收事件</label>
+          <div class="event-row">
+            <label class="check-line"><input type="checkbox" class="n-event" value="down" checked> 故障</label>
+            <label class="check-line"><input type="checkbox" class="n-event" value="degraded"> 降级</label>
+            <label class="check-line"><input type="checkbox" class="n-event" value="recover" checked> 恢复</label>
+          </div>
+        </div>
       </div>
-      <div class="form-actions"><button class="m-btn primary" id="saveNotify">添加通知</button></div>
+      <div class="form-actions">
+        <button class="m-btn primary" id="saveNotify">添加通知</button>
+        <button class="m-btn ghost" id="cancelNotifyEdit" hidden>取消编辑</button>
+      </div>
     </div>
+    <div class="qq-gateway-box" id="qqGatewayBox" hidden></div>
     <div class="notify-list" id="notifyList"></div>
   </section>
 
@@ -129,19 +191,43 @@
         <div class="m-field"><label>连续成功多少次算恢复</label><input class="m-input" id="s-recover" type="number" min="1" max="10"></div>
         <div class="m-field"><label>首包慢阈值（毫秒）</label><input class="m-input" id="s-slow" type="number" min="500" max="120000"></div>
         <div class="m-field"><label>告警静默（秒）</label><input class="m-input" id="s-silence" type="number" min="0" max="86400"></div>
-        <div class="m-field"><label>明细保留天数</label><input class="m-input" id="s-retention" type="number" min="1" max="365"></div>
-        <div class="m-field"><label>探测 Prompt</label><input class="m-input" id="s-prompt" placeholder="只回复 OK"></div>
+        <div class="m-field"><label>探测超时（毫秒）</label><input class="m-input" id="s-timeout" type="number" min="3000" max="300000" step="1000"></div>
+        <div class="m-field"><label>原始返回上限（字符）</label><input class="m-input" id="s-rawlimit" type="number" min="200" max="20000" step="100"></div>
+        <div class="m-field"><label>默认探测间隔（秒，新渠道）</label><input class="m-input" id="s-interval" type="number" min="30" max="86400"></div>
+        <div class="m-field"><label>故障复探间隔（秒）</label><input class="m-input" id="s-downinterval" type="number" min="15" max="3600"></div>
+        <div class="m-field"><label>明细保留天数（默认 365）</label><input class="m-input" id="s-retention" type="number" min="1" max="3650"></div>
+        <div class="m-field"><label>聚合保留天数（不会短于明细）</label><input class="m-input" id="s-rollup" type="number" min="30" max="3650"></div>
+        <div class="m-field" style="grid-column:1/-1;"><label>探测 Prompt</label><input class="m-input" id="s-prompt" placeholder="只回复 OK"></div>
         <div class="m-field" style="grid-column:1/-1; gap:8px;">
+          <label class="check-line"><input type="checkbox" id="s-raw"> 保存上游原始返回（排查 4xx/5xx、空回复时能看到真实报文）</label>
+          <label class="check-line"><input type="checkbox" id="s-archive"> <span>同时写 JSONL 归档（<code>data/monitor/logs</code>，按天一个文件，SQLite 之外再留一份）</span></label>
           <label class="check-line"><input type="checkbox" id="s-paused"> 暂停全部探测（大屏继续显示最后状态）</label>
           <label class="check-line"><input type="checkbox" id="s-alert"> 启用告警通知</label>
+          <label class="check-line"><input type="checkbox" id="s-alertdegraded"> 降级也发告警（关掉后只发故障与恢复）</label>
           <label class="check-line"><input type="checkbox" id="s-private"> 允许探测私网 / 本机地址（监控本机 new-api 时打开）</label>
         </div>
       </div>
-      <div class="form-actions"><button class="m-btn primary" id="saveSettings">保存设置</button></div>
-      <p class="m-hint" style="margin-top:10px;">Key 以 AES-256-GCM 加密存储在 data/monitor/monitor.db；大屏与管理台建议放在内网或 Nginx Basic Auth 后面。</p>
+      <div class="storage-box" id="storageBox">—</div>
+      <p class="m-hint auto-hint" id="autoHint">—</p>
+      <div class="form-actions">
+        <button class="m-btn primary" id="saveSettings">保存设置</button>
+        <button class="m-btn ghost" id="pruneNow" title="按上面的保留天数清理一次，不会动保留期内的数据">立即清理过期数据</button>
+      </div>
+      <p class="m-hint" style="margin-top:10px;">探测明细写入 <code>data/monitor/monitor.db</code>（SQLite，重启不丢），默认保留一年；Key 以 AES-256-GCM 加密存储。大屏与管理台建议放在内网或 Nginx Basic Auth 后面。</p>
     </div>
   </section>
 </div>
+
+<div class="m-modal" id="modal" hidden>
+  <div class="m-modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="m-modal-head">
+      <h3 id="modalTitle">探测详情</h3>
+      <button class="m-modal-close" id="modalClose" aria-label="关闭">×</button>
+    </div>
+    <div class="m-modal-body" id="modalBody"></div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script src="/shared.js"></script>
@@ -198,13 +284,146 @@
     return d.getMonth() + 1 + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   };
   const stateCls = (s) => s === 'up' ? 'ok' : (s === 'degraded' ? 'warn' : (s === 'down' ? 'bad' : 'mute'));
+  const fullTime = (ts) => {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  };
+  const fmtBytes = (n) => {
+    const v = Number(n) || 0;
+    if (v < 1024) return v + ' B';
+    if (v < 1048576) return (v / 1024).toFixed(1) + ' KB';
+    if (v < 1073741824) return (v / 1048576).toFixed(1) + ' MB';
+    return (v / 1073741824).toFixed(2) + ' GB';
+  };
+
+  /* ---------- 探测结果渲染：接口有驼峰 / 下划线两种返回，这里统一 ---------- */
+  function normalizeProbe(r) {
+    r = r || {};
+    const pick = (a, b) => (r[a] !== undefined && r[a] !== null ? r[a] : r[b]);
+    return {
+      ts: r.ts || null,
+      level: r.level || '',
+      state: r.state || 'unknown',
+      http: pick('http_status', 'httpStatus'),
+      ttft: pick('ttft_ms', 'ttft'),
+      total: pick('total_ms', 'total'),
+      tokensOut: pick('tokens_out', 'tokensOut'),
+      errorKind: pick('error_kind', 'errorKind'),
+      errorLabel: r.errorLabel || '',
+      errorMsg: pick('error_msg', 'errorMsg'),
+      sample: r.sample || '',
+      raw: r.raw || ''
+    };
+  }
+
+  function rawBlock(raw, open) {
+    if (!raw) return '<div class="raw-empty">上游没有返回内容（连接层失败，或已关闭「保存原始返回」）</div>';
+    return '<details class="raw-box"' + (open ? ' open' : '') + '>' +
+      '<summary>原始返回 · ' + raw.length + ' 字符</summary>' +
+      '<pre class="raw-pre">' + esc(raw) + '</pre></details>';
+  }
+
+  function probeHtml(r, openRaw) {
+    const p = normalizeProbe(r);
+    return '<div class="probe-lines">' + [
+      'level=' + (p.level || '—') + '  state=' + (p.state || '—') + '  http=' + (p.http ?? '—'),
+      'ttft=' + (p.ttft ?? '—') + 'ms  total=' + (p.total ?? '—') + 'ms  tokens=' + (p.tokensOut ?? '—'),
+      p.errorKind ? ('error=' + p.errorKind + (p.errorLabel ? ' (' + p.errorLabel + ')' : '') + (p.errorMsg ? '  ' + p.errorMsg : '')) : ''
+    ].filter(Boolean).map(esc).join('<br>') + '</div>' +
+      (p.sample ? '<div class="hist-sample">sample：' + esc(p.sample) + '</div>' : '') +
+      rawBlock(p.raw, openRaw);
+  }
+
+  /* ---------- 弹窗 ---------- */
+  function openModal(title, html) {
+    $('modalTitle').textContent = title;
+    $('modalBody').innerHTML = html;
+    $('modal').hidden = false;
+    document.body.classList.add('modal-open');
+  }
+  function closeModal() {
+    $('modal').hidden = true;
+    $('modalBody').innerHTML = '';
+    document.body.classList.remove('modal-open');
+  }
+  $('modalClose').addEventListener('click', closeModal);
+  $('modal').addEventListener('click', (e) => { if (e.target === $('modal')) closeModal(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('modal').hidden) closeModal();
+  });
+
+  function probeRowHtml(row, open) {
+    const p = normalizeProbe(row);
+    return '<details class="hist-row"' + (open ? ' open' : '') + '>' +
+      '<summary>' +
+        '<span class="hist-time">' + fullTime(p.ts) + '</span>' +
+        '<span class="m-badge ' + stateCls(p.state) + '">' + esc(p.state || '—') + '</span>' +
+        '<span class="hist-meta">http ' + (p.http ?? '—') + '</span>' +
+        '<span class="hist-meta">ttft ' + (p.ttft ?? '—') + 'ms</span>' +
+        '<span class="hist-meta">' + (p.tokensOut ?? '—') + ' tok</span>' +
+        (p.errorKind ? '<span class="hist-err">' + esc(p.errorLabel || p.errorKind) +
+          (p.errorMsg ? ' · ' + esc(p.errorMsg) : '') + '</span>' : '') +
+      '</summary>' +
+      '<div class="hist-body">' + probeHtml(row, open) + '</div>' +
+    '</details>';
+  }
+
+  /** 探测历史：默认最近 7 天，最多 300 条，最新一条自动展开 */
+  async function openHistory(targetId, label) {
+    openModal('探测历史 · ' + label,
+      '<div class="hist-toolbar">' +
+        '<select class="m-input" id="histRange">' +
+          '<option value="24">最近 24 小时</option>' +
+          '<option value="168" selected>最近 7 天</option>' +
+          '<option value="720">最近 30 天</option>' +
+          '<option value="0">全部（按保留期）</option>' +
+        '</select>' +
+        '<span class="m-hint" id="histHint">加载中…</span>' +
+      '</div>' +
+      '<div id="histList" class="hist-list"><div class="m-hint">加载中…</div></div>');
+
+    const load = async () => {
+      const sel = $('histRange');
+      if (!sel) return;
+      const hours = sel.value;
+      $('histHint').textContent = '加载中…';
+      try {
+        const d = await api('/probes?targetId=' + encodeURIComponent(targetId) +
+          '&level=l3&hours=' + hours + '&limit=300');
+        const rows = d.probes || [];
+        $('histHint').textContent = rows.length + ' 条 · 明细保留 ' + d.retentionDays + ' 天';
+        $('histList').innerHTML = rows.length
+          ? rows.slice().reverse().map((r, i) => probeRowHtml(r, i === 0)).join('')
+          : '<div class="m-hint" style="padding:12px 0;">这个时间范围内没有 L3 记录</div>';
+      } catch (err) {
+        $('histHint').textContent = '';
+        $('histList').innerHTML = '<div class="m-hint" style="padding:12px 0;">加载失败：' + esc(err.message) + '</div>';
+      }
+    };
+    $('histRange').addEventListener('change', load);
+    await load();
+  }
 
   let channels = [];
   let incidents = [];
   let notify = [];
+  let qqGateways = [];
   let settings = {};
+  let storage = {};
   let editing = null;
+  let editingNotify = null;
   let currentTab = 'channels';
+
+  function targetInfo(id) {
+    for (const c of channels) {
+      const t = (c.targets || []).find((x) => x.id === id);
+      if (t) return { ...t, channelName: c.name };
+    }
+    return null;
+  }
 
   async function api(path, opts = {}) {
     const headers = { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers || {}) };
@@ -290,11 +509,13 @@
       '<span class="model" title="' + esc(t.model) + '">' + esc(t.model) + '</span>' +
       '<span class="m-badge ' + stateCls(t.state) + '">' + esc(t.stateLabel || t.state) + '</span>' +
       '<span class="meta">分数 ' + Math.round(t.score || 0) + '</span>' +
-      '<span class="meta">间隔 ' + t.intervalSec + 's</span>' +
+      '<button class="meta meta-btn" data-act="edit-target" data-id="' + esc(t.id) + '" title="点击修改探测间隔与超时">' +
+        t.intervalSec + 's · ' + Math.round((t.timeoutMs || 30000) / 1000) + 's</button>' +
       '<span class="meta">' + (t.lastProbeAt ? ago(t.lastProbeAt) : '未探测') + '</span>' +
       (err ? '<span class="target-err" title="' + esc(err) + '">' + esc(err) + '</span>' : '') +
       '<span class="spacer"></span>' +
       '<button class="m-btn sm" data-act="test" data-id="' + esc(t.id) + '">测试</button>' +
+      '<button class="m-btn sm ghost" data-act="history" data-id="' + esc(t.id) + '">历史</button>' +
       '<button class="m-btn sm ghost" data-act="toggle-target" data-id="' + esc(t.id) + '" data-enabled="' + (t.enabled ? 1 : 0) + '">' + (t.enabled ? '停用' : '启用') + '</button>' +
       '<button class="m-btn sm danger" data-act="del-target" data-id="' + esc(t.id) + '">删</button>' +
     '</div>';
@@ -383,14 +604,71 @@
     }).join('') : '<tr><td colspan="6" class="dim" style="padding:16px;">还没有事件。</td></tr>';
   }
 
+  const EVENT_LABELS = { down: '故障', degraded: '降级', recover: '恢复' };
+
+  function notifyEvents(n) {
+    return String((n && n.events) || 'down,recover').split(',').filter(Boolean);
+  }
+
   function renderNotify() {
-    $('notifyList').innerHTML = notify.length ? notify.map((n) => '<div class="m-card notify-item">' +
-      '<span class="m-badge ' + (n.enabled ? 'ok' : 'mute') + '">' + esc(n.type) + '</span>' +
-      '<div style="min-width:0;"><div style="font-size:0.84rem;">' + esc(n.name) + '</div><div class="url" title="' + esc(n.url) + '">' + esc(n.url) + '</div></div>' +
-      '<span class="spacer"></span>' +
-      '<button class="m-btn sm" data-act="test-notify" data-id="' + esc(n.id) + '">发测试</button>' +
-      '<button class="m-btn sm danger" data-act="del-notify" data-id="' + esc(n.id) + '">删除</button>' +
-    '</div>').join('') : '<div class="m-card" style="padding:16px;color:#94a3b8;font-size:0.84rem;">还没有通知出口。不配也能用，只是不会主动告警。</div>';
+    $('notifyList').innerHTML = notify.length ? notify.map((n) => {
+      const evs = notifyEvents(n)
+        .map((e) => '<span class="m-badge mute">' + esc(EVENT_LABELS[e] || e) + '</span>')
+        .join(' ');
+      const last = n.last_sent_at
+        ? (n.last_ok
+          ? '<span class="notify-last ok">最近发送 ' + ago(n.last_sent_at) + ' · 成功</span>'
+          : '<span class="notify-last bad" title="' + esc(n.last_error || '') + '">最近发送 ' +
+            ago(n.last_sent_at) + ' · 失败' + (n.last_error ? '：' + esc(n.last_error) : '') + '</span>')
+        : '<span class="notify-last">还没发送过</span>';
+      const cfg = n.config || {};
+      let targetLine = '';
+      if (n.type === 'qq' && cfg.targetId) {
+        targetLine = '<div class="notify-target">' + (cfg.targetType === 'private' ? '私聊 ' : '群 ') + esc(cfg.targetId) + '</div>';
+      } else if (n.type === 'qq-official') {
+        const gw = gatewayOf(cfg);
+        const gwText = gw && gw.online
+          ? '<span class="notify-gw ok">网关在线</span>'
+          : '<span class="notify-gw">网关' + esc(gatewayStateText(gw)) + '</span>';
+        targetLine = '<div class="notify-target">' +
+          (cfg.targetType === 'c2c' ? '单聊 ' : '群 ') + esc(cfg.targetId || '—') +
+          ' · AppID ' + esc(cfg.appId || '—') + (cfg.sandbox ? ' · 沙箱' : '') + ' ' + gwText + '</div>';
+      }
+      const typeLabel = n.type === 'qq-official' ? 'QQ 官方' : (n.type === 'qq' ? 'QQ（OneBot）' : n.type);
+      return '<div class="m-card notify-item">' +
+        '<span class="m-badge ' + (n.enabled ? 'ok' : 'mute') + '">' + (n.enabled ? '启用' : '停用') + '</span>' +
+        '<span class="m-badge mute">' + esc(typeLabel) + '</span>' +
+        evs +
+        '<div style="min-width:0;"><div style="font-size:0.84rem;">' + esc(n.name) + '</div>' +
+          '<div class="url" title="' + esc(n.url) + '">' + esc(n.url) + '</div>' + targetLine + last + '</div>' +
+        '<span class="spacer"></span>' +
+        '<button class="m-btn sm" data-act="test-notify" data-id="' + esc(n.id) + '">发测试</button>' +
+        '<button class="m-btn sm ghost" data-act="edit-notify" data-id="' + esc(n.id) + '">编辑</button>' +
+        '<button class="m-btn sm ghost" data-act="toggle-notify" data-id="' + esc(n.id) + '" data-enabled="' + (n.enabled ? 1 : 0) + '">' +
+          (n.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="m-btn sm danger" data-act="del-notify" data-id="' + esc(n.id) + '">删除</button>' +
+      '</div>';
+    }).join('') : '<div class="m-card" style="padding:16px;color:#94a3b8;font-size:0.84rem;">还没有通知出口。不配也能用，只是不会主动告警。</div>';
+  }
+
+  function renderStorage() {
+    const s = storage || {};
+    if (!$('storageBox')) return;
+    const span = s.oldestTs
+      ? (fullTime(s.oldestTs) + ' → ' + fullTime(s.newestTs) + '（' + (s.probes || 0) + ' 条明细）')
+      : '还没有探测记录';
+    const logSpan = s.logFiles
+      ? (s.logFiles + ' 个文件 / ' + fmtBytes(s.logBytes) + (s.logOldest ? ' · ' + s.logOldest + ' → ' + s.logNewest : ''))
+      : '还没有归档文件（开启后每条探测写一行）';
+    $('storageBox').innerHTML =
+      '<div class="storage-line"><span class="storage-k">数据库</span>' +
+        '<code>' + esc(s.dbFile || '—') + '</code>' +
+        '<span class="storage-v">' + fmtBytes(s.dbBytes) + '</span></div>' +
+      '<div class="storage-line"><span class="storage-k">时间跨度</span>' +
+        '<span class="storage-v" style="margin-left:0;">' + esc(span) + '</span></div>' +
+      '<div class="storage-line"><span class="storage-k">JSONL 归档</span>' +
+        '<code>' + esc(s.logDir || '—') + '</code>' +
+        '<span class="storage-v">' + esc(logSpan) + '</span></div>';
   }
 
   function renderSettings() {
@@ -398,11 +676,30 @@
     $('s-recover').value = settings.recoverSuccess ?? 2;
     $('s-slow').value = settings.slowTtftMs ?? 8000;
     $('s-silence').value = settings.silenceSec ?? 1800;
-    $('s-retention').value = settings.retentionDays ?? 7;
+    $('s-timeout').value = settings.probeTimeoutMs ?? 30000;
+    $('s-rawlimit').value = settings.rawLimit ?? 4000;
+    $('s-interval').value = settings.defaultIntervalSec ?? 300;
+    $('s-downinterval').value = settings.downIntervalSec ?? 60;
+    $('s-retention').value = settings.retentionDays ?? 365;
+    $('s-rollup').value = settings.rollupRetentionDays ?? 400;
     $('s-prompt').value = settings.probePrompt || '只回复 OK';
+    $('s-raw').checked = settings.saveRaw !== false;
+    $('s-archive').checked = settings.archiveLogs !== false;
     $('s-paused').checked = !!settings.paused;
     $('s-alert').checked = !!settings.alertEnabled;
+    $('s-alertdegraded').checked = settings.alertDegraded !== false;
     $('s-private').checked = !!settings.allowPrivate;
+    renderStorage();
+    const iv = settings.defaultIntervalSec ?? 300;
+    const fail = settings.consecutiveFail ?? 3;
+    const okN = settings.recoverSuccess ?? 2;
+    const down = settings.downIntervalSec ?? 60;
+    $('autoHint').textContent =
+      '自动化策略：正常每 ' + iv + ' 秒探测一次（只影响新渠道；已有模型按各自间隔，可点模型行的数值修改）；' +
+      '连续失败 ' + fail + ' 次判故障，之后每 ' + down + ' 秒复探；连续成功 ' + okN + ' 次恢复。' +
+      (settings.alertEnabled
+        ? ('告警发到已启用的通知出口' + (settings.alertDegraded === false ? '（只发故障与恢复）' : '（含降级）') + '。')
+        : '当前未启用告警通知。');
     $('tokenHint').textContent = TOKEN ? '已使用 token 访问（来自 URL 或上次记住的）' : '若服务端设了 MONITOR_TOKEN，请用 /monitor.html?token=xxx 打开';
   }
 
@@ -420,10 +717,84 @@
     const d = await api('/notify-targets');
     notify = d.targets || [];
     renderNotify();
+    await loadQQStatus();
+  }
+
+  /* ---------- 官方 QQ 机器人：网关状态与 openid 采集 ---------- */
+
+  async function loadQQStatus() {
+    try {
+      const d = await api('/qq/status');
+      qqGateways = d.gateways || [];
+    } catch {
+      qqGateways = [];
+    }
+    renderQQGateway();
+  }
+
+  function gatewayOf(cfg) {
+    if (!cfg || !cfg.appId) return null;
+    const key = cfg.appId + ':' + (cfg.sandbox ? 'sandbox' : 'prod');
+    return qqGateways.find((g) => g.appId + ':' + (g.sandbox ? 'sandbox' : 'prod') === key) || null;
+  }
+
+  function gatewayStateText(g) {
+    if (!g) return '未连接';
+    if (g.online) return '在线';
+    if (g.state === 'connecting') return '连接中';
+    if (g.state === 'reconnecting') return '重连中';
+    if (g.state === 'disabled') return '已停止';
+    if (g.state === 'error') return '连接失败';
+    return '离线';
+  }
+
+  function renderQQGateway() {
+    const box = $('qqGatewayBox');
+    if (!box) return;
+    if (!qqGateways.length) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = '<div class="qq-gw-title">官方 QQ 网关 <span class="m-hint">发消息要求机器人保持在线，断线会自动重连</span>' +
+      '<button class="m-btn sm ghost" data-act="qq-reconnect">重连</button></div>' +
+      qqGateways.map((g) => {
+        const cls = g.online ? 'ok' : (g.state === 'disabled' || g.state === 'error' ? 'bad' : 'warn');
+        return '<div class="qq-gw-row">' +
+          '<span class="m-badge ' + cls + '">' + esc(gatewayStateText(g)) + '</span>' +
+          '<code>' + esc(g.appId) + (g.sandbox ? ' · 沙箱' : '') + '</code>' +
+          (g.since && g.online ? '<span class="m-hint">已连接 ' + ago(g.since) + '</span>' : '') +
+          (g.error ? '<span class="qq-gw-err" title="' + esc(g.error) + '">' + esc(g.error) + '</span>' : '') +
+        '</div>';
+      }).join('');
+  }
+
+  async function loadQQChats(appId) {
+    const list = $('qqChatList');
+    if (!list) return;
+    if (!appId) { list.innerHTML = ''; return; }
+    try {
+      const d = await api('/qq/chats?appId=' + encodeURIComponent(appId));
+      const chats = d.chats || [];
+      list.innerHTML = chats.map((c) => {
+        const label = (c.kind === 'c2c' ? '单聊 ' : '群 ') + (c.title || c.openid) +
+          (c.last_msg_at ? ' · ' + ago(c.last_msg_at) : '');
+        return '<option value="' + esc(c.openid) + '">' + esc(label) + '</option>';
+      }).join('');
+      // 只采集到一个会话时直接填上，少点一次
+      if (chats.length === 1 && !$('n-qqo-id').value.trim()) {
+        $('n-qqo-id').value = chats[0].openid;
+        if (chats[0].kind === 'c2c') $('n-qqo-type').value = 'c2c';
+      }
+    } catch {
+      list.innerHTML = '';
+    }
   }
   async function loadSettings() {
     const d = await api('/settings');
     settings = d.settings || {};
+    storage = d.storage || {};
     renderSettings();
   }
 
@@ -732,12 +1103,7 @@
       const r = d.result || {};
       const box = $('testResult');
       box.className = 'result-box show';
-      box.textContent = [
-        'level=' + r.level + '  state=' + r.state + '  http=' + (r.http_status ?? '—'),
-        'ttft=' + (r.ttft_ms ?? '—') + 'ms  total=' + (r.total_ms ?? '—') + 'ms  tokens=' + (r.tokens_out ?? '—'),
-        r.error_kind ? ('error=' + r.error_kind + (r.errorLabel ? ' (' + r.errorLabel + ')' : '') + (r.error_msg ? '  ' + r.error_msg : '')) : 'error=—',
-        r.sample ? ('sample=' + r.sample) : ''
-      ].filter(Boolean).join('\n');
+      box.innerHTML = probeHtml(r, false);
       toast(r.state === 'up' ? '连通性正常' : ('探测结果：' + (r.errorLabel || r.error_kind || r.state)), r.state === 'up' ? 'ok' : 'err');
     } catch (err) {
       toast(err.message, 'err');
@@ -751,19 +1117,142 @@
 
   $('importLocal').addEventListener('click', () => openLocalImportPicker());
 
-  $('saveNotify').addEventListener('click', async () => {
-    const name = $('n-name').value.trim();
+  function syncNotifyTypeFields() {
     const type = $('n-type').value;
-    const url = $('n-url').value.trim();
-    if (!name || !url) return toast('名称和 Webhook 地址都要填', 'err');
+    const isOneBot = type === 'qq';
+    const isOfficial = type === 'qq-official';
+    document.querySelectorAll('.qq-only').forEach((el) => { el.hidden = !isOneBot; });
+    document.querySelectorAll('.qqo-only').forEach((el) => { el.hidden = !isOfficial; });
+    // 官方机器人的地址由服务端按沙箱/正式环境决定，不需要用户填
+    $('n-url-field').hidden = isOfficial;
+    $('n-url-label').textContent = isOneBot ? 'OneBot HTTP 地址' : 'Webhook 地址';
+    $('n-url').placeholder = isOneBot
+      ? 'http://127.0.0.1:3000'
+      : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...';
+    if (isOfficial) loadQQChats($('n-qqo-appid').value.trim());
+  }
+
+  function readNotifyForm() {
+    const events = [...document.querySelectorAll('.n-event')]
+      .filter((x) => x.checked)
+      .map((x) => x.value);
+    const type = $('n-type').value;
+    let config = {};
+    if (type === 'qq') {
+      config = {
+        accessToken: $('n-qq-token').value.trim(),
+        targetType: $('n-qq-type').value,
+        targetId: $('n-qq-id').value.trim()
+      };
+    } else if (type === 'qq-official') {
+      config = {
+        appId: $('n-qqo-appid').value.trim(),
+        appSecret: $('n-qqo-secret').value.trim(),
+        targetType: $('n-qqo-type').value,
+        targetId: $('n-qqo-id').value.trim(),
+        sandbox: $('n-qqo-sandbox').checked,
+        usePassive: $('n-qqo-passive').checked
+      };
+    }
+    return {
+      name: $('n-name').value.trim(),
+      type,
+      url: type === 'qq-official' ? '' : $('n-url').value.trim(),
+      events,
+      config
+    };
+  }
+
+  function resetNotifyForm() {
+    editingNotify = null;
+    $('notifyFormTitle').textContent = '新增通知出口';
+    $('saveNotify').textContent = '添加通知';
+    $('cancelNotifyEdit').hidden = true;
+    $('n-name').value = '';
+    $('n-url').value = '';
+    $('n-type').value = 'wecom';
+    $('n-qq-token').value = '';
+    $('n-qq-type').value = 'group';
+    $('n-qq-id').value = '';
+    $('n-qqo-appid').value = '';
+    $('n-qqo-secret').value = '';
+    $('n-qqo-secret').placeholder = '留空表示沿用已保存的密钥';
+    $('n-qqo-type').value = 'group';
+    $('n-qqo-id').value = '';
+    $('n-qqo-sandbox').checked = false;
+    $('n-qqo-passive').checked = true;
+    $('qqChatList').innerHTML = '';
+    document.querySelectorAll('.n-event').forEach((x) => { x.checked = x.value !== 'degraded'; });
+    syncNotifyTypeFields();
+  }
+
+  $('n-type').addEventListener('change', syncNotifyTypeFields);
+  $('n-qqo-appid').addEventListener('change', () => loadQQChats($('n-qqo-appid').value.trim()));
+  syncNotifyTypeFields();
+
+  // 保存前先把网关连上，才能在群里 @ 一次后读到 group_openid
+  $('n-qqo-connect').addEventListener('click', async () => {
+    const btn = $('n-qqo-connect');
+    const appId = $('n-qqo-appid').value.trim();
+    const appSecret = $('n-qqo-secret').value.trim();
+    if (!appId) return toast('先填 AppID', 'err');
+    if (!appSecret && !editingNotify) return toast('先填 AppSecret（编辑时留空表示用已保存的）', 'err');
+    btn.disabled = true;
+    btn.textContent = '连接中…';
     try {
-      await api('/notify-targets', { method: 'POST', body: JSON.stringify({ name, type, url }) });
-      $('n-name').value = '';
-      $('n-url').value = '';
-      toast('通知出口已添加', 'ok');
+      const d = await api('/qq/connect', {
+        method: 'POST',
+        body: JSON.stringify({ appId, appSecret, sandbox: $('n-qqo-sandbox').checked })
+      });
+      await loadQQStatus();
+      if (!d.ok) {
+        toast('没连上：' + (d.error || '检查 IP 白名单与 AppID / AppSecret'), 'err');
+      } else {
+        await loadQQChats(appId);
+        // 刚 READY 时消息事件可能还没到，稍等一下再读一次
+        if (!$('qqChatList').children.length) {
+          await new Promise((r) => setTimeout(r, 1200));
+          await loadQQChats(appId);
+        }
+        const n = $('qqChatList').children.length;
+        toast(n
+          ? ('网关在线，已读到 ' + n + ' 个会话，选一个即可')
+          : '网关在线。现在去群里 @ 一次机器人（或发条私聊），再点一次这个按钮', 'ok');
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '连接 / 刷新会话';
+    }
+  });
+
+  $('saveNotify').addEventListener('click', async () => {
+    const b = readNotifyForm();
+    if (!b.name) return toast('给这个通知出口起个名字', 'err');
+    if (b.type === 'qq' && !b.url) return toast('OneBot 地址要填', 'err');
+    if (b.type === 'qq' && !b.config.targetId) return toast('QQ 通知要填群号或 QQ 号', 'err');
+    if (b.type === 'qq-official') {
+      if (!b.config.appId) return toast('官方 QQ 机器人要填 AppID', 'err');
+      if (!b.config.appSecret && !editingNotify) return toast('官方 QQ 机器人要填 AppSecret', 'err');
+      if (!b.config.targetId) return toast('要填 group_openid 或 user_openid', 'err');
+    }
+    if (b.type !== 'qq-official' && !b.url) return toast('Webhook 地址要填', 'err');
+    if (!b.events.length) return toast('至少选一个接收事件', 'err');
+    try {
+      if (editingNotify) {
+        await api('/notify-targets/' + editingNotify, { method: 'PATCH', body: JSON.stringify(b) });
+        toast('通知出口已更新', 'ok');
+      } else {
+        await api('/notify-targets', { method: 'POST', body: JSON.stringify(b) });
+        toast('通知出口已添加', 'ok');
+      }
+      resetNotifyForm();
       await loadNotify();
     } catch (err) { toast(err.message, 'err'); }
   });
+
+  $('cancelNotifyEdit').addEventListener('click', resetNotifyForm);
 
   $('saveSettings').addEventListener('click', async () => {
     try {
@@ -772,17 +1261,47 @@
         recoverSuccess: Number($('s-recover').value),
         slowTtftMs: Number($('s-slow').value),
         silenceSec: Number($('s-silence').value),
+        probeTimeoutMs: Number($('s-timeout').value),
+        rawLimit: Number($('s-rawlimit').value),
+        defaultIntervalSec: Number($('s-interval').value),
+        downIntervalSec: Number($('s-downinterval').value),
         retentionDays: Number($('s-retention').value),
+        rollupRetentionDays: Number($('s-rollup').value),
+        saveRaw: $('s-raw').checked,
+        archiveLogs: $('s-archive').checked,
         probePrompt: $('s-prompt').value.trim() || '只回复 OK',
         paused: $('s-paused').checked,
         alertEnabled: $('s-alert').checked,
+        alertDegraded: $('s-alertdegraded').checked,
         allowPrivate: $('s-private').checked
       };
       const d = await api('/settings', { method: 'PUT', body: JSON.stringify(body) });
       settings = d.settings || settings;
       toast('设置已保存，下个探测周期生效', 'ok');
-      renderSettings();
+      await loadSettings();
     } catch (err) { toast(err.message, 'err'); }
+  });
+
+  $('pruneNow').addEventListener('click', async () => {
+    if (!confirm('按当前保留期清理一次过期明细与归档？保留期内的数据不受影响。')) return;
+    const btn = $('pruneNow');
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = '清理中…';
+    try {
+      const d = await api('/settings/prune', { method: 'POST', body: '{}' });
+      storage = d.storage || storage;
+      renderStorage();
+      const c = d.cleaned || {};
+      toast('清理完成：明细 ' + (c.probes || 0) + ' 条 / 聚合 ' + (c.rollups || 0) +
+        ' 行 / 事件 ' + (c.incidents || 0) + ' 条' +
+        (c.logs && c.logs.files ? ' / 归档 ' + c.logs.files + ' 个文件' : ''), 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = old;
+    }
   });
 
   document.addEventListener('click', async (e) => {
@@ -846,6 +1365,19 @@
     try {
       if (act === 'edit') return fillForm(id);
 
+      if (act === 'qq-reconnect') {
+        btn.disabled = true;
+        try {
+          await api('/qq/reconnect', { method: 'POST', body: '{}' });
+          await loadQQStatus();
+          renderNotify();
+          toast('已触发重连，几秒后看状态', '');
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+
       if (act === 'to-speed') {
         const c = channels.find((x) => x.id === id);
         if (!c) return;
@@ -879,16 +1411,43 @@
       }
 
       if (act === 'test') {
+        const t = targetInfo(id);
+        const label = t ? (t.channelName + ' / ' + t.model) : id;
         btn.disabled = true;
+        const old = btn.textContent;
         btn.textContent = '测试中…';
         try {
           const d = await api('/targets/' + id + '/probe', { method: 'POST', body: JSON.stringify({ level: 'l3' }) });
-          const r = d.result || {};
-          toast('L3 ' + (r.state === 'up' ? '正常' : (r.errorLabel || r.state)) + ' · ttft ' + (r.ttft ?? '—') + 'ms', r.state === 'up' ? 'ok' : 'err');
+          openModal('L3 测试 · ' + label,
+            '<div class="probe-card">' + probeHtml(d.result, true) + '</div>' +
+            '<div class="m-hint" style="margin-top:8px;">state=' + esc(d.state || '—') +
+            ' · 分数 ' + (d.score ?? '—') + ' · 这次结果已写入历史</div>');
+        } catch (err) {
+          toast(err.message, 'err');
         } finally {
           btn.disabled = false;
-          btn.textContent = '测试';
+          btn.textContent = old;
         }
+        return loadChannels();
+      }
+
+      if (act === 'history') {
+        const t = targetInfo(id);
+        return openHistory(id, t ? (t.channelName + ' / ' + t.model) : id);
+      }
+
+      if (act === 'edit-target') {
+        const t = targetInfo(id);
+        if (!t) return;
+        const iv = prompt('探测间隔（秒，30–86400）', String(t.intervalSec));
+        if (iv == null) return;
+        const to = prompt('单次探测超时（毫秒，1000–180000）', String(t.timeoutMs || 30000));
+        if (to == null) return;
+        await api('/targets/' + id, {
+          method: 'PATCH',
+          body: JSON.stringify({ intervalSec: Number(iv), timeoutMs: Number(to) })
+        });
+        toast('已更新探测间隔与超时', 'ok');
         return loadChannels();
       }
 
@@ -909,12 +1468,51 @@
         return loadIncidents();
       }
 
+      if (act === 'edit-notify') {
+        const n = notify.find((x) => x.id === id);
+        if (!n) return;
+        editingNotify = n.id;
+        $('notifyFormTitle').textContent = '编辑通知出口';
+        $('saveNotify').textContent = '保存修改';
+        $('cancelNotifyEdit').hidden = false;
+        $('n-name').value = n.name;
+        $('n-type').value = n.type;
+        $('n-url').value = n.url;
+        const cfg = n.config || {};
+        $('n-qq-token').value = cfg.accessToken || '';
+        $('n-qq-type').value = cfg.targetType === 'private' ? 'private' : 'group';
+        $('n-qq-id').value = cfg.targetId || '';
+        $('n-qqo-appid').value = cfg.appId || '';
+        $('n-qqo-secret').value = '';
+        $('n-qqo-secret').placeholder = cfg.hasSecret
+          ? ('已保存 ' + cfg.appSecretMasked + '，留空不修改')
+          : '开放平台 → 开发管理';
+        $('n-qqo-type').value = cfg.targetType === 'c2c' ? 'c2c' : 'group';
+        $('n-qqo-id').value = cfg.targetId || '';
+        $('n-qqo-sandbox').checked = !!cfg.sandbox;
+        $('n-qqo-passive').checked = cfg.usePassive !== false;
+        syncNotifyTypeFields();
+        const evs = notifyEvents(n);
+        document.querySelectorAll('.n-event').forEach((x) => { x.checked = evs.includes(x.value); });
+        $('n-name').focus();
+        return;
+      }
+
+      if (act === 'toggle-notify') {
+        await api('/notify-targets/' + id, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled: btn.dataset.enabled !== '1' })
+        });
+        return loadNotify();
+      }
+
       if (act === 'test-notify') {
         btn.disabled = true;
         btn.textContent = '发送中…';
         try {
           const d = await api('/notify-targets/' + id + '/test', { method: 'POST', body: '{}' });
           toast(d.ok ? '测试消息已发出' : ('发送失败：' + (d.result && d.result.error)), d.ok ? 'ok' : 'err');
+          await loadNotify();
         } finally {
           btn.disabled = false;
           btn.textContent = '发测试';
@@ -925,6 +1523,7 @@
       if (act === 'del-notify') {
         if (!confirm('删除这个通知出口？')) return;
         await api('/notify-targets/' + id, { method: 'DELETE' });
+        if (editingNotify === id) resetNotifyForm();
         return loadNotify();
       }
     } catch (err) {
