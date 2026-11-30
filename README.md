@@ -4,7 +4,8 @@
 
 ## 功能特性
 
-- **九页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话 / 工具调用 / 模型验真 / 并发压测 / 语言评估」之间一键切换，渠道配置互通
+- **十页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话 / 工具调用 / 模型验真 / 并发压测 / 语言评估 / 渠道监控」之间一键切换，渠道配置互通
+- **渠道监控**：给测好的渠道加上持续探测（L1 连通 / L2 模型 / L3 真实生成 / L4 工具调用），按连续失败与恢复次数判定 up / degraded / down，事件时间线 + 大屏 + 企微·飞书·钉钉·Bark 告警；**测速页保存渠道会自动上监控**，监控里的渠道可勾选后导回测速页（选择器支持全选 / 反选 / 搜索），列表本身也支持批量启停与删除
 - **语言评估（活人感）**：六维打分（自然度 / 连贯性 / 人设 / 情感 / 多样性 / 文笔），自动指标（轮长分布、语气词、助手腔、列表化、口头禅、过度背设定、探针召回、Distinct-n、MTLD、套话密度）与 LLM 裁判融合，再叠加**人工盲评 + 人工 A/B**校准；支持真人基线导入、成对比较（位置交换 / 长度控制胜率 / Bradley-Terry Elo）、短板降级、bootstrap 置信区间、配对 Wilcoxon 与 Cliff's delta
 - **并发压测**：用极简请求（默认「只回复 OK」、思考关闭）在服务端压真实并发 —— 定压（并发 N / 总请求 M）与阶梯（1→2→4→8→16 逐档加压）两种模式，实时给出成功率、QPS、P50/P95/P99、延迟时间线与阶梯分档表，按 429 / 5xx / 超时 / 连接失败等类型聚合失败原因，并直接判定「上游接住 / 开始掉 / 接不住」。**并发全部由 Node 派发**：浏览器同源 HTTP/1.1 只有 6 条连接，页面里并发会被浏览器排队，测出来是浏览器而不是上游
 - **模型验真**：判断中转站背后是不是它声称的模型 —— 指纹归因（lmfpd 参考库，覆盖 50+ 主流模型）+ 参数化能力抽检（数学 / 指令 / 代码，程序判分，不靠 LLM 裁判）+ 协议取证 + 多轮混流统计；输出「一致 / 疑似替换 / 疑似降级 / 疑似混流 / 参考库未覆盖 / 证据不足」六档结论，附证据时间线与下一步建议
@@ -849,6 +850,35 @@ logs/
 - 只保留最近 **400 份**，超出按时间删最旧的；「清空」连同音频一起删（不可恢复）。
 - **识别失败也留档**：参数被拒、结果为空、轮询超时，都能在日志里看到当时的参数与上游原文。
 
+## 渠道监控（`/monitor.html` + `/wall.html`）
+
+测速解决「这条渠道现在快不快」，监控解决「它今天是不是一直可用」。两套数据打通后，测好的渠道可以直接变成监控目标。
+
+**与测速页互通**
+
+- 测速页渠道条下方多了「渠道监控」一行：`全部上监控`、`从监控导入…`、`保存时自动上监控`（默认开）。保存渠道即同步，同步过的气泡右上角有绿点。「从监控导入…」同样走选择器，可只挑其中几个模型。
+- 同一个上游按「**归一化地址 + Key**」判定：`https://x`、`https://x/v1`、`https://x/v1/chat/completions`、百炼的 `compatible-mode/v1` 都会收敛成同一个渠道；Key 不同视为两条独立渠道（配额来源不同）。重复同步完全幂等，不会堆出副本。
+- 反向：管理台每个渠道有「导到测速…」，顶部也有「导到测速…」，都会先弹出**选择器**：按渠道分组、逐模型勾选，支持全选 / 反选 / 清空 / 搜索，已导入过的标灰并显示「已在测速页」，确认后只写入勾选的条目，把渠道 + 模型写回浏览器的 `llm-channels-v1`，回到测速页就能直接测。
+- **批量操作**：渠道列表每张卡片左侧有勾选框，工具栏可全选 / 反选 / 清空；勾选后出现批量条，支持批量启用、批量停用、批量导到测速、批量删除（删除前二次确认）。
+- **从本机导入**（管理台表单旁的按钮）：同样是选择器，只导入勾选的渠道 / 模型；**建出来的渠道默认停用**，导入后会自动勾选这些新渠道，点「批量启用」才开始探测 —— 不会一点导入就同时打上游。测速页的「保存时自动上监控」仍走 `/sync`，默认启用。
+- 导出会带上 **明文 Key** 写入本机 localStorage（与测速页原先「Key 只存本地」的约定一致）。管理台设了 `MONITOR_TOKEN` 时，在 `/monitor.html?token=xxx` 打开一次即可，令牌会被记住，测速页复用。
+
+**探测分级**
+
+| 层级 | 做什么 | 说明 |
+| --- | --- | --- |
+| L1 | 连通性 | 每轮都跑，只用于区分「网络不通 / Key 无效」 |
+| L2 | `/models` | 模型清单是否可读 |
+| L3 | 最小真实生成 | **可用率只按 L3 统计**；L1/L2 成功不能把 degraded 抬回 up |
+| L4 | 工具调用 | 可选，检查是否静默剥掉 `tools` |
+
+**大屏与部署**
+
+- `/wall.html` 是 SSE 实时大屏；Nginx 必须给它 `proxy_buffering off`，否则像卡死。`?kiosk=1` 进入投屏模式（隐藏入口），按 **Esc** 或点「退出大屏」退出。
+- 数据在 `data/monitor/monitor.db`（Key 用 AES-256-GCM 加密，密钥取 `MONITOR_SECRET` 或 `data/monitor/.secret`），可用 `MONITOR_DATA_DIR` 换目录。
+- 默认禁止探测私网 / 本机地址；要监控本机 new-api，在设置里打开「允许私网」或设 `MONITOR_ALLOW_PRIVATE=1`。
+- Docker：`Dockerfile` + `docker-compose.yml` + `deploy/nginx.conf.example`。容器里没有 Python，VAD / 语音功能不可用，监控与测速不受影响。
+
 ## 接口说明
 
 | 接口 | 方法 | 说明 |
@@ -880,6 +910,29 @@ logs/
 | `/api/vad/start` | POST | 拉起侧车（幂等，`?restart=1` 强制重启）；已就绪时直接返回 |
 | `/api/vad/stop` | POST | 停止侧车（调试 / 清理用） |
 | `/ws/vad` | WebSocket | 浏览器 ↔ 侧车的原样代理：二进制帧是 16kHz PCM16，文本帧是 VAD 事件 / 配置 / EoU 请求 |
+
+### 渠道监控接口
+
+前缀 `/api/monitor`；设了 `MONITOR_TOKEN` 时需 `Authorization: Bearer <token>` 或 `?token=`。
+
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/channels` | GET / POST | 渠道列表（Key 只回掩码）/ 新建渠道（可带 models） |
+| `/channels/:id` | PATCH / DELETE | 改渠道 / 删渠道及其模型、历史与事件 |
+| `/channels/:id/targets` | POST | 追加模型目标（同渠道同模型唯一） |
+| `/targets/:id` | PATCH / DELETE | 启停 / 删除单个模型目标 |
+| `/targets/:id/probe` | POST | 手动探测，`level` 取 `l1`/`l2`/`l3`/`l4`/`all` |
+| `/probe-temp` | POST | 未保存渠道的临时连通测试（加渠道前先验证） |
+| `/sync` | POST | 测速页批量上监控：按「归一化地址 + Key」幂等合并，逐条返回 created / duplicate / blocked |
+| `/import` | POST | 本机渠道导入：语义同 `sync`，但**新建渠道默认停用**（`enabled:false`），返回 `createdChannelIds` |
+| `/export` | GET | 全量导出（**含明文 Key**），供测速页「从监控导入」 |
+| `/channels/:id/export` | GET | 单渠道导出（含明文 Key；管理台的「导到测速…」统一走 `/export` 后前端筛选） |
+| `/overview` | GET | 大屏快照：KPI / 卡片 / 24h 序列 / 未恢复事件 |
+| `/incidents` | GET | 事件时间线，`open=1` 只看未恢复 |
+| `/incidents/:id/ack` | POST | 确认事件 |
+| `/settings` | GET / PUT | 全局设置（失败阈值 / 恢复次数 / 慢阈值 / 保留天数 / 私网开关） |
+| `/notify-targets` | GET / POST | 通知出口；`/notify-targets/:id/test` 发测试消息 |
+| `/stream` | GET | SSE：`overview` / `probe` / `state` / `incident` / `heartbeat` |
 
 ### 语音合成接口
 
@@ -1032,6 +1085,17 @@ logs/
 ├── llm-endpoint.js    # 端点补全 + 思考参数构造（Node 侧唯一实现，前端 shared.js 仍需同步）
 ├── tool-probe.js      # 工具调用探测：11 项探测定义 / SSE 分片拼接 / 三态判定 / 能力汇总
 ├── concurrency-test.js # 并发压测：计划生成 / worker pool / 延迟与状态统计 / 错误分类 / 结论判定
+├── monitor/           # 渠道监控子系统（node:sqlite，零原生依赖）
+│   ├── index.js       # 装配 store / scheduler / alerter / router；初始化失败只降级监控
+│   ├── store.js       # 渠道 / 目标 / 探测明细 / 分钟聚合 / 事件；渠道地址归一化
+│   ├── scheduler.js   # 逐秒调度、分级探测、状态机与事件广播
+│   ├── probe.js       # L1-L4 探测实现与错误分类
+│   ├── score.js       # 健康分、可用率、百分位
+│   ├── alerts.js      # 企微 / 飞书 / 钉钉 / Bark / 通用 Webhook
+│   ├── api.js         # /api/monitor 路由：渠道 CRUD / 同步导入导出 / SSE
+│   ├── hub.js         # SSE 客户端管理
+│   ├── crypto.js      # 渠道 Key 的 AES-256-GCM
+│   └── config.js      # 数据目录 / 主密钥 / 并发上限 / 鉴权 token
 ├── verify/            # 模型验真
 │   ├── index.js       # 编排器：档位、基线对齐、诱饵、NDJSON 事件、报告落盘
 │   ├── lmfpd.js       # 指纹库懒加载 / 本地缓存 / 失败降级 / 定时热更新
@@ -1060,6 +1124,7 @@ logs/
 │   ├── verify-fingerprint.test.mjs # 指纹截断重试 / 有效样本归因（真实截断场景复现）
 │   ├── verify-reasoning.test.mjs   # 糖果题答案穷举对拍 / 鹈鹕题面与人工审核标记
 │   ├── concurrency-test.test.mjs   # 并发压测：计划 / 统计 / 结论 / 真实并发度 / 超时中止 / 接口 NDJSON
+│   ├── monitor-sync.test.mjs   # 渠道同步：地址归一化 / 幂等合并 / 空 Key 补齐
 │   └── test-multi.test.mjs     # /api/test-multi 接口回归测试
 ├── package.json
 ├── vad_service/       # 免提 VAD 侧车（Python，移植自 realtime-voice-agent）
@@ -1081,6 +1146,8 @@ logs/
     ├── verify.js      # 验真页逻辑（NDJSON 消费 / 结论渲染 / 历史报告）
     ├── concurrency.html # 并发压测页（定压/阶梯 + 实时 KPI + 延迟时间线 + 阶梯表 + 明细）
     ├── concurrency.js   # 压测页逻辑（NDJSON 消费 / 本地统计复算 / canvas 绘图 / 导出报告）
+    ├── eval.html / eval.js # 语言能力评估页（六维评分 + 盲评 + 成对比较）
+    ├── monitor.html / wall.html / monitor.css # 渠道管理台 / 中控大屏 / 两者共用样式
     ├── voice.js       # 语音对话页逻辑：免提编排 / 录音 / 播放器 / 轮次 / 日志渲染
     ├── vad.js         # 免提客户端：麦克风采集 / 16k 推流 / 语音段缓冲 / 并段
     ├── tts-voices.js  # 语音合成音色库（按模型分组的静态数据）

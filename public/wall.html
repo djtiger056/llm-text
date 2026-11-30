@@ -23,7 +23,8 @@
       <span class="wall-clock" id="clock">--:--:--</span>
       <button class="m-btn sm ghost kiosk-hide" id="motionToggle" title="暂停/继续动效（P 键）" aria-label="暂停或继续动效">暂停动效</button>
       <a class="m-btn sm ghost kiosk-hide" href="/monitor.html">渠道管理</a>
-      <a class="m-btn sm ghost kiosk-hide" href="/">测速工具</a>
+      <a class="m-btn sm ghost kiosk-hide" id="backLink" href="/">测速工具</a>
+      <button class="m-btn sm ghost kiosk-only" id="kioskExit" title="退出大屏模式（Esc）">退出大屏</button>
     </div>
   </div>
 
@@ -54,9 +55,39 @@
   <script>
     const $ = (id) => document.getElementById(id);
     const q = new URLSearchParams(location.search);
-    const TOKEN = q.get('token') || '';
+    const TOKEN = q.get('token') || (() => {
+      try { return localStorage.getItem('llm-monitor-token-v1') || ''; } catch { return ''; }
+    })();
+    if (TOKEN) {
+      try { localStorage.setItem('llm-monitor-token-v1', TOKEN); } catch { /* 忽略 */ }
+    }
     if (q.get('kiosk') === '1') document.body.classList.add('kiosk');
     const API = (p) => p + (p.includes('?') ? '&' : '?') + (TOKEN ? 'token=' + encodeURIComponent(TOKEN) : '');
+
+    /* 大屏（kiosk）会隐藏顶部入口；Esc 或「退出大屏」必须能出来，否则现场投屏后没有出口 */
+    function exitKiosk() {
+      document.body.classList.remove('kiosk');
+      try {
+        const u = new URL(location.href);
+        u.searchParams.delete('kiosk');
+        history.replaceState(null, '', u.pathname + u.search + u.hash);
+      } catch { /* 忽略 */ }
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && document.body.classList.contains('kiosk')) exitKiosk();
+    });
+    if ($('kioskExit')) $('kioskExit').addEventListener('click', exitKiosk);
+    if ($('backLink')) {
+      try {
+        const ref = document.referrer ? new URL(document.referrer) : null;
+        if (ref && ref.origin === location.origin && !/\/(monitor|wall)\.html$/.test(ref.pathname)) {
+          $('backLink').href = ref.pathname + ref.search;
+        }
+      } catch { /* 保持默认根路径 */ }
+    }
 
     const STATE_ORDER = { down: 0, degraded: 1, recovering: 2, unknown: 3, up: 4 };
     const STATE_CLASS = { up: 's-up', degraded: 's-degraded', down: 's-down', recovering: 's-recovering', unknown: 's-unknown' };

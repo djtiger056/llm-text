@@ -68,6 +68,30 @@ function channelView(store, c) {
   };
 }
 
+/**
+ * 给测速页的导出视图：带明文 Key。
+ *
+ * 只在本机 / 可信环境用，且和其它管理接口同一套 auth；前端拿到后写进
+ * localStorage 的 `llm-channels-v1`，字段与测速页自己的渠道结构对齐。
+ */
+function channelExport(store, c) {
+  return {
+    id: c.id,
+    name: c.name,
+    baseUrl: c.base_url,
+    apiKey: decrypt(c.api_key_enc),
+    provider: c.provider,
+    group: c.group_name,
+    enabled: !!c.enabled,
+    targets: store.listTargets(c.id).map((t) => ({
+      model: t.model,
+      maxTokens: t.max_tokens,
+      intervalSec: t.interval_sec,
+      enabled: !!t.enabled
+    }))
+  };
+}
+
 export function createMonitorRouter({ store, scheduler, alerter }) {
   const router = express.Router();
   let cache = { at: 0, data: null };
@@ -195,6 +219,22 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
 
   router.get('/channels', auth, (req, res) => {
     res.json({ ok: true, channels: store.listChannels().map((c) => channelView(store, c)) });
+  });
+
+  /** 全量导出（含明文 Key），供测速页「从监控导入」一键拉取 */
+  router.get('/export', auth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      channels: store.listChannels().map((c) => channelExport(store, c))
+    });
+  });
+
+  router.get('/channels/:id/export', auth, (req, res) => {
+    const c = store.getChannel(req.params.id);
+    if (!c) return res.status(404).json({ ok: false, error: '渠道不存在' });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, channel: channelExport(store, c) });
   });
 
   router.post('/channels', auth, (req, res) => {
@@ -434,14 +474,52 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
     res.json({ ok: r.ok, result: r });
   }));
 
+  /**
+   * 测速页 → 监控：批量上监控。
+   *
+   * 与 /import 的区别是语义：这里按「归一化地址 + Key」合并，
+   * 逐条返回 created / duplicate / blocked，前端可以直接告诉用户发生了什么。
+   */
+  router.post('/sync', auth, (req, res) => {
+    const records = req.body && req.body.records;
+    if (!Array.isArray(records)) return bad(res, 'records 必须是数组');
+    if (records.length > 500) return bad(res, '单次最多同步 500 条渠道');
+    const settings = store.getSettings();
+    const accepted = [];
+    const blocked = [];
+    for (const rec of records) {
+      const url = String((rec && (rec.url || rec.baseUrl)) || '').trim();
+      const valid = validateChannelUrl(url, settings.allowPrivate);
+      if (!valid.ok) {
+        blocked.push({
+          name: rec && rec.name,
+          model: rec && rec.model,
+          reason: valid.error
+        });
+        continue;
+      }
+      accepted.push(rec);
+    }
+    const result = store.importChannels(accepted, { group: '测速同步' });
+    invalidate();
+    res.json({ ok: true, ...result, blocked, received: records.length });
+  });
+
+  /**
+   * 本机浏览器渠道导入（管理台的「从本机导入…」）。
+   *
+   * 与 /sync 的差别：这里建出来的渠道**默认停用**，用户勾选后点「批量启用」才开始探测，
+   * 避免手一抖把几十个渠道同时打出去。
+   */
   router.post('/import', auth, (req, res) => {
     const records = req.body && req.body.records;
     if (!Array.isArray(records)) return bad(res, 'records 必须是数组');
+    if (records.length > 500) return bad(res, '单次最多导入 500 条渠道');
     const settings = store.getSettings();
     const valid = records.filter((r) => validateChannelUrl(r && (r.url || r.baseUrl), settings.allowPrivate).ok);
-    const result = store.importChannels(valid);
+    const result = store.importChannels(valid, { group: '导入', enabled: false });
     invalidate();
-    res.json({ ok: true, ...result, skippedInvalid: records.length - valid.length });
+    res.json({ ok: true, ...result, skippedInvalid: records.length - valid.length, enabled: false });
   });
 
   router.get('/stream', auth, (req, res) => {

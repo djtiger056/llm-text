@@ -9,13 +9,16 @@
 </head>
 <body class="admin">
 <div class="admin-wrap">
+  <div class="m-card" id="fileWarn" hidden style="padding:10px 14px;margin-bottom:12px;border-color:rgba(251,191,36,.4);color:#fbbf24;font-size:0.8rem;">
+    当前是本地文件预览（file://），接口和跳转都不可用。请用 <b>http://localhost:3210/monitor.html</b> 打开。
+  </div>
   <div class="admin-top">
     <div class="m-brand">
       <h1>渠道监控 · 管理台</h1>
       <p>添加渠道 → 自动分级探测 → 大屏与告警</p>
     </div>
     <div class="admin-actions">
-      <a class="m-btn ghost" href="/">测速工具</a>
+      <a class="m-btn ghost" id="backLink" href="/">← 返回测速</a>
       <a class="m-btn ghost" href="/wall.html">中控大屏</a>
       <a class="m-btn primary" href="/monitor.html" aria-current="page">渠道管理</a>
 
@@ -64,9 +67,25 @@
         <button class="m-btn primary" id="saveChannel">保存渠道</button>
         <button class="m-btn" id="testChannel">测试连接</button>
         <button class="m-btn ghost" id="cancelEdit" hidden>取消编辑</button>
-        <button class="m-btn ghost" id="importLocal">从本机浏览器导入已存渠道</button>
+        <button class="m-btn ghost" id="importLocal" title="挑选本机已保存的渠道导入监控；导入后默认停用，启用才开始探测">从本机浏览器导入…</button>
       </div>
       <div class="result-box" id="testResult"></div>
+    </div>
+    <div class="ch-toolbar">
+      <label class="ch-all" title="全选 / 取消全选"><input type="checkbox" id="chAll"> 全选</label>
+      <button class="m-btn sm ghost" id="chInvert">反选</button>
+      <button class="m-btn sm ghost" id="chClear">清空选择</button>
+      <span class="m-hint" id="chSummary">—</span>
+      <span style="flex:1"></span>
+      <button class="m-btn sm ghost" id="toSpeedAll" title="挑选渠道写入本机测速页（支持全选 / 反选）">导到测速…</button>
+    </div>
+    <div class="ch-bulk" id="chBulk" hidden>
+      <span>已选 <b id="chSelCount">0</b> 个渠道</span>
+      <button class="m-btn sm" data-bulk="bulk-enable">批量启用</button>
+      <button class="m-btn sm" data-bulk="bulk-disable">批量停用</button>
+      <button class="m-btn sm ghost" data-bulk="bulk-export">导到测速</button>
+      <button class="m-btn sm danger" data-bulk="bulk-delete">批量删除</button>
+      <button class="m-btn sm ghost" data-bulk="bulk-clear">取消选择</button>
     </div>
     <div class="ch-list" id="chList"></div>
   </section>
@@ -125,10 +144,44 @@
 </div>
 <div class="toast" id="toast"></div>
 
+<script src="/shared.js"></script>
 <script>
   const $ = (id) => document.getElementById(id);
-  const TOKEN = new URLSearchParams(location.search).get('token') || '';
+  /* token 来源：URL 显式携带 > 上次记住的。这样从测速页的导航直接进来也能用，不用每次贴 token */
+  const TOKEN = new URLSearchParams(location.search).get('token') || (() => {
+    try { return localStorage.getItem('llm-monitor-token-v1') || ''; } catch { return ''; }
+  })();
   const API = '/api/monitor';
+
+  /* 测速页与本页同源：令牌、渠道表都放在 localStorage，两边共用 */
+  const SPEED_KEY = 'llm-channels-v1';
+  const TOKEN_KEY = 'llm-monitor-token-v1';
+
+  if (TOKEN) {
+    try { localStorage.setItem(TOKEN_KEY, TOKEN); } catch { /* 隐私模式忽略 */ }
+  }
+  if (location.protocol === 'file:') $('fileWarn').hidden = false;
+
+  /* 从哪来回哪去：referrer 同源时优先用它，其次 ?back= 指定的站内路径，最后才是根路径。
+     这样即使服务挂在子路径下（/llm/monitor.html），返回也不会掉到站点根。 */
+  (function fixBackLink() {
+    const link = $('backLink');
+    if (!link) return;
+    const q = new URLSearchParams(location.search);
+    const back = q.get('back');
+    if (back && /^\//.test(back)) {
+      link.href = back;
+      link.textContent = '← 返回测速';
+      return;
+    }
+    try {
+      const ref = document.referrer ? new URL(document.referrer) : null;
+      if (!ref || ref.origin !== location.origin) return;
+      if (/\/(monitor|wall)\.html$/.test(ref.pathname)) return; // 监控内部互跳不算来路
+      link.href = ref.pathname + ref.search;
+      link.textContent = /^\/(index\.html)?$/.test(ref.pathname) ? '← 返回测速' : '← 返回上一页';
+    } catch { /* referrer 不可解析时保持默认根路径 */ }
+  })();
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const ago = (ts) => {
@@ -158,7 +211,12 @@
     if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
     const res = await fetch(API + path, { ...opts, headers });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    if (!res.ok) {
+      const base = data.error || ('HTTP ' + res.status);
+      throw new Error(res.status === 401
+        ? (base + ' · token 可能已更换，请用 /monitor.html?token=xxx 重新打开')
+        : base);
+    }
     return data;
   }
 
@@ -246,13 +304,15 @@
     const inner = c.targets.length
       ? c.targets.map((t) => targetRow(c, t)).join('')
       : '<div class="m-hint">还没有模型，在下面添加一个。</div>';
-    return '<div class="m-card ch-item">' +
+    return '<div class="m-card ch-item' + (picked.has(c.id) ? ' is-picked' : '') + '">' +
       '<div class="ch-item-head">' +
+        '<label class="ch-check" title="选择该渠道"><input type="checkbox" data-pick="' + esc(c.id) + '"' + (picked.has(c.id) ? ' checked' : '') + '></label>' +
         '<span class="name">' + esc(c.name) + '</span>' +
         '<span class="m-badge ' + (c.enabled ? 'ok' : 'mute') + '">' + (c.enabled ? '启用' : '停用') + '</span>' +
         '<span class="m-badge mute">' + esc(c.provider) + '</span>' +
         '<span class="url" title="' + esc(c.baseUrl) + '">' + esc(c.baseUrl) + '</span>' +
         '<span class="spacer"></span>' +
+        '<button class="m-btn sm ghost" data-act="to-speed" data-id="' + esc(c.id) + '" title="挑选这个渠道的模型写入本机测速页">导到测速…</button>' +
         '<button class="m-btn sm" data-act="edit" data-id="' + esc(c.id) + '">编辑</button>' +
         '<button class="m-btn sm ghost" data-act="toggle" data-id="' + esc(c.id) + '">' + (c.enabled ? '停用' : '启用') + '</button>' +
         '<button class="m-btn sm danger" data-act="del" data-id="' + esc(c.id) + '">删除</button>' +
@@ -271,9 +331,40 @@
   }
 
   function renderChannels() {
+    prunePicked();
     $('chList').innerHTML = channels.length
       ? channels.map(channelHtml).join('')
       : '<div class="m-card" style="padding:18px;color:#94a3b8;font-size:0.84rem;">还没有渠道。先在上方新增，或从本机浏览器导入。</div>';
+    const targets = channels.reduce((n, c) => n + c.targets.length, 0);
+    $('chSummary').textContent = channels.length
+      ? ('共 ' + channels.length + ' 个渠道 / ' + targets + ' 个模型')
+      : '还没有渠道';
+    updateBulkBar();
+  }
+
+  /* ---------- 渠道勾选与批量操作 ---------- */
+  const picked = new Set();
+
+  function prunePicked() {
+    const ids = new Set(channels.map((c) => c.id));
+    for (const id of Array.from(picked)) {
+      if (!ids.has(id)) picked.delete(id);
+    }
+  }
+
+  function updateBulkBar() {
+    prunePicked();
+    const n = picked.size;
+    $('chSelCount').textContent = n;
+    $('chBulk').hidden = n === 0;
+    const all = $('chAll');
+    all.checked = n > 0 && n === channels.length;
+    all.indeterminate = n > 0 && n < channels.length;
+  }
+
+  function setPicked(ids, on) {
+    (ids || []).forEach((id) => { if (on) picked.add(id); else picked.delete(id); });
+    renderChannels();
   }
 
   function renderIncidents() {
@@ -312,7 +403,7 @@
     $('s-paused').checked = !!settings.paused;
     $('s-alert').checked = !!settings.alertEnabled;
     $('s-private').checked = !!settings.allowPrivate;
-    $('tokenHint').textContent = TOKEN ? '已使用 URL 中的 token 访问' : '若服务端设了 MONITOR_TOKEN，请用 /monitor.html?token=xxx 打开';
+    $('tokenHint').textContent = TOKEN ? '已使用 token 访问（来自 URL 或上次记住的）' : '若服务端设了 MONITOR_TOKEN，请用 /monitor.html?token=xxx 打开';
   }
 
   async function loadChannels() {
@@ -343,6 +434,257 @@
       toast(err.message, 'err');
     }
   }
+
+  /* ---------- 导出到测速页（写 localStorage 的 llm-channels-v1） ---------- */
+  const speedUrlKey = (raw) => {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    try {
+      const u = new URL(text);
+      let path = u.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|completions|messages)$/i, '');
+      if (path === '/v1') path = '';
+      return (u.origin + path).toLowerCase();
+    } catch {
+      return text.replace(/\/+$/, '').toLowerCase();
+    }
+  };
+  const speedKey = (url, model, apiKey) => [
+    speedUrlKey(url),
+    String(model || '').trim(),
+    String(apiKey || '')
+  ].join('|');
+
+  function writeToSpeedPage(chans) {
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]'); } catch { list = []; }
+    if (!Array.isArray(list)) list = [];
+    let synced = {};
+    try { synced = JSON.parse(localStorage.getItem('llm-monitor-synced-v1') || '{}') || {}; } catch { synced = {}; }
+    const seen = new Set(list.map((c) => speedKey(c.url, c.model, c.apiKey)));
+    const now = Date.now();
+    let added = 0;
+    let skipped = 0;
+    (chans || []).forEach((c) => {
+      (c.targets || []).forEach((t) => {
+        if (!t || !t.model) return;
+        const k = speedKey(c.baseUrl, t.model, c.apiKey);
+        if (seen.has(k)) { skipped++; return; }
+        seen.add(k);
+        const id = 'm' + (now + added).toString(36) + Math.random().toString(36).slice(2, 6);
+        list.unshift({
+          id,
+          name: c.name || '监控渠道',
+          url: c.baseUrl,
+          apiKey: c.apiKey || '',
+          model: t.model,
+          maxTokens: t.maxTokens ? String(t.maxTokens) : '',
+          temperature: '',
+          extras: {},
+          thinking: { enabled: false, style: 'auto', effort: 'medium', budget: '' },
+          createdAt: now,
+          updatedAt: now
+        });
+        synced[id] = now;
+        added++;
+      });
+    });
+    if (added) {
+      try {
+        localStorage.setItem(SPEED_KEY, JSON.stringify(list));
+        localStorage.setItem('llm-monitor-synced-v1', JSON.stringify(synced));
+      } catch {
+        throw new Error('写入本机 localStorage 失败（空间已满或隐私模式）');
+      }
+    }
+    return { added, skipped };
+  }
+
+  function toastExported(r) {
+    if (!r.added) return toast(r.skipped ? ('测速页里已经有这 ' + r.skipped + ' 个渠道了') : '没有可导出的模型', '');
+    toast('已写入测速页：' + r.added + ' 个渠道' + (r.skipped ? '（' + r.skipped + ' 个已有）' : '') +
+      '，回到测速页即可看到', 'ok');
+  }
+
+  /** 测速页现有渠道的身份集合，用来在选择器里标「已存在」 */
+  function speedExisting() {
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]'); } catch { list = []; }
+    return new Set((Array.isArray(list) ? list : []).map((c) => speedKey(c.url, c.model, c.apiKey)));
+  }
+
+  /**
+   * 打开导入选择器。
+   * ids 为要导出的渠道 id 数组（null 表示全部）；preselect=true 时默认勾上「还没导入过」的模型。
+   * 必须走 /export 取数据 —— 列表接口只回 Key 掩码，直接拿列表会导出没有 Key 的渠道。
+   */
+  function openImportPicker(ids, opts = {}) {
+    return loadImportPicker(ids, opts).catch((err) => toast(err.message || '导出失败', 'err'));
+  }
+
+  async function loadImportPicker(ids, opts = {}) {
+    let all = [];
+    try {
+      const d = await api('/export');
+      all = d.channels || [];
+    } catch (err) {
+      return toast(err.message, 'err');
+    }
+    const wanted = ids ? new Set(ids) : null;
+    const list = all
+      .filter((c) => !wanted || wanted.has(c.id))
+      .filter((c) => c && c.targets && c.targets.length);
+    if (!list.length) return toast('这些渠道还没有模型，先加模型再导出', 'err');
+    if (!window.LLMCommon || typeof LLMCommon.openChannelPicker !== 'function') {
+      return toast('选择器脚本没加载出来，刷新页面再试', 'err');
+    }
+
+    const exist = speedExisting();
+    const items = [];
+    const lookup = new Map();
+    list.forEach((c) => {
+      (c.targets || []).forEach((t) => {
+        if (!t || !t.model) return;
+        const key = c.id + '::' + t.model;
+        items.push({
+          key,
+          group: c.name,
+          label: t.model,
+          url: c.baseUrl,
+          existing: exist.has(speedKey(c.baseUrl, t.model, c.apiKey))
+        });
+        lookup.set(key, { c, t });
+      });
+    });
+    if (!items.length) return toast('这些渠道还没有模型', 'err');
+
+    const preselected = opts.preselect
+      ? items.filter((it) => !it.existing).map((it) => it.key)
+      : [];
+
+    LLMCommon.openChannelPicker({
+      title: opts.title || '导到测速页',
+      hint: list.length + ' 个渠道 / ' + items.length + ' 个模型',
+      items,
+      preselected,
+      confirmText: '导入所选',
+      onConfirm(keys) {
+        const groups = new Map();
+        keys.forEach((k) => {
+          const hit = lookup.get(k);
+          if (!hit) return;
+          if (!groups.has(hit.c.id)) groups.set(hit.c.id, { ...hit.c, targets: [] });
+          groups.get(hit.c.id).targets.push(hit.t);
+        });
+        try {
+          toastExported(writeToSpeedPage(Array.from(groups.values())));
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      }
+    });
+  }
+
+  $('toSpeedAll').addEventListener('click', () => {
+    openImportPicker(null, { title: '导到测速页' });
+  });
+
+  /* ---------- 从本机浏览器导入（同样是选择器，且导入后默认停用） ---------- */
+  function readLocalRecords() {
+    let list = [];
+    try { list = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]'); } catch { list = []; }
+    return Array.isArray(list) ? list.filter((c) => c && c.url && c.model) : [];
+  }
+
+  function openLocalImportPicker() {
+    return loadLocalImportPicker().catch((err) => toast(err.message || '导入失败', 'err'));
+  }
+
+  async function loadLocalImportPicker() {
+    const records = readLocalRecords();
+    if (!records.length) return toast('本机浏览器里没有已保存的渠道', 'err');
+    if (!window.LLMCommon || typeof LLMCommon.openChannelPicker !== 'function') {
+      return toast('选择器脚本没加载出来，刷新页面再试', 'err');
+    }
+
+    // /export 才有明文 Key，用它判断「是否已经在监控里」
+    let monitorChans = [];
+    try {
+      monitorChans = (await api('/export')).channels || [];
+    } catch (err) {
+      return toast(err.message, 'err');
+    }
+    const exist = new Set();
+    monitorChans.forEach((c) => {
+      (c.targets || []).forEach((t) => {
+        exist.add([speedUrlKey(c.baseUrl), String(t.model || '').trim(), c.apiKey || ''].join('|'));
+      });
+    });
+
+    const items = records.map((r, i) => ({
+      key: 'l' + i,
+      group: r.name || '未命名渠道',
+      label: r.model,
+      url: r.url,
+      existing: exist.has([speedUrlKey(r.url), String(r.model).trim(), r.apiKey || ''].join('|'))
+    }));
+    const preselected = items.filter((it) => !it.existing).map((it) => it.key);
+
+    LLMCommon.openChannelPicker({
+      title: '从本机导入到监控',
+      hint: new Set(records.map((r) => r.name || '未命名渠道')).size + ' 个渠道 / ' + records.length + ' 个模型',
+      items,
+      preselected,
+      existingLabel: '已在监控',
+      confirmText: '导入所选',
+      onConfirm(keys) {
+        const set = new Set(keys);
+        const pickedRecords = records.filter((r, i) => set.has('l' + i));
+        api('/import', { method: 'POST', body: JSON.stringify({ records: pickedRecords }) })
+          .then(async (d) => {
+            const createdIds = d.createdChannelIds || [];
+            if (!d.channels && !d.targets) {
+              toast('这些渠道监控里都已经有了', '');
+            } else {
+              const parts = [];
+              if (d.channels) parts.push('新渠道 ' + d.channels + ' 个（默认停用）');
+              if (d.targets) parts.push('新模型 ' + d.targets + ' 个');
+              toast('已导入到监控：' + parts.join(' / ') +
+                (d.channels ? '；已自动勾选，点「批量启用」开始探测' : ''), 'ok');
+            }
+            await loadChannels();
+            if (createdIds.length) {
+              picked.clear();
+              createdIds.forEach((id) => picked.add(id));
+              renderChannels();
+            }
+          })
+          .catch((err) => toast(err.message, 'err'));
+      }
+    });
+  }
+
+  $('chAll').addEventListener('change', () => {
+    setPicked(channels.map((c) => c.id), $('chAll').checked);
+  });
+  $('chInvert').addEventListener('click', () => {
+    const next = channels.filter((c) => !picked.has(c.id)).map((c) => c.id);
+    picked.clear();
+    next.forEach((id) => picked.add(id));
+    renderChannels();
+  });
+  $('chClear').addEventListener('click', () => {
+    picked.clear();
+    renderChannels();
+  });
+  $('chList').addEventListener('change', (e) => {
+    const el = e.target.closest('[data-pick]');
+    if (!el) return;
+    if (el.checked) picked.add(el.dataset.pick);
+    else picked.delete(el.dataset.pick);
+    updateBulkBar();
+    const card = el.closest('.ch-item');
+    if (card) card.classList.toggle('is-picked', el.checked);
+  });
 
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -407,16 +749,7 @@
 
   $('cancelEdit').addEventListener('click', resetForm);
 
-  $('importLocal').addEventListener('click', async () => {
-    let records = [];
-    try { records = JSON.parse(localStorage.getItem('llm-channels-v1') || '[]'); } catch { records = []; }
-    if (!Array.isArray(records) || !records.length) return toast('本机浏览器里没有已保存的渠道', 'err');
-    try {
-      const d = await api('/import', { method: 'POST', body: JSON.stringify({ records }) });
-      toast('导入完成：新增 ' + d.channels + ' 个渠道 / ' + d.targets + ' 个模型', 'ok');
-      await loadChannels();
-    } catch (err) { toast(err.message, 'err'); }
-  });
+  $('importLocal').addEventListener('click', () => openLocalImportPicker());
 
   $('saveNotify').addEventListener('click', async () => {
     const name = $('n-name').value.trim();
@@ -453,12 +786,72 @@
   });
 
   document.addEventListener('click', async (e) => {
+    const bulkBtn = e.target.closest('[data-bulk]');
+    if (bulkBtn) {
+      const bulkAct = bulkBtn.dataset.bulk;
+      if (bulkAct === 'bulk-clear') {
+        picked.clear();
+        renderChannels();
+        return;
+      }
+      const ids = Array.from(picked);
+      if (!ids.length) return;
+
+      if (bulkAct === 'bulk-export') {
+        openImportPicker(Array.from(picked), { preselect: true, title: '批量导到测速页' });
+        return;
+      }
+
+      if (bulkAct === 'bulk-enable' || bulkAct === 'bulk-disable') {
+        const enabled = bulkAct === 'bulk-enable';
+        bulkBtn.disabled = true;
+        let ok = 0;
+        let fail = 0;
+        for (const channelId of ids) {
+          try {
+            await api('/channels/' + channelId, { method: 'PATCH', body: JSON.stringify({ enabled }) });
+            ok++;
+          } catch { fail++; }
+        }
+        bulkBtn.disabled = false;
+        toast('已' + (enabled ? '启用' : '停用') + ' ' + ok + ' 个渠道' + (fail ? '（' + fail + ' 个失败）' : ''), fail ? 'err' : 'ok');
+        await loadChannels();
+        return;
+      }
+
+      if (bulkAct === 'bulk-delete') {
+        if (!confirm('删除选中的 ' + ids.length + ' 个渠道及其全部模型、历史与事件？此操作不可恢复。')) return;
+        bulkBtn.disabled = true;
+        let ok = 0;
+        let fail = 0;
+        for (const channelId of ids) {
+          try {
+            await api('/channels/' + channelId, { method: 'DELETE' });
+            ok++;
+          } catch { fail++; }
+        }
+        bulkBtn.disabled = false;
+        picked.clear();
+        toast('已删除 ' + ok + ' 个渠道' + (fail ? '（' + fail + ' 个失败）' : ''), fail ? 'err' : 'ok');
+        await loadChannels();
+        return;
+      }
+      return;
+    }
+
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
     const id = btn.dataset.id;
     try {
       if (act === 'edit') return fillForm(id);
+
+      if (act === 'to-speed') {
+        const c = channels.find((x) => x.id === id);
+        if (!c) return;
+        openImportPicker([id], { preselect: true, title: '导出「' + c.name + '」' });
+        return;
+      }
 
       if (act === 'toggle') {
         const c = channels.find((x) => x.id === id);

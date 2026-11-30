@@ -10,8 +10,27 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'crypto';
 import { DB_FILE, RETENTION_DAYS, ROLLUP_RETENTION_DAYS } from './config.js';
 import { encrypt, decrypt } from './crypto.js';
+import { normalizeEndpoint } from '../llm-endpoint.js';
 
 const MINUTE = 60;
+
+/**
+ * 「同一个上游」的判定键。
+ *
+ * 测速页存的是用户手填的地址，可能是 `https://x`、`https://x/v1`、
+ * `https://x/v1/chat/completions`，也可能是百炼的 compatible-mode 前缀；
+ * 直接用字符串比较会把同一个渠道拆成好几条。这里复用请求层的归一化，
+ * 把它们收敛成真正会请求的 chat/completions 地址。
+ */
+export function channelUrlKey(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  try {
+    return normalizeEndpoint(text).replace(/\/+$/, '');
+  } catch {
+    return text.replace(/\/+$/, '').toLowerCase();
+  }
+}
 
 export const DEFAULT_SETTINGS = {
   paused: false,
@@ -567,41 +586,77 @@ export class MonitorStore {
 
   /* ---------------- 导入 / 清理 ---------------- */
 
-  /** 从浏览器 localStorage 的渠道记录导入：按 base_url + api_key 合并，模型挂成 target */
-  importChannels(records) {
-    const result = { channels: 0, targets: 0, skipped: 0 };
+  /**
+   * 从测速页 / 浏览器 localStorage 的渠道记录导入：按「归一化地址 + Key」合并，模型挂成 target。
+   *
+   * 返回里带 items 明细，前端可以据此显示「新增 / 已存在 / 被跳过」，
+   * 而不是只丢一个总数让用户猜。
+   */
+  importChannels(records, opts = {}) {
+    const result = { channels: 0, targets: 0, skipped: 0, updatedKeys: 0, createdChannelIds: [], items: [] };
     if (!Array.isArray(records)) return result;
+    const group = String(opts.group || '导入').slice(0, 30);
+    // 手动导入默认不启用：用户要能在列表里挑选、确认后再开始探测，
+    // 否则一点导入就有一批渠道同时打上游（同步接口 /sync 仍默认启用）。
+    const createEnabled = opts.enabled !== false;
     const existing = this.listChannels();
+    const keyOf = (c) => {
+      try { return decrypt(c.api_key_enc) || ''; } catch { return ''; }
+    };
+
     for (const rec of records.slice(0, 500)) {
       const url = String(rec && (rec.url || rec.baseUrl) || '').trim();
       const key = String(rec && rec.apiKey || '').trim();
       const model = String(rec && rec.model || '').trim();
-      if (!url || !model) { result.skipped++; continue; }
-      let channel = existing.find((c) => c.base_url === url && decrypt(c.api_key_enc) === key);
+      if (!url || !model) {
+        result.skipped++;
+        result.items.push({ model, status: 'skipped', reason: '缺少地址或模型' });
+        continue;
+      }
+
+      const want = channelUrlKey(url);
+      let channel = existing.find((c) => channelUrlKey(c.base_url) === want && keyOf(c) === key);
+
+      // 同地址但监控侧还没填 Key，而这次带了 Key：补 Key，不新建一个空 Key 的重复渠道
+      if (!channel && key) {
+        const keyless = existing.find((c) => channelUrlKey(c.base_url) === want && !keyOf(c));
+        if (keyless) {
+          this.updateChannel(keyless.id, { apiKey: key });
+          channel = this.getChannel(keyless.id);
+          result.updatedKeys++;
+        }
+      }
+
       if (!channel) {
         const id = this.createChannel({
           name: rec.name || url,
           baseUrl: url,
           apiKey: key,
           provider: 'auto',
-          group: '导入'
+          group,
+          enabled: createEnabled
         });
         channel = this.getChannel(id);
         existing.push(channel);
         result.channels++;
+        result.createdChannelIds.push(id);
       }
+
       const has = this.db.prepare('SELECT 1 FROM targets WHERE channel_id = ? AND model = ?')
         .get(channel.id, model);
-      if (!has) {
-        this.createTarget(channel.id, {
-          model,
-          intervalSec: 300,
-          maxTokens: Number(rec.maxTokens) || 8
-        });
-        result.targets++;
-      } else {
+      if (has) {
         result.skipped++;
+        result.items.push({ channelId: channel.id, channel: channel.name, model, status: 'duplicate' });
+        continue;
       }
+
+      this.createTarget(channel.id, {
+        model,
+        intervalSec: opts.intervalSec || 300,
+        maxTokens: Number(rec.maxTokens) || 8
+      });
+      result.targets++;
+      result.items.push({ channelId: channel.id, channel: channel.name, model, status: 'created' });
     }
     return result;
   }

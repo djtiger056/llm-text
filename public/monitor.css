@@ -108,6 +108,9 @@ button { cursor: pointer; }
 }
 .m-btn:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(255, 255, 255, 0.28); }
 .m-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+/* 只在大屏模式出现的控件；默认隐藏，kiosk 里显示 */
+.kiosk-only { display: none; }
+body.kiosk .kiosk-only { display: inline-flex; }
 .m-btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: transparent; }
 .m-btn.primary:hover { filter: brightness(1.08); }
 .m-btn.ghost { border-color: var(--line); background: transparent; color: var(--muted); }
@@ -545,7 +548,23 @@ body.admin { min-height: 100vh; padding: 16px 22px 60px; }
 .admin-wrap { position: relative; z-index: 1; max-width: 1240px; margin: 0 auto; }
 .admin-top { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
 .admin-top .m-brand h1 { font-size: 1.05rem; }
-.admin-actions { margin-left: auto; display: flex; gap: 8px; }
+.admin-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+
+.ch-toolbar { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; flex-wrap: wrap; }
+.ch-all { display: inline-flex; align-items: center; gap: 6px; font-size: 0.78rem; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.ch-check { display: inline-flex; align-items: center; flex-shrink: 0; }
+.ch-check input, .ch-all input { width: 14px; height: 14px; accent-color: var(--accent); cursor: pointer; }
+.ch-item.is-picked { border-color: rgba(99, 102, 241, 0.45); box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.25); }
+.ch-bulk {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 0 0 10px; padding: 8px 12px; border-radius: 10px;
+  background: rgba(99, 102, 241, 0.12);
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  font-size: 0.78rem;
+}
+/* ⚠️ display:flex 会盖掉 hidden 的 UA 样式，必须显式补一条 */
+.ch-bulk[hidden] { display: none; }
+.ch-bulk b { color: #c7d2fe; }
 
 .tabs { display: flex; gap: 4px; padding: 4px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); width: fit-content; margin-bottom: 14px; }
 .tab { padding: 6px 14px; border-radius: 8px; border: 0; background: transparent; color: var(--muted); font-size: 0.8rem; }

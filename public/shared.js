@@ -15,6 +15,10 @@
 
   var CHANNEL_KEY = 'llm-channels-v1';
   var LAST_KEY = 'llm-last-channel-v1';
+  /* 与「渠道监控」互通用的本机键：同步过的渠道、自动同步开关、监控 token */
+  var MON_SYNCED_KEY = 'llm-monitor-synced-v1';
+  var MON_AUTO_KEY = 'llm-monitor-autosync-v1';
+  var MON_TOKEN_KEY = 'llm-monitor-token-v1';
 
   // 逻辑字段名 -> DOM id 映射（各页字段命名不同）
   var FIELD_MAP = {
@@ -380,8 +384,575 @@
         '    <button class="sc-btn" id="channelOverwrite" title="用当前表单覆盖选中的气泡" disabled>覆盖选中</button>' +
         '  </div>' +
         '  <p class="sc-hint" id="channelHint">点气泡即可把该渠道的配置（含思考设置）载入表单；「×」删除。测试通过后可从底部一键存为新渠道。</p>' +
+        '</div>' +
+        '<div class="mon-sync" id="monSync">' +
+        '  <span class="mon-sync-label">渠道监控</span>' +
+        '  <button class="mon-btn" id="monPushAll" title="把本页所有渠道（地址 / Key / 模型）加到渠道监控">全部上监控</button>' +
+        '  <button class="mon-btn" id="monPull" title="从监控里挑选渠道导入本页（支持全选 / 反选）">从监控导入…</button>' +
+        '  <label class="mon-auto" title="每次保存渠道时自动同步到监控"><input type="checkbox" id="monAuto"> 保存时自动上监控</label>' +
+        '  <span class="mon-sync-state" id="monSyncState"></span>' +
         '</div>';
+      injectMonitorStyle();
       setupChannelStrip();
+      setupMonitorSync(page);
+    }
+
+    /* ---------- 与渠道监控互通 ---------- */
+    var monitorStyleDone = false;
+    function injectMonitorStyle() {
+      if (monitorStyleDone || $('monSyncStyle')) return;
+      monitorStyleDone = true;
+      var style = document.createElement('style');
+      style.id = 'monSyncStyle';
+      style.textContent = [
+        '.mon-sync{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;font-size:.72rem;color:var(--text-muted,#94a3b8);line-height:1.4;}',
+        '.mon-sync-label{font-weight:600;letter-spacing:.02em;color:var(--text-secondary,#cbd5e1);}',
+        '.mon-btn{padding:4px 10px;border-radius:8px;border:1px solid var(--glass-border,rgba(255,255,255,.12));background:rgba(255,255,255,.04);color:var(--text-secondary,#cbd5e1);font-size:.72rem;font-family:inherit;cursor:pointer;transition:all .18s ease;white-space:nowrap;}',
+        '.mon-btn:hover:not(:disabled){border-color:var(--accent,#6366f1);color:var(--text-primary,#f1f5f9);background:rgba(99,102,241,.12);}',
+        '.mon-btn:disabled{opacity:.45;cursor:not-allowed;}',
+        '.mon-auto{display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;}',
+        '.mon-auto input{width:13px;height:13px;accent-color:var(--accent,#6366f1);cursor:pointer;}',
+        '.mon-sync-state{margin-left:auto;opacity:.8;white-space:nowrap;}',
+        '.chan-bubble.is-synced{box-shadow:inset 0 0 0 1px rgba(52,211,153,.35);}',
+        '.chan-bubble.is-synced::after{content:"";position:absolute;top:-2px;right:-2px;width:6px;height:6px;border-radius:50%;background:#34d399;}'
+      ].join('');
+      document.head.appendChild(style);
+    }
+
+    function readJson(key, fallback) {
+      try {
+        var raw = localStorage.getItem(key);
+        if (!raw) return fallback;
+        var val = JSON.parse(raw);
+        return val == null ? fallback : val;
+      } catch (e) { return fallback; }
+    }
+
+    function writeJson(key, val) {
+      try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; }
+    }
+
+    function monitorSyncedMap() {
+      var map = readJson(MON_SYNCED_KEY, {});
+      return map && typeof map === 'object' ? map : {};
+    }
+
+    function markMonitorSynced(list) {
+      var map = monitorSyncedMap();
+      var now = Date.now();
+      list.forEach(function (c) { if (c && c.id) map[c.id] = now; });
+      writeJson(MON_SYNCED_KEY, map);
+    }
+
+    function autoSyncOn() {
+      try { return localStorage.getItem(MON_AUTO_KEY) !== '0'; } catch (e) { return true; }
+    }
+
+    function monitorToken() {
+      try { return localStorage.getItem(MON_TOKEN_KEY) || ''; } catch (e) { return ''; }
+    }
+
+    function monitorErrorText(err) {
+      var status = err && err.status;
+      if (status === 401) return '监控设了 token：先用 /monitor.html?token=xxx 打开一次，令牌会自动记住';
+      if (status === 404) return '服务端还没有同步接口，重启 node server.js 后再试';
+      if (status === 503) return '监控模块未启用（需要 Node 22.5+ 的 node:sqlite）';
+      return (err && err.message) || '未知错误';
+    }
+
+    function monitorRequest(path, opts) {
+      opts = opts || {};
+      var headers = {};
+      if (opts.body) headers['Content-Type'] = 'application/json';
+      var token = monitorToken();
+      if (token) headers.Authorization = 'Bearer ' + token;
+      return fetch('/api/monitor' + path, {
+        method: opts.method || 'GET',
+        headers: headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        cache: 'no-store'
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            var err = new Error((data && data.error) || ('HTTP ' + res.status));
+            err.status = res.status;
+            throw err;
+          }
+          return data;
+        });
+      });
+    }
+
+    /** 渠道身份键：与监控侧 normalizeEndpoint 的取向一致，至少要吸收尾斜杠、/v1 与端点后缀 */
+    function channelUrlKey(raw) {
+      var text = String(raw || '').trim();
+      if (!text) return '';
+      try {
+        var u = new URL(text);
+        var path = u.pathname.replace(/\/+$/, '').replace(/\/(chat\/completions|completions|messages)$/i, '');
+        if (path === '/v1') path = '';
+        return (u.origin + path).toLowerCase();
+      } catch (e) {
+        return text.replace(/\/+$/, '').toLowerCase();
+      }
+    }
+
+    function channelMatchKey(c) {
+      return channelUrlKey(c && c.url) + '|' +
+        String(c && c.model || '').trim() + '|' + String(c && c.apiKey || '');
+    }
+
+    /** 把外部渠道记录并入本机渠道表，返回真正新增的条数 */
+    function mergeChannels(records) {
+      var list = readChannels();
+      var seen = {};
+      list.forEach(function (c) { seen[channelMatchKey(c)] = 1; });
+      var added = 0;
+      var now = Date.now();
+      (records || []).forEach(function (r, i) {
+        if (!r || !r.url || !r.model) return;
+        var k = channelMatchKey(r);
+        if (seen[k]) return;
+        seen[k] = 1;
+        list.unshift({
+          id: 'm' + (now + i).toString(36) + Math.random().toString(36).slice(2, 6),
+          name: String(r.name || autoName(r)),
+          url: String(r.url).trim(),
+          apiKey: r.apiKey || '',
+          model: String(r.model).trim(),
+          maxTokens: r.maxTokens || '',
+          temperature: r.temperature || '',
+          extras: r.extras || {},
+          thinking: r.thinking || { enabled: false, style: 'auto', effort: 'medium', budget: '' },
+          createdAt: now,
+          updatedAt: now
+        });
+        added++;
+      });
+      if (added) writeChannels(list);
+      return added;
+    }
+
+    function renderMonitorState() {
+      var el = $('monSyncState');
+      if (!el) return;
+      var list = readChannels();
+      if (!list.length) { el.textContent = ''; return; }
+      var map = monitorSyncedMap();
+      var n = list.filter(function (c) { return map[c.id]; }).length;
+      el.textContent = n ? ('已同步 ' + n + ' / ' + list.length) : '未同步';
+    }
+
+    /* 自动同步时「私网被拦」只提示一次，否则每保存一个本地渠道就弹一次 */
+    var monitorBlockedNotified = false;
+
+    /**
+     * 把渠道推到监控：/api/monitor/sync 会按「归一化地址 + Key」合并，重复调用不会产生副本。
+     * opts.auto = true 时用于「保存后自动同步」：没新增就不打扰，旧服务端/未启用模块也不弹错。
+     */
+    function pushChannelsToMonitor(list, opts) {
+      opts = opts || {};
+      list = (list || []).filter(function (c) { return c && c.url && c.model; });
+      if (!list.length) {
+        toast('还没有可同步的渠道', 'err');
+        return Promise.resolve(null);
+      }
+      var records = list.map(function (c) {
+        return {
+          name: c.name,
+          url: c.url,
+          apiKey: c.apiKey || '',
+          model: c.model,
+          maxTokens: Number(c.maxTokens) || 8
+        };
+      });
+      return monitorRequest('/sync', { method: 'POST', body: { records: records } })
+        .then(function (d) {
+          markMonitorSynced(list);
+          renderMonitorState();
+          renderChannelBubbles();
+          var parts = [];
+          if (d.channels) parts.push('新渠道 ' + d.channels);
+          if (d.targets) parts.push('新模型 ' + d.targets);
+          if (d.updatedKeys) parts.push('补 Key ' + d.updatedKeys);
+          if (d.skipped) parts.push('已存在 ' + d.skipped);
+          var blocked = Array.isArray(d.blocked) ? d.blocked : [];
+          if (blocked.length) parts.push('跳过 ' + blocked.length);
+          var changed = !!(d.channels || d.targets || d.updatedKeys);
+          if (changed || !opts.auto) {
+            var msg = changed
+              ? ('已同步到监控：' + parts.join(' / '))
+              : '监控里已是最新，没有新增';
+            if (!changed && d.skipped) msg += '（已存在 ' + d.skipped + ' 个）';
+            if (blocked.length) msg += '（' + (blocked[0].reason || '地址不被允许') + '）';
+            toast(msg, changed ? 'ok' : '');
+          } else if (blocked.length && !monitorBlockedNotified) {
+            monitorBlockedNotified = true;
+            toast('有 ' + blocked.length + ' 个渠道没同步：' + (blocked[0].reason || '地址不被允许'), 'err');
+          }
+          return d;
+        })
+        .catch(function (err) {
+          var status = err && err.status;
+          // 自动同步时，模块没启用 / 服务端还是旧版本属于「环境未就绪」，不每次保存都弹错
+          if (!opts.auto || status === 400 || status === 401) {
+            toast('上监控失败：' + monitorErrorText(err), 'err');
+          } else if (typeof console !== 'undefined') {
+            console.warn('[monitor] 自动同步跳过：', monitorErrorText(err));
+          }
+          return null;
+        });
+    }
+
+    function pushAllChannelsToMonitor() {
+      var btn = $('monPushAll');
+      if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+      var done = function () {
+        if (btn) { btn.disabled = false; btn.textContent = '全部上监控'; }
+      };
+      return pushChannelsToMonitor(readChannels()).then(done, done);
+    }
+
+    /* ---------- 通用渠道选择器（监控页与测速页共用） ---------- */
+    var pickerStyleDone = false;
+    function injectPickerStyle() {
+      if (pickerStyleDone || document.getElementById('chPickerStyle')) return;
+      pickerStyleDone = true;
+      var style = document.createElement('style');
+      style.id = 'chPickerStyle';
+      style.textContent = [
+        '.cp-mask{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(3,7,18,.66);}',
+        '.cp-box{width:min(680px,100%);max-height:min(78vh,760px);display:flex;flex-direction:column;background:#0f172a;color:#e2e8f0;border:1px solid rgba(255,255,255,.14);border-radius:14px;box-shadow:0 24px 70px rgba(0,0,0,.55);font-size:.82rem;overflow:hidden;}',
+        '.cp-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid rgba(255,255,255,.09);}',
+        '.cp-head b{font-size:.92rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.cp-head .cp-sub{margin-left:auto;color:#94a3b8;font-size:.72rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.cp-x{flex-shrink:0;width:26px;height:26px;border-radius:8px;border:1px solid transparent;background:transparent;color:#94a3b8;font-size:1.1rem;line-height:1;cursor:pointer;font-family:inherit;}',
+        '.cp-x:hover{background:rgba(255,255,255,.08);color:#f1f5f9;}',
+        '.cp-tools{display:flex;align-items:center;gap:6px;padding:9px 16px;border-bottom:1px solid rgba(255,255,255,.06);flex-wrap:wrap;}',
+        '.cp-search{margin-left:auto;width:210px;max-width:48%;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.04);color:#e2e8f0;font-size:.76rem;font-family:inherit;}',
+        '.cp-search:focus{outline:none;border-color:#6366f1;}',
+        '.cp-list{flex:1;overflow:auto;padding:6px 10px 12px;}',
+        '.cp-group{display:flex;align-items:center;gap:8px;padding:8px 6px 5px;color:#cbd5e1;font-size:.78rem;font-weight:600;position:sticky;top:0;background:#0f172a;z-index:1;}',
+        '.cp-group span{font-weight:400;color:#64748b;font-size:.7rem;}',
+        '.cp-row{display:flex;align-items:center;gap:9px;padding:6px 8px 6px 26px;border-radius:8px;cursor:pointer;min-width:0;}',
+        '.cp-row:hover{background:rgba(255,255,255,.05);}',
+        '.cp-row input,.cp-group input{width:14px;height:14px;accent-color:#6366f1;cursor:pointer;flex-shrink:0;}',
+        '.cp-row .cp-model{font-family:Consolas,Menlo,monospace;font-size:.76rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.cp-row .cp-url{margin-left:auto;color:#64748b;font-size:.68rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%;}',
+        '.cp-row.is-existing{cursor:default;}',
+        '.cp-row.is-existing .cp-model{color:#94a3b8;}',
+        '.cp-tag{flex-shrink:0;padding:1px 6px;border-radius:999px;font-size:.64rem;color:#34d399;background:rgba(52,211,153,.12);border:1px solid rgba(52,211,153,.3);}',
+        '.cp-empty{padding:26px 0;text-align:center;color:#64748b;}',
+        '.cp-foot{display:flex;align-items:center;gap:10px;padding:11px 16px;border-top:1px solid rgba(255,255,255,.09);}',
+        '.cp-count{color:#94a3b8;font-size:.74rem;}',
+        '.cp-foot .sp{flex:1;}',
+        '.cp-btn{padding:7px 14px;border-radius:9px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.05);color:#e2e8f0;font-size:.78rem;font-family:inherit;cursor:pointer;white-space:nowrap;}',
+        '.cp-btn:hover:not(:disabled){border-color:#6366f1;background:rgba(99,102,241,.16);}',
+        '.cp-btn.primary{background:#6366f1;border-color:#6366f1;color:#fff;}',
+        '.cp-btn.primary:hover:not(:disabled){background:#4f46e5;}',
+        '.cp-btn:disabled{opacity:.45;cursor:not-allowed;}'
+      ].join('');
+      document.head.appendChild(style);
+    }
+
+    function escHtml(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    function selectorValue(v) {
+      var s = String(v == null ? '' : v);
+      if (typeof CSS !== 'undefined' && CSS.escape) return CSS.escape(s);
+      return s.replace(/["\\]/g, '\\$&');
+    }
+
+    /**
+     * 渠道选择器：全选 / 反选 / 清空 / 搜索，按渠道分组，已导入的置灰不可选。
+     *
+     * opts: { title, hint, items[{ key, group, label, url, existing }], preselected[], confirmText,
+     *         existingLabel, onConfirm(keys) }
+     */
+    function openChannelPicker(opts) {
+      opts = opts || {};
+      var items = (Array.isArray(opts.items) ? opts.items : []).filter(function (it) { return it && it.key; });
+      if (!items.length) return false;
+
+      injectPickerStyle();
+      var existingLabel = String(opts.existingLabel || '已在测速页');
+
+      var selected = {};
+      (opts.preselected || []).forEach(function (k) { if (k) selected[k] = 1; });
+      var keyword = '';
+      var groupOrder = [];
+      var groups = {};
+      items.forEach(function (it) {
+        var g = String(it.group || '未命名渠道');
+        if (!groups[g]) { groups[g] = []; groupOrder.push(g); }
+        groups[g].push(it);
+      });
+
+      var mask = document.createElement('div');
+      mask.className = 'cp-mask';
+      mask.innerHTML =
+        '<div class="cp-box" role="dialog" aria-modal="true" aria-label="' + escHtml(opts.title || '选择渠道') + '">' +
+        '<div class="cp-head"><b>' + escHtml(opts.title || '选择渠道') + '</b>' +
+        (opts.hint ? '<span class="cp-sub">' + escHtml(opts.hint) + '</span>' : '') +
+        '<button type="button" class="cp-x" data-cp="close" aria-label="关闭">×</button></div>' +
+        '<div class="cp-tools">' +
+        '<button type="button" class="cp-btn" data-cp="all">全选</button>' +
+        '<button type="button" class="cp-btn" data-cp="invert">反选</button>' +
+        '<button type="button" class="cp-btn" data-cp="none">清空</button>' +
+        '<input class="cp-search" type="search" placeholder="搜索渠道 / 模型" spellcheck="false" autocomplete="off">' +
+        '</div>' +
+        '<div class="cp-list"></div>' +
+        '<div class="cp-foot"><span class="cp-count"></span><span class="sp"></span>' +
+        '<button type="button" class="cp-btn" data-cp="cancel">取消</button>' +
+        '<button type="button" class="cp-btn primary" data-cp="ok">' + escHtml(opts.confirmText || '导入所选') + '</button></div>' +
+        '</div>';
+      document.body.appendChild(mask);
+
+      var prevOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      var listEl = mask.querySelector('.cp-list');
+      var countEl = mask.querySelector('.cp-count');
+      var okBtn = mask.querySelector('[data-cp="ok"]');
+      var searchEl = mask.querySelector('.cp-search');
+
+      function visibleItems() {
+        if (!keyword) return items;
+        var kw = keyword.toLowerCase();
+        return items.filter(function (it) {
+          return (String(it.group || '') + ' ' + String(it.label || '') + ' ' + String(it.url || ''))
+            .toLowerCase().indexOf(kw) >= 0;
+        });
+      }
+
+      function renderList() {
+        var vis = visibleItems();
+        if (!vis.length) {
+          listEl.innerHTML = '<div class="cp-empty">没有匹配的渠道</div>';
+          return;
+        }
+        var html = '';
+        groupOrder.forEach(function (g) {
+          var rows = vis.filter(function (it) { return String(it.group || '未命名渠道') === g; });
+          if (!rows.length) return;
+          var pickable = rows.filter(function (it) { return !it.existing; });
+          var checked = pickable.filter(function (it) { return selected[it.key]; }).length;
+          var extra = rows.length - pickable.length;
+          html += '<label class="cp-group"><input type="checkbox" data-cp-group="' + escHtml(g) + '"' +
+            (pickable.length && checked === pickable.length ? ' checked' : '') +
+            (pickable.length ? '' : ' disabled') + '>' +
+            escHtml(g) + '<span>' + rows.length + ' 个模型' +
+            (extra ? ' · ' + extra + ' 个' + existingLabel : '') + '</span></label>';
+          rows.forEach(function (it) {
+            html += '<label class="cp-row' + (it.existing ? ' is-existing' : '') + '">' +
+              '<input type="checkbox" data-cp-key="' + escHtml(it.key) + '" data-cp-of="' + escHtml(g) + '"' +
+              (selected[it.key] ? ' checked' : '') + (it.existing ? ' disabled' : '') + '>' +
+              '<span class="cp-model">' + escHtml(it.label || '') + '</span>' +
+              (it.existing ? '<span class="cp-tag">' + escHtml(existingLabel) + '</span>' : '') +
+              (it.url ? '<span class="cp-url" title="' + escHtml(it.url) + '">' + escHtml(it.url) + '</span>' : '') +
+              '</label>';
+          });
+        });
+        listEl.innerHTML = html || '<div class="cp-empty">没有匹配的渠道</div>';
+        syncGroupBoxes();
+      }
+
+      function rowsOfGroup(g) {
+        return listEl.querySelectorAll('.cp-row input[data-cp-of="' + selectorValue(g) + '"]:not(:disabled)');
+      }
+
+      function syncGroupBoxes() {
+        listEl.querySelectorAll('[data-cp-group]').forEach(function (box) {
+          var inputs = rowsOfGroup(box.getAttribute('data-cp-group'));
+          var total = inputs.length;
+          var on = 0;
+          inputs.forEach(function (i) { if (i.checked) on++; });
+          box.checked = total > 0 && on === total;
+          box.indeterminate = on > 0 && on < total;
+        });
+      }
+
+      function refreshCount() {
+        var keys = Object.keys(selected);
+        var gset = {};
+        keys.forEach(function (k) {
+          for (var i = 0; i < items.length; i++) {
+            if (items[i].key === k) { gset[String(items[i].group || '')] = 1; break; }
+          }
+        });
+        countEl.textContent = '已选 ' + keys.length + ' 个模型 · ' + Object.keys(gset).length + ' 个渠道';
+        okBtn.disabled = !keys.length;
+      }
+
+      function close() {
+        document.removeEventListener('keydown', onKey);
+        document.body.style.overflow = prevOverflow;
+        if (mask.parentNode) mask.parentNode.removeChild(mask);
+      }
+
+      function onKey(e) { if (e.key === 'Escape') close(); }
+      document.addEventListener('keydown', onKey);
+
+      mask.addEventListener('click', function (e) {
+        if (e.target === mask) return close();
+        var btn = e.target.closest ? e.target.closest('[data-cp]') : null;
+        if (!btn) return;
+        var act = btn.getAttribute('data-cp');
+        if (act === 'close' || act === 'cancel') return close();
+        if (act === 'ok') {
+          var keys = Object.keys(selected);
+          if (!keys.length) return;
+          close();
+          if (typeof opts.onConfirm === 'function') opts.onConfirm(keys);
+          return;
+        }
+        if (act === 'all') {
+          visibleItems().forEach(function (it) { if (!it.existing) selected[it.key] = 1; });
+        } else if (act === 'none') {
+          visibleItems().forEach(function (it) { delete selected[it.key]; });
+        } else if (act === 'invert') {
+          visibleItems().forEach(function (it) {
+            if (it.existing) return;
+            if (selected[it.key]) delete selected[it.key];
+            else selected[it.key] = 1;
+          });
+        }
+        renderList();
+        refreshCount();
+      });
+
+      listEl.addEventListener('change', function (e) {
+        var el = e.target;
+        if (!el || !el.hasAttribute) return;
+        if (el.hasAttribute('data-cp-key')) {
+          var key = el.getAttribute('data-cp-key');
+          if (el.checked) selected[key] = 1; else delete selected[key];
+          refreshCount();
+          syncGroupBoxes();
+          return;
+        }
+        if (el.hasAttribute('data-cp-group')) {
+          var g = el.getAttribute('data-cp-group');
+          rowsOfGroup(g).forEach(function (input) {
+            input.checked = el.checked;
+            var k = input.getAttribute('data-cp-key');
+            if (el.checked) selected[k] = 1; else delete selected[k];
+          });
+          refreshCount();
+          syncGroupBoxes();
+        }
+      });
+
+      if (searchEl) {
+        searchEl.addEventListener('input', function () {
+          keyword = searchEl.value.trim();
+          renderList();
+          refreshCount();
+        });
+      }
+
+      renderList();
+      refreshCount();
+      if (searchEl) searchEl.focus();
+      return true;
+    }
+
+    /** 从监控把渠道拉回来：一条模型一条记录，结构与测速页自己的渠道一致 */
+    function pullChannelsFromMonitor() {
+      var btn = $('monPull');
+      if (btn) { btn.disabled = true; btn.textContent = '拉取中…'; }
+      var done = function () {
+        if (btn) { btn.disabled = false; btn.textContent = '从监控导入…'; }
+      };
+      return monitorRequest('/export')
+        .then(function (d) {
+          var chans = (d && d.channels) || [];
+          var records = [];
+          chans.forEach(function (c) {
+            (c.targets || []).forEach(function (t) {
+              if (!t || !t.model) return;
+              records.push({
+                name: c.name,
+                url: c.baseUrl,
+                apiKey: c.apiKey || '',
+                model: t.model,
+                maxTokens: t.maxTokens ? String(t.maxTokens) : '',
+                temperature: '',
+                thinking: { enabled: false, style: 'auto', effort: 'medium', budget: '' },
+                extras: {}
+              });
+            });
+          });
+          if (!records.length) {
+            toast('监控里还没有渠道', 'err');
+            done();
+            return 0;
+          }
+
+          var exist = {};
+          readChannels().forEach(function (c) { exist[channelMatchKey(c)] = 1; });
+          var pickItems = records.map(function (r, i) {
+            return {
+              key: 'r' + i,
+              group: r.name,
+              label: r.model,
+              url: r.url,
+              existing: !!exist[channelMatchKey(r)],
+              record: r
+            };
+          });
+
+          done();
+          openChannelPicker({
+            title: '从监控导入到本页',
+            hint: chans.length + ' 个渠道 / ' + records.length + ' 个模型',
+            items: pickItems,
+            confirmText: '导入所选',
+            onConfirm: function (keys) {
+              var set = {};
+              keys.forEach(function (k) { set[k] = 1; });
+              var picked = pickItems.filter(function (it) { return set[it.key]; })
+                .map(function (it) { return it.record; });
+              var added = mergeChannels(picked);
+              if (added) {
+                // 从监控拉回来的渠道天然已经「在监控里」，标绿点，避免状态栏显示未同步
+                var km = {};
+                picked.forEach(function (r) { km[channelMatchKey(r)] = 1; });
+                markMonitorSynced(readChannels().filter(function (c) { return km[channelMatchKey(c)]; }));
+                renderMonitorState();
+              }
+              renderChannelBubbles();
+              if (added) toast('已从监控导入 ' + added + ' 个渠道', 'ok');
+              else toast('选中的渠道本页都已经有了', '');
+            }
+          });
+          return 0;
+        })
+        .catch(function (err) {
+          toast('从监控导入失败：' + monitorErrorText(err), 'err');
+          done();
+          return 0;
+        });
+    }
+
+    function setupMonitorSync(page) {
+      if (!$('monSync')) return;
+      var auto = $('monAuto');
+      if (auto) {
+        auto.checked = autoSyncOn();
+        auto.addEventListener('change', function () {
+          try { localStorage.setItem(MON_AUTO_KEY, auto.checked ? '1' : '0'); } catch (e) { /* 忽略 */ }
+          toast(auto.checked
+            ? '以后保存渠道会自动同步到监控'
+            : '已关闭自动上监控，仍可手动点「全部上监控」');
+        });
+      }
+      if ($('monPushAll')) $('monPushAll').addEventListener('click', pushAllChannelsToMonitor);
+      if ($('monPull')) $('monPull').addEventListener('click', pullChannelsFromMonitor);
+      renderMonitorState();
     }
 
     /* ---------- 渠道条：按住拖动 / 滚轮横向滚动 ---------- */
@@ -523,11 +1094,14 @@
       }
 
       var activeId = getLastId();
+      var syncedMap = monitorSyncedMap();
       list.forEach(function (c) {
         var bubble = document.createElement('button');
         bubble.className = 'chan-bubble' + (c.id === activeId ? ' active' : '');
+        if (syncedMap[c.id]) bubble.classList.add('is-synced');
         bubble.title = c.url + '\n模型：' + (c.model || '-') +
-          '\n思考：' + ((c.thinking && c.thinking.enabled) ? '开' : '关');
+          '\n思考：' + ((c.thinking && c.thinking.enabled) ? '开' : '关') +
+          (syncedMap[c.id] ? '\n已同步到渠道监控' : '\n未同步到渠道监控');
         bubble.setAttribute('data-id', c.id);
 
         var label = document.createElement('span');
@@ -679,6 +1253,8 @@
 
       toast(existing ? ('已更新：' + record.name) : ('已保存：' + record.name), 'ok');
       emit('saved', record);
+      // 默认开启「保存时自动上监控」；关掉开关时接口根本不会发
+      if (autoSyncOn()) pushChannelsToMonitor([record], { auto: true });
       return record;
     }
 
@@ -873,10 +1449,15 @@
     onEvent: onEvent,
     readChannels: readChannels,
     writeChannels: writeChannels,
+    mergeChannels: mergeChannels,
     saveChannel: saveChannel,
     applyChannel: applyChannel,
     deleteChannel: deleteChannel,
     refreshBubbles: renderChannelBubbles,
+    pushChannelsToMonitor: pushChannelsToMonitor,
+    pullChannelsFromMonitor: pullChannelsFromMonitor,
+    openChannelPicker: openChannelPicker,
+    monitorRequest: monitorRequest,
     readConfig: readConfig,
     applyConfig: applyConfig,
     readThinking: readThinking,

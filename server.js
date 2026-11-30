@@ -277,7 +277,7 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     name: 'llm-speed-test',
-    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor', 'eval'],
+    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor', 'monitor-sync', 'eval'],
     // 速度可信度判定的常识上限：超过即判为「不可信」，只展示保守下限
     maxPlausibleTps: MAX_PLAUSIBLE_TPS,
     monitor: monitor.status(),
