@@ -631,16 +631,20 @@
                 <button type="button" class="affix-btn" id="keyToggle" title="显示 / 隐藏 Key">👁</button>
               </div>
             </div>
-            <div class="form-group f-15">
+            <div class="form-group f-12">
               <label>模型<span class="lab-tip">决定端点路径与可用音色</span></label>
               <select id="modelSelect"></select>
             </div>
-            <div class="form-group f-9">
-              <label>输出模式<span class="lab-tip">流式可测首包延迟</span></label>
+            <div class="form-group f-12">
+              <label>输出模式<span class="lab-tip">流式可测首包延迟 · 边播需 pcm</span></label>
               <div class="switch-row" style="padding-top:2px">
                 <label class="switch on" id="streamSwitch">
                   <input type="checkbox" id="streamOn" checked>
                   <span class="dot"></span><span>流式返回</span>
+                </label>
+                <label class="switch on" id="livePlaySwitch" title="收到音频分片就立即播放，不等整段合成完">
+                  <input type="checkbox" id="livePlayOn" checked>
+                  <span class="dot"></span><span>边收边播</span>
                 </label>
               </div>
             </div>
@@ -767,7 +771,7 @@
           <div class="card-title">音频参数<span class="spacer"></span><span class="cnt" id="paramFamHint"></span></div>
           <div class="form-grid" id="paramGrid">
             <div class="form-group f-6" data-fam="qwen-audio-tts cosyvoice">
-              <label>音频格式 format</label>
+              <label>音频格式 format<span class="lab-tip" id="fmtHint"></span></label>
               <select id="pFormat">
                 <option value="mp3">mp3</option>
                 <option value="wav">wav</option>
@@ -1099,6 +1103,8 @@
     let peaks = [];             // 波形峰值
     let decodedBuffer = null;   // Web Audio 解码结果（用于时长与波形）
     let rafId = 0;
+    let livePlayer = null;      // 边收边播的 PCM 播放器（runSynthesis 期间有效）
+    let firstAudibleMs = null;  // 首音真正可听的时间点（相对本次请求）
 
     /* ==================== 工具 ==================== */
     function toast(msg, ms) {
@@ -1594,6 +1600,7 @@
       $('familyHint').textContent = m.hint || FAMILY_HINT[state.family] || '';
       $('paramFamHint').textContent = state.family === 'qwen-tts' ? '该模型仅支持语种参数' : '';
       syncBitRate();
+      syncSwitchUI();   // 家族变化会影响「边播」可用性，开关态需跟着刷新
     }
 
     function syncBitRate() {
@@ -1608,7 +1615,7 @@
     }
 
     function syncSwitchUI() {
-      [['streamSwitch', 'streamOn'], ['ssmlSwitch', 'pEnableSsml'], ['tsSwitch', 'pWordTs'], ['aigcSwitch', 'pAigcTag']].forEach(([sw, cb]) => {
+      [['streamSwitch', 'streamOn'], ['livePlaySwitch', 'livePlayOn'], ['ssmlSwitch', 'pEnableSsml'], ['tsSwitch', 'pWordTs'], ['aigcSwitch', 'pAigcTag']].forEach(([sw, cb]) => {
         const on = $(cb).checked;
         $(sw).classList.toggle('on', on);
       });
@@ -1616,8 +1623,12 @@
       const canTs = $('streamOn').checked;
       $('tsSwitch').classList.toggle('disabled', !canTs);
       if (!canTs && $('pWordTs').checked) { $('pWordTs').checked = false; }
+      // 边播要同时满足「流式」与「家族支持 format」（Qwen-TTS 拿不到裸 PCM）
+      const canLive = $('streamOn').checked && state.family !== 'qwen-tts';
+      $('livePlaySwitch').classList.toggle('disabled', !canLive);
       syncAigcFields();
       syncBitRate();
+      syncFmtHint();
     }
 
     /* ==================== 参数收集 ==================== */
@@ -1632,7 +1643,8 @@
         return input;
       }
 
-      input.format = $('pFormat').value;
+      // 边播只认裸 PCM：开启时按 pcm 下发（fmtHint 会明示，不做静默改写）
+      input.format = wantLivePlay() ? 'pcm' : $('pFormat').value;
       input.sample_rate = Number($('pSampleRate').value);
       input.volume = Number($('pVolume').value);
       input.rate = Number($('pRate').value);
@@ -1682,6 +1694,7 @@
     function buildRequest() {
       const model = currentModel();
       const input = buildInput();
+      const live = wantLivePlay();
       return {
         url: $('apiUrl').value.trim() || DEFAULT_URL,
         apiKey: $('apiKey').value.trim(),
@@ -1690,6 +1703,8 @@
         input: input,
         stream: $('streamOn').checked,
         live: true,
+        // 音频分片要不要实时下发（关掉边播时明确传 false，省得白推流量）
+        streamAudio: live,
         paramPlacement: $('pPlacement').value,
         timeoutSec: Number($('pTimeout').value) || 120
       };
@@ -1744,6 +1759,7 @@
         languageType: $('pLanguageType').value,
         instruction: $('pInstruction').value,
         stream: $('streamOn').checked,
+        livePlay: $('livePlayOn').checked,
         placement: $('pPlacement').value,
         enableSsml: $('pEnableSsml').checked,
         wordTs: $('pWordTs').checked,
@@ -1780,6 +1796,7 @@
       if (c.languageType) $('pLanguageType').value = c.languageType;
       if (c.instruction != null) $('pInstruction').value = c.instruction;
       if (typeof c.stream === 'boolean') $('streamOn').checked = c.stream;
+      if (typeof c.livePlay === 'boolean') $('livePlayOn').checked = c.livePlay;
       if (c.placement) $('pPlacement').value = c.placement;
       if (typeof c.enableSsml === 'boolean') $('pEnableSsml').checked = c.enableSsml;
       if (typeof c.wordTs === 'boolean') $('pWordTs').checked = c.wordTs;
@@ -1988,6 +2005,138 @@
       return durMs;
     }
 
+    /* ==================== 边收边播（PCM 流式播放）==================== */
+
+    /** base64 → 字节数组（音频分片必须各自解码，不能拼字符串） */
+    function b64ToBytes(b64) {
+      const bin = atob(b64);
+      const n = bin.length;
+      const out = new Uint8Array(n);
+      for (let i = 0; i < n; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    /** 边播是否生效：需要「流式 + 边播开关 + 家族支持 format」三个条件 */
+    function wantLivePlay() {
+      if (!$('livePlayOn').checked || !$('streamOn').checked) return false;
+      return state.family !== 'qwen-tts';   // 该家族不支持 format/sample_rate，拿不到裸 PCM
+    }
+
+    /**
+     * PCM 裸流播放器：把服务端切好的 100ms 分片按时间轴排队。
+     * 关键点是 nextTime 游标 —— 每片接在上片结束处开播，中间不留缝；
+     * 一旦某片来晚了（游标已过去）就重新对齐到 now + lead，并记一次欠载。
+     */
+    function StreamPcmPlayer(sampleRate) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) throw new Error('浏览器不支持 Web Audio');
+      this.ac = new AC();
+      this.gain = this.ac.createGain();
+      this.gain.gain.value = 1;
+      this.gain.connect(this.ac.destination);
+      this.sr = sampleRate || 22050;
+      this.lead = 0.12;              // 首片预留 120ms，避免刚排上就欠载
+      this.nextTime = 0;
+      this.sources = new Set();
+      this.firstAudibleAt = null;
+      this.scheduledMs = 0;
+      this.underruns = 0;
+      this.ended = false;
+      this.closed = false;
+    }
+
+    StreamPcmPlayer.prototype.resume = function () {
+      if (this.ac.state === 'suspended') {
+        return this.ac.resume().catch(() => { /* 手势外无法恢复 */ });
+      }
+      return Promise.resolve();
+    };
+
+    StreamPcmPlayer.prototype.setRate = function (sr) {
+      if (sr && isFinite(sr) && sr >= 8000 && sr <= 48000) this.sr = sr;
+    };
+
+    /** 推入一段 PCM16LE 单声道字节 */
+    StreamPcmPlayer.prototype.push = function (bytes) {
+      if (!bytes || !bytes.length || this.closed) return;
+      const n = Math.floor(bytes.length / 2);
+      if (!n) return;
+      const f32 = new Float32Array(n);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < n; i++) f32[i] = view.getInt16(i * 2, true) / 32768;
+      let buf;
+      try {
+        buf = this.ac.createBuffer(1, n, this.sr);
+      } catch (e) {
+        return;   // 采样率非法时丢弃，别让整页崩掉
+      }
+      buf.copyToChannel(f32, 0);
+      this._schedule(buf);
+    };
+
+    StreamPcmPlayer.prototype._schedule = function (buf) {
+      const now = this.ac.currentTime;
+      let startAt = this.nextTime;
+      if (!startAt || startAt < now + 0.005) {
+        if (this.nextTime > 0) this.underruns++;
+        startAt = now + this.lead;
+      }
+      if (this.firstAudibleAt === null) {
+        this.firstAudibleAt = performance.now() + (startAt - now) * 1000;
+      }
+      const src = this.ac.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.gain);
+      src.start(startAt);
+      this.nextTime = startAt + buf.duration;
+      this.scheduledMs += buf.duration * 1000;
+      const self = this;
+      this.sources.add(src);
+      src.onended = function () {
+        self.sources.delete(src);
+        try { src.disconnect(); } catch (e) { /* 已断开 */ }
+        if (self.ended && !self.sources.size) self.close();
+      };
+    };
+
+    /** 剩余待播时长（毫秒） */
+    StreamPcmPlayer.prototype.depthMs = function () {
+      return this.nextTime ? Math.max(0, (this.nextTime - this.ac.currentTime) * 1000) : 0;
+    };
+
+    /** 上游已收完：标记结束后自然关闭（不打断正在播的队列） */
+    StreamPcmPlayer.prototype.finish = function () {
+      this.ended = true;
+      if (!this.sources.size) this.close();
+    };
+
+    StreamPcmPlayer.prototype.stopAll = function () {
+      this.sources.forEach((s) => { try { s.stop(); } catch (e) { /* 未开始 */ } });
+      this.sources.clear();
+      this.nextTime = 0;
+    };
+
+    StreamPcmPlayer.prototype.close = function () {
+      if (this.closed) return;
+      this.closed = true;
+      this.stopAll();
+      const ac = this.ac;
+      setTimeout(() => { try { ac.close(); } catch (e) { /* 已关闭 */ } }, 80);
+    };
+
+    /** 格式提示：让「边播实际用了什么格式」一眼可见，不做静默改写 */
+    function syncFmtHint() {
+      const el = $('fmtHint');
+      if (!el) return;
+      if (state.family === 'qwen-tts') {
+        el.textContent = '该家族不支持 pcm，边播不可用';
+        return;
+      }
+      if (!wantLivePlay()) { el.textContent = ''; return; }
+      const fmt = $('pFormat').value;
+      el.textContent = fmt === 'pcm' ? '· 边播直通' : '· 边播改用 pcm 下发';
+    }
+
     /* ==================== 运行状态 UI ==================== */
     function setRunning(on) {
       running = on;
@@ -2025,6 +2174,24 @@
       controller = new AbortController();
       const t0 = performance.now();
 
+      // 边播播放器必须在这里创建：仍在用户手势的同步段内，
+      // 一旦等到 await 之后再 new AudioContext，浏览器会自动把它挂起
+      firstAudibleMs = null;
+      livePlayer = null;
+      if (req.streamAudio) {
+        try {
+          livePlayer = new StreamPcmPlayer(req.input.sample_rate);
+          livePlayer.resume();
+          $('waveHint').classList.remove('hide');
+          $('waveHint').textContent = '边收边播中…（完整音频落地后显示波形）';
+          $('playBtn').disabled = true;
+          $('dlBtn').disabled = true;
+        } catch (e) {
+          livePlayer = null;
+          toast('浏览器不支持 Web Audio，已退回整段播放');
+        }
+      }
+
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
@@ -2043,9 +2210,10 @@
         }
 
         let donePayload = null;
+        let receivedBytes = 0;
 
         if (/event-stream/i.test(ctype)) {
-          // ---- 解析服务端 SSE：progress / done / error ----
+          // ---- 解析服务端 SSE：audio / progress / done / error ----
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buf = '';
@@ -2065,9 +2233,23 @@
 
               if (json.type === 'start') {
                 $('runText').textContent = '已连接，等待首包…';
+              } else if (json.type === 'audio') {
+                // 关键：收到分片就立刻排进播放队列，不等 done
+                if (json.bytes) receivedBytes += json.bytes;
+                if (livePlayer) {
+                  if (json.sampleRate) livePlayer.setRate(json.sampleRate);
+                  livePlayer.push(b64ToBytes(json.data));
+                  if (firstAudibleMs === null && livePlayer.firstAudibleAt !== null) {
+                    firstAudibleMs = Math.round(livePlayer.firstAudibleAt - t0);
+                  }
+                  $('runText').textContent = '边播中… 已收 ' +
+                    Math.round(receivedBytes / 1024) + ' KB / 已播 ' +
+                    (livePlayer.scheduledMs / 1000).toFixed(1) + 's';
+                }
               } else if (json.type === 'progress') {
                 const elapsed = (performance.now() - t0) / 1000;
-                $('runText').textContent = '合成中… 已收 ' + json.chunks + ' 块 / ' + json.sentences + ' 句';
+                $('runText').textContent = (livePlayer ? '边播中… ' : '合成中… ') +
+                  '已收 ' + json.chunks + ' 块 / ' + json.sentences + ' 句';
                 $('runDetail').textContent = json.kb + ' KB · ' + elapsed.toFixed(1) + 's';
               } else if (json.type === 'warn') {
                 toast(json.message, 3200);
@@ -2091,9 +2273,11 @@
 
         if (!donePayload.audioUrl && !donePayload.remoteUrl) throw new Error('上游没有返回音频数据');
 
+        const playbackFmt = donePayload.audioFormat || m.format;
+
         currentAudio = {
           url: donePayload.audioUrl || donePayload.remoteUrl,
-          bytes: m.bytes, format: m.format, params: req.input,
+          bytes: m.bytes, format: playbackFmt, params: req.input,
           model: req.model, voice: req.input.voice, ts: Date.now(), totalMs: totalMs
         };
 
@@ -2105,18 +2289,20 @@
         $('mChars').innerHTML = (m.chars != null ? m.chars : '—') + (m.chars != null ? '<span class="unit">字</span>' : '');
 
         const chips = [];
-        chips.push('<span class="chip"><i>模式</i><b>' + (m.streamed ? '流式' : '非流式') + '</b></span>');
+        chips.push('<span class="chip"><i>模式</i><b>' + (m.streamed ? '流式' : '非流式') + (m.liveAudio ? ' · 边播' : '') + '</b></span>');
         chips.push('<span class="chip"><i>分片</i><b>' + (m.chunks || 0) + '</b></span>');
         if (m.sentences) chips.push('<span class="chip"><i>句子</i><b>' + m.sentences + '</b></span>');
-        chips.push('<span class="chip"><i>格式</i><b>' + esc(m.format) + ' / ' + m.sampleRate + 'Hz</b></span>');
+        chips.push('<span class="chip"><i>格式</i><b>' + esc(m.format) + ' / ' + m.sampleRate + 'Hz' + (m.playbackFormat && m.playbackFormat !== m.format ? ' → ' + esc(m.playbackFormat) : '') + '</b></span>');
+        if (firstAudibleMs != null) chips.push('<span class="chip"><i>首音可听</i><b>' + firstAudibleMs + ' ms</b></span>');
+        if (livePlayer && livePlayer.underruns) chips.push('<span class="chip warn"><i>欠载</i><b>' + livePlayer.underruns + ' 次</b></span>');
         if (m.requestId) chips.push('<span class="chip"><i>request_id</i><b>' + esc(String(m.requestId).slice(0, 18)) + '</b></span>');
         $('extraChips').innerHTML = chips.join('');
 
-        $('runText').textContent = '合成完成';
-        $('runDetail').textContent = totalMs + ' ms';
+        $('runText').textContent = livePlayer ? '合成完成 · 边播中' : '合成完成';
+        $('runDetail').textContent = totalMs + ' ms' + (firstAudibleMs != null ? ' · 首音 ' + firstAudibleMs + ' ms' : '');
         setRunning(false);
 
-        const durMs = await loadAudioIntoPlayer(donePayload.audioUrl || donePayload.remoteUrl, m.format);
+        const durMs = await loadAudioIntoPlayer(donePayload.audioUrl || donePayload.remoteUrl, playbackFmt);
         if (!donePayload.audioUrl) {
           toast('音频未缓存到本地，使用上游直链（24 小时后失效）', 3200);
         }
@@ -2127,18 +2313,26 @@
           voice: req.input.voice,
           family: req.family,
           ttfaMs: m.ttfaMs,
+          firstAudibleMs: firstAudibleMs,
           totalMs: totalMs,
           bytes: m.bytes,
           durationMs: durMs,
-          format: m.format,
+          format: playbackFmt,
           audioUrl: donePayload.audioUrl,
           params: req.input
         });
 
         saveConfig();
-        $('audioEl').play().catch(() => { /* 自动播放被拦截时忽略 */ });
+        if (livePlayer) {
+          // 流播队列还在放：让它自然播完再关，避免尾音被掐；
+          // audioEl 只作为「重播 / 拖动」的载体，不再自动二次播放
+          livePlayer.finish();
+        } else {
+          $('audioEl').play().catch(() => { /* 自动播放被拦截时忽略 */ });
+        }
       } catch (err) {
         setRunning(false);
+        if (livePlayer) { livePlayer.close(); livePlayer = null; }
         if (err.name === 'AbortError') {
           $('runText').textContent = '已停止';
           toast('已停止合成');
@@ -2266,12 +2460,12 @@
           $(id).addEventListener('change', () => { updateReqPreview(); saveConfig(); });
           $(id).addEventListener('input', updateReqPreview);
         });
-      $('pFormat').addEventListener('change', syncBitRate);
+      $('pFormat').addEventListener('change', () => { syncBitRate(); syncFmtHint(); });
 
       // 开关
       // 注意：.switch 是 <label> 包裹 <input>，点击 label 会由浏览器默认行为切换 input
       // 并派发 change 事件。这里只需监听 change，绝不能再手动 toggle 一次（会互相抵消）。
-      ['streamOn', 'pEnableSsml', 'pWordTs', 'pAigcTag'].forEach((id) => {
+      ['streamOn', 'livePlayOn', 'pEnableSsml', 'pWordTs', 'pAigcTag'].forEach((id) => {
         $(id).addEventListener('change', () => {
           syncSwitchUI();
           updateReqPreview();
@@ -2281,7 +2475,11 @@
 
       // 操作按钮
       $('runBtn').addEventListener('click', runSynthesis);
-      $('stopBtn').addEventListener('click', () => { if (controller) controller.abort(); });
+      $('stopBtn').addEventListener('click', () => {
+        // 停止 = 立刻静音，不要把正在排队的 PCM 继续放完
+        if (livePlayer) { livePlayer.close(); livePlayer = null; }
+        if (controller) controller.abort();
+      });
 
       $('curlBtn').addEventListener('click', () => {
         let req;
@@ -2340,6 +2538,8 @@
 
       // 播放器
       $('playBtn').addEventListener('click', () => {
+        // 边播队列还在放时点播放键 = 切到完整音频重播，先掐掉流播
+        if (livePlayer) { livePlayer.stopAll(); livePlayer.finish(); livePlayer = null; }
         const a = $('audioEl');
         if (a.paused) a.play().catch(() => toast('播放失败，可能音频已失效')); else a.pause();
       });

@@ -1459,17 +1459,25 @@ async function downloadTtsAudio(remoteUrl, format, timeoutMs = 60000) {
  *            enable_aigc_tag, aigc_propagator, aigc_propagate_id, hot_fix },
  *   stream,           // true 时让上游流式返回（可测首包延迟）
  *   live,             // true 时本服务以 SSE 向前端推送实时进度
+ *   streamAudio,      // true 时把上游音频分片原样实时下发（边收边播）；默认 live && stream
  *   paramPlacement,   // 'input'（默认，2026 版文档写法）| 'parameters'
  *   timeoutSec
  * }
  *
  * 返回（live=false）：{ type:'done', audioUrl, remoteUrl, metrics }
- * 返回（live=true） ：SSE，依次 data:{type:'start'|'progress'|'done'|'error'}，以 [DONE] 收尾
+ * 返回（live=true） ：SSE，依次 data:{type:'start'|'progress'|'audio'|'done'|'error'}，以 [DONE] 收尾
+ *
+ * 关于「边收边播」（streamAudio）：
+ *   阿里云本身是支持流式的 —— SSE 每个事件的 output.audio.data 就是一段 base64 音频。
+ *   但只把分片累加在服务端、等全部合成完再给前端一个 audioUrl，听感上仍是「整段才播」。
+ *   开启 streamAudio 后每个分片立即下发：
+ *     format=pcm → 按 2 字节对齐 + 100ms 切片，浏览器可直接排进 AudioBuffer 队列连续播放
+ *     其它格式   → 原样下发（浏览器难以逐片解码，前端会退回整段播放）
  */
 app.post('/api/tts', async (req, res) => {
   const {
     url, apiKey, family = 'qwen-audio-tts', model,
-    input, stream = true, live = false,
+    input, stream = true, live = false, streamAudio = null,
     paramPlacement = 'input', timeoutSec = 120
   } = req.body || {};
 
@@ -1487,32 +1495,66 @@ app.post('/api/tts', async (req, res) => {
   const upstreamBody = buildTtsBody({ model, input, paramPlacement });
   const streamMode = stream === true;
   const useLive = live === true;
+  const reqFormat = String(input.format || 'mp3').toLowerCase();
+  const pcmSampleRate = clampInt(input.sample_rate, 8000, 48000, 22050);
+  // 边收边播：把上游分片立即推给前端。显式 false 可关掉（只测整段耗时）
+  const pushAudio = useLive && streamMode && streamAudio !== false;
   const t0 = performance.now();
 
   if (useLive) {
+    // no-transform 防止中间层压缩缓冲；flushHeaders 让 start 事件立刻可见
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.flushHeaders();
+    if (res.socket) {
+      try { res.socket.setNoDelay(true); } catch { /* 某些 socket 实现不支持 */ }
+    }
   }
 
-  /** 推送一条 SSE 事件（仅 live 模式） */
-  const send = (obj) => { if (useLive) res.write(`data: ${JSON.stringify(obj)}\n\n`); };
+  /* SSE 写入器：串行链保序 + drain 背压。
+     音频分片量比进度事件大得多，裸 res.write 会在慢网络下把整段音频堆在
+     Node 内存里，反而让「边播」变成「攒完再一股脑灌」。 */
+  let sseClosed = false;
+  res.on('close', () => { sseClosed = true; });
+
+  const rawWrite = (str) => new Promise((resolve) => {
+    if (sseClosed || res.writableEnded) return resolve(false);
+    let ok = true;
+    try { ok = res.write(str); } catch { sseClosed = true; return resolve(false); }
+    if (ok) return resolve(true);
+    const done = () => {
+      res.off('drain', done);
+      res.off('close', done);
+      resolve(!sseClosed);
+    };
+    res.on('drain', done);
+    res.on('close', done);
+  });
+
+  let sseChain = Promise.resolve();
+  /** 推送一条 SSE 事件（仅 live 模式）；返回的 Promise 可用于背压等待 */
+  const send = (obj) => {
+    if (!useLive) return Promise.resolve(false);
+    sseChain = sseChain.then(() => rawWrite(`data: ${JSON.stringify(obj)}\n\n`));
+    return sseChain;
+  };
   /** 收尾：live 走 SSE，否则一次性 JSON */
-  const finish = (payload) => {
+  const finish = async (payload) => {
     if (useLive) {
-      if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify(payload)}\n\n`);
-        res.write('data: [DONE]\n\n');
-        res.end();
+      await send(payload);
+      await rawWrite('data: [DONE]\n\n');
+      if (!sseClosed && !res.writableEnded) {
+        try { res.end(); } catch { /* 已断开 */ }
       }
-    } else if (!res.headersSent) {
-      res.json(payload);
+      return;
     }
+    if (!res.headersSent) res.json(payload);
   };
 
-  send({ type: 'start', endpoint, model, voice: input.voice, streamed: streamMode });
+  send({ type: 'start', endpoint, model, voice: input.voice, streamed: streamMode, liveAudio: pushAudio });
 
   try {
     const controller = new AbortController();
@@ -1556,12 +1598,16 @@ app.post('/api/tts', async (req, res) => {
     const sawStream = streamMode && /event-stream/i.test(contentType);
 
     if (sawStream) {
-      // ---------- 上游流式：逐块累加音频，边推实时进度 ----------
+      // ---------- 上游流式：逐块累加音频，同时把分片实时推给前端 ----------
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       const parts = [];
       let buffer = '';
       let lastPush = 0;
+      let audioSeq = 0;
+      let pcmCarry = Buffer.alloc(0);   // PCM 跨片奇数字节暂存，避免 16bit 错位
+      const isPcm = reqFormat === 'pcm';
+      const pcmSliceBytes = Math.max(320, Math.round(pcmSampleRate * 0.1) * 2); // 100ms 一片
 
       while (true) {
         const { done, value } = await reader.read();
@@ -1593,9 +1639,46 @@ app.post('/api/tts', async (req, res) => {
             if (firstAudioMs === null) firstAudioMs = Math.round(performance.now() - t0);
             // 每个片段都是独立完整的 base64 串，必须先各自解码再按字节追加
             // （直接拼字符串会在分片边界错位）
-            parts.push(Buffer.from(data, 'base64'));
+            const seg = Buffer.from(data, 'base64');
+            parts.push(seg);
             b64Len += data.length;
             chunkCount++;
+
+            // ---- 边收边播：分片立刻下发，别等整段合成完 ----
+            if (pushAudio) {
+              if (isPcm) {
+                // 16bit 单声道裸流：按 2 字节对齐后切成 100ms 小块，
+                // 浏览器侧可直接串进 AudioBuffer 队列，几乎零解码开销
+                let b = pcmCarry.length ? Buffer.concat([pcmCarry, seg]) : seg;
+                const even = b.length - (b.length % 2);
+                pcmCarry = even === b.length ? Buffer.alloc(0) : b.subarray(even);
+                const body = b.subarray(0, even);
+                for (let off = 0; off < body.length; off += pcmSliceBytes) {
+                  const slice = body.subarray(off, Math.min(off + pcmSliceBytes, body.length));
+                  await send({
+                    type: 'audio',
+                    format: 'pcm',
+                    sampleRate: pcmSampleRate,
+                    seq: audioSeq++,
+                    bytes: slice.length,
+                    durMs: Math.round((slice.length / 2 / pcmSampleRate) * 1000),
+                    atMs: Math.round(performance.now() - t0),
+                    data: slice.toString('base64')
+                  });
+                }
+              } else {
+                // mp3/wav/opus：上游分片不保证帧边界，原样下发，由前端尽力而为
+                await send({
+                  type: 'audio',
+                  format: reqFormat,
+                  sampleRate: pcmSampleRate,
+                  seq: audioSeq++,
+                  bytes: seg.length,
+                  atMs: Math.round(performance.now() - t0),
+                  data
+                });
+              }
+            }
 
             const now = performance.now();
             if (useLive && now - lastPush > 140) {
@@ -1672,11 +1755,20 @@ app.post('/api/tts', async (req, res) => {
     }
 
     let audioPath = null;
+    let playbackFormat = String(input.format || 'mp3').toLowerCase();
     if (audioBuffer && audioBuffer.length) {
+      // PCM 裸流浏览器既不能播也不能画波形：补 44 字节 WAV 头后再缓存，
+      // 重播 / 下载 / 波形全部可用（metrics.format 仍按用户请求的 pcm 展示）
+      const hasRiff = audioBuffer.length > 44 && audioBuffer.toString('ascii', 0, 4) === 'RIFF';
+      if (playbackFormat === 'pcm' && !hasRiff && audioBuffer.length > 2) {
+        audioBuffer = Buffer.concat([wavHeaderFromPcm(audioBuffer.length, pcmSampleRate), audioBuffer]);
+        audioMime = 'audio/wav';
+        playbackFormat = 'wav';
+      }
       const id = putTtsAudio(audioBuffer, audioMime, {
         model,
         voice: input.voice,
-        format: input.format || 'mp3'
+        format: playbackFormat
       });
       audioPath = `/api/tts/audio/${id}`;
     }
@@ -1686,6 +1778,7 @@ app.post('/api/tts', async (req, res) => {
       type: 'done',
       audioUrl: audioPath,
       remoteUrl: remoteUrl || null,
+      audioFormat: playbackFormat,     // 缓存文件的真实格式（pcm 已封成 wav）
       metrics: {
         ttfaMs: firstAudioMs === null ? finalMs : firstAudioMs,
         totalMs: finalMs,
@@ -1697,8 +1790,10 @@ app.post('/api/tts', async (req, res) => {
         requestId,
         endpoint,
         format: input.format || 'mp3',
-        sampleRate: input.sample_rate || 22050,
+        playbackFormat,
+        sampleRate: pcmSampleRate,
         streamed: sawStream,
+        liveAudio: pushAudio,
         words: words.length ? words : undefined
       }
     });
