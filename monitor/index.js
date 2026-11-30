@@ -10,6 +10,7 @@ import { MonitorScheduler } from './scheduler.js';
 import { createAlerter } from './alerts.js';
 import { createMonitorRouter } from './api.js';
 import { broadcast, closeAll, clientCount } from './hub.js';
+import { syncGateways, stopAllGateways } from './qq-official.js';
 
 export function createMonitor() {
   let store;
@@ -55,6 +56,13 @@ export function createMonitor() {
       scheduler.start();
       heartbeat = setInterval(() => broadcast('heartbeat', { t: Date.now() }), 15_000);
       if (heartbeat.unref) heartbeat.unref();
+      // 已配好的官方 QQ 机器人随服务启动保持在线（官方要求在线才能发消息）
+      try {
+        const gws = syncGateways({ store });
+        if (gws.length) console.log(`  🤖 QQ 官方机器人网关：${gws.length} 个（连接中）`);
+      } catch (err) {
+        console.error('[monitor] QQ 网关启动失败:', err && err.message ? err.message : err);
+      }
       const st = store.stats();
       console.log(`  📡 渠道监控已启动：${st.channels} 个渠道 / ${st.targets} 个模型目标`);
       console.log(`  ➜ 中控大屏: http://localhost:${process.env.PORT || 3210}/wall.html`);
@@ -62,6 +70,7 @@ export function createMonitor() {
     },
     stop() {
       if (heartbeat) clearInterval(heartbeat);
+      stopAllGateways();
       scheduler.stop();
       closeAll();
       store.close();

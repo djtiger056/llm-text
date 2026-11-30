@@ -5,10 +5,12 @@
  */
 import express from 'express';
 import { AUTH_TOKEN } from './config.js';
-import { decrypt, maskKey } from './crypto.js';
+import { decrypt, encrypt, maskKey } from './crypto.js';
 import { validateChannelUrl, runProbe } from './probe.js';
 import { percentile, errorLabel, STATE_LABELS } from './score.js';
 import { addClient, clientCount } from './hub.js';
+import { logStats, pruneLogs } from './archive.js';
+import { syncGateways, gatewayStatuses, ensureGateway, qqSecret } from './qq-official.js';
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const bad = (res, msg) => res.status(400).json({ ok: false, error: msg });
@@ -26,6 +28,73 @@ function parseModels(body) {
     .map((s) => s.trim())
     .filter(Boolean)
     .slice(0, 30);
+}
+
+const NOTIFY_TYPES = ['wecom', 'feishu', 'dingtalk', 'bark', 'qq', 'qq-official', 'webhook'];
+
+function maskSecret(v) {
+  const s = String(v || '');
+  if (!s) return '';
+  if (s.length <= 6) return '******';
+  return s.slice(0, 4) + '****' + s.slice(-2);
+}
+
+/** 库里 config 是 JSON 字符串，前端要对象；AppSecret 永远不下发明文 */
+function notifyView(t) {
+  let config = {};
+  try { config = JSON.parse(t.config || '{}') || {}; } catch { config = {}; }
+  if (t.type === 'qq-official') {
+    const hadPlain = !!config.appSecret;
+    const hasSecret = !!(config.appSecretEnc || hadPlain);
+    config = {
+      ...config,
+      appSecret: '',
+      // 老记录没有 secretMask，解密一次现算；新记录直接读缓存的掩码
+      appSecretMasked: hasSecret
+        ? (config.secretMask || maskSecret(hadPlain ? config.appSecret : qqSecret(config)))
+        : '',
+      hasSecret
+    };
+    delete config.appSecretEnc;
+  }
+  return { ...t, config };
+}
+
+/** 官方 QQ 机器人：AppID + 密钥 + 目标 openid；密钥 AES-256-GCM 落库，编辑时留空表示沿用 */
+function qqOfficialConfig(raw, prev) {
+  const c = raw && typeof raw === 'object' ? raw : {};
+  const p = prev && typeof prev === 'object' ? prev : {};
+  const typed = String(c.appSecret || '').trim();
+  const prevSecret = qqSecret(p);
+  const secret = typed || prevSecret;
+  const out = {
+    appId: String(c.appId || '').trim().slice(0, 40),
+    // 老记录里的明文 appSecret 会在下次保存时顺带加密
+    appSecretEnc: secret ? (typed || !p.appSecretEnc ? encrypt(secret) : String(p.appSecretEnc)) : '',
+    secretMask: secret ? maskSecret(secret) : '',
+    targetType: c.targetType === 'c2c' ? 'c2c' : 'group',
+    targetId: String(c.targetId || '').trim().slice(0, 120),
+    sandbox: !!c.sandbox,
+    usePassive: c.usePassive !== false
+  };
+  return out;
+}
+
+const QQ_API_URL = 'https://api.sgroup.qq.com';
+const QQ_SANDBOX_URL = 'https://sandbox.api.sgroup.qq.com';
+
+function qqOfficialUrl(cfg) {
+  return cfg.sandbox ? QQ_SANDBOX_URL : QQ_API_URL;
+}
+
+/** QQ（OneBot v11）只需要 token / 群或私聊 / 目标号 */
+function qqConfig(raw) {
+  const c = raw && typeof raw === 'object' ? raw : {};
+  return {
+    accessToken: String(c.accessToken || '').slice(0, 300),
+    targetType: c.targetType === 'private' ? 'private' : 'group',
+    targetId: String(c.targetId || '').trim().slice(0, 40)
+  };
 }
 
 function channelView(store, c) {
@@ -261,8 +330,9 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
       try {
         store.createTarget(id, {
           model,
-          intervalSec: b.intervalSec,
-          timeoutMs: b.timeoutMs,
+          // 表单没填时继承「设置 → 默认探测间隔 / 探测超时」
+          intervalSec: b.intervalSec || settings.defaultIntervalSec,
+          timeoutMs: b.timeoutMs || settings.probeTimeoutMs,
           maxTokens: b.maxTokens,
           levels: b.levels,
           deepIntervalSec: b.deepIntervalSec
@@ -302,12 +372,13 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
     const models = parseModels(b);
     if (!models.length) return bad(res, '请提供模型名称');
     const created = [];
+    const settings = store.getSettings();
     for (const model of models) {
       try {
         created.push(store.createTarget(c.id, {
           model,
-          intervalSec: b.intervalSec,
-          timeoutMs: b.timeoutMs,
+          intervalSec: b.intervalSec || settings.defaultIntervalSec,
+          timeoutMs: b.timeoutMs || settings.probeTimeoutMs,
           maxTokens: b.maxTokens,
           levels: b.levels,
           deepIntervalSec: b.deepIntervalSec
@@ -363,6 +434,7 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
         errorLabel: errorLabel(r.error_kind),
         errorMsg: r.error_msg,
         sample: r.sample,
+        raw: r.raw || '',
         flags: r.flags
       }
     });
@@ -381,7 +453,7 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
       provider: ['auto', 'openai', 'anthropic'].includes(b.provider) ? b.provider : 'auto',
       apiKey: String(b.apiKey || ''),
       model: String(b.model),
-      timeoutMs: Math.min(180000, Math.max(1000, Number(b.timeoutMs) || 30000)),
+      timeoutMs: Math.min(180000, Math.max(1000, Number(b.timeoutMs) || settings.probeTimeoutMs || 30000)),
       maxTokens: Math.min(512, Math.max(1, Number(b.maxTokens) || 8)),
       prompt: settings.probePrompt,
       slowTtftMs: settings.slowTtftMs,
@@ -399,14 +471,12 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
   router.get('/probes', auth, (req, res) => {
     const targetId = String(req.query.targetId || '');
     if (!targetId) return bad(res, '缺少 targetId');
-    const hours = Math.min(24 * 7, Math.max(1, Number(req.query.hours) || 24));
+    // hours=0 / all → 不限时间，按保留期取；上限仍由 limit 控制
+    const rawHours = String(req.query.hours || '24');
+    const hours = /^(0|all|max)$/i.test(rawHours) ? 0 : Math.min(24 * 365, Math.max(1, Number(rawHours) || 24));
     const level = ['l1', 'l2', 'l3', 'l4'].includes(req.query.level) ? req.query.level : 'l3';
-    const limit = Math.min(2000, Math.max(1, Number(req.query.limit) || 500));
-    const rows = store.db.prepare(`SELECT ts, level, ok, state, http_status, ttft_ms, total_ms,
-      tokens_in, tokens_out, error_kind, error_msg, sample
-      FROM probes WHERE target_id = ? AND level = ? AND ts >= ?
-      ORDER BY ts DESC LIMIT ?`).all(targetId, level, Date.now() - hours * 3600_000, limit).reverse();
-    res.json({ ok: true, probes: rows });
+    const limit = Math.min(2000, Math.max(1, Number(req.query.limit) || 200));
+    res.json({ ok: true, probes: store.listProbes(targetId, { hours, level, limit }), retentionDays: store.getSettings().retentionDays });
   });
 
   router.get('/incidents', auth, (req, res) => {
@@ -434,9 +504,21 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
     res.json({ ok });
   });
 
-  router.get('/settings', auth, (req, res) => {
-    res.json({ ok: true, settings: store.getSettings() });
-  });
+  async function storageView() {
+    const info = store.storageInfo();
+    const logs = await logStats(info.logDir);
+    return {
+      ...info,
+      logFiles: logs.files,
+      logBytes: logs.bytes,
+      logOldest: logs.oldest,
+      logNewest: logs.newest
+    };
+  }
+
+  router.get('/settings', auth, wrap(async (req, res) => {
+    res.json({ ok: true, settings: store.getSettings(), storage: await storageView() });
+  }));
 
   router.put('/settings', auth, (req, res) => {
     const saved = store.saveSettings(req.body || {});
@@ -445,32 +527,155 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
     res.json({ ok: true, settings: saved });
   });
 
+  /** 立即按当前保留期清理一次，并返回清理前后的存储概况 */
+  router.post('/settings/prune', auth, wrap(async (req, res) => {
+    const settings = store.getSettings();
+    const cleaned = scheduler.cleanup();
+    // scheduler.cleanup 里的归档清理是异步的，这里等它跑完再统计，否则页面会显示旧文件数
+    const archived = await pruneLogs(store.storageInfo().logDir, settings.retentionDays);
+    res.json({ ok: true, cleaned: { ...cleaned, logs: archived }, storage: await storageView() });
+  }));
+
   router.get('/notify-targets', auth, (req, res) => {
-    res.json({ ok: true, targets: store.listNotifyTargets() });
+    res.json({ ok: true, targets: store.listNotifyTargets().map(notifyView) });
   });
 
   router.post('/notify-targets', auth, (req, res) => {
     const b = req.body || {};
+    const type = NOTIFY_TYPES.includes(b.type) ? b.type : 'webhook';
+
+    if (type === 'qq-official') {
+      const config = qqOfficialConfig(b.config);
+      if (!config.appId) return bad(res, '官方 QQ 机器人需要 AppID');
+      if (!config.appSecretEnc) return bad(res, '官方 QQ 机器人需要 AppSecret');
+      if (!config.targetId) {
+        return bad(res, config.targetType === 'c2c' ? '请填接收人的 user_openid' : '请填群的 group_openid');
+      }
+      const id = store.createNotifyTarget({
+        name: b.name, type, url: qqOfficialUrl(config), events: b.events, config
+      });
+      invalidate();
+      syncGateways({ store });
+      return res.json({ ok: true, id });
+    }
+
     const url = String(b.url || '').trim();
     if (!/^https?:\/\//i.test(url)) return bad(res, '通知地址必须是 http/https');
-    const type = ['wecom', 'feishu', 'dingtalk', 'bark', 'webhook'].includes(b.type) ? b.type : 'webhook';
-    const id = store.createNotifyTarget({ name: b.name, type, url });
+    const config = type === 'qq' ? qqConfig(b.config) : {};
+    if (type === 'qq' && !config.targetId) return bad(res, 'QQ 通知需要填群号或 QQ 号');
+    const id = store.createNotifyTarget({ name: b.name, type, url, events: b.events, config });
+    invalidate();
     res.json({ ok: true, id });
   });
 
   router.patch('/notify-targets/:id', auth, (req, res) => {
-    const ok = store.updateNotifyTarget(req.params.id, req.body || {});
+    const b = req.body || {};
+    const cur = store.listNotifyTargets().find((x) => x.id === req.params.id);
+    if (!cur) return res.status(404).json({ ok: false, error: '通知目标不存在' });
+    const type = NOTIFY_TYPES.includes(b.type) ? b.type : cur.type;
+
+    if (type === 'qq-official') {
+      let prev = {};
+      try { prev = JSON.parse(cur.config || '{}') || {}; } catch { prev = {}; }
+      const merged = qqOfficialConfig(b.config != null ? b.config : prev, prev);
+      if (!merged.appId) return bad(res, '官方 QQ 机器人需要 AppID');
+      if (!merged.appSecretEnc) return bad(res, '官方 QQ 机器人需要 AppSecret');
+      if (!merged.targetId) {
+        return bad(res, merged.targetType === 'c2c' ? '请填接收人的 user_openid' : '请填群的 group_openid');
+      }
+      b.type = 'qq-official';
+      b.config = merged;
+      b.url = qqOfficialUrl(merged);
+    } else {
+      if (b.url != null && !/^https?:\/\//i.test(String(b.url).trim())) {
+        return bad(res, '通知地址必须是 http/https');
+      }
+      if (type === 'qq') {
+        const merged = qqConfig(b.config != null ? b.config : notifyView(cur).config);
+        if (!merged.targetId) return bad(res, 'QQ 通知需要填群号或 QQ 号');
+        b.config = merged;
+        b.type = 'qq';
+      } else if (b.type != null) {
+        // 换成其他类型时清掉 QQ 专用参数
+        b.config = {};
+      }
+    }
+
+    const ok = store.updateNotifyTarget(req.params.id, b);
+    invalidate();
+    syncGateways({ store });
     res.json({ ok });
   });
 
   router.delete('/notify-targets/:id', auth, (req, res) => {
-    res.json({ ok: store.deleteNotifyTarget(req.params.id) });
+    const ok = store.deleteNotifyTarget(req.params.id);
+    invalidate();
+    // 删掉最后一个使用该 AppID 的出口后，网关也一起停掉
+    syncGateways({ store });
+    res.json({ ok });
   });
+
+  /* ---------------- 官方 QQ 机器人：网关状态与已发现的会话 ---------------- */
+
+  router.get('/qq/status', auth, (req, res) => {
+    res.json({ ok: true, gateways: gatewayStatuses() });
+  });
+
+  router.get('/qq/chats', auth, (req, res) => {
+    const appId = String(req.query.appId || '').trim();
+    if (!appId) return bad(res, '缺少 appId');
+    res.json({ ok: true, chats: store.listQQChats(appId) });
+  });
+
+  /** 手动重连：改完 IP 白名单或权限后不想重启服务时用 */
+  router.post('/qq/reconnect', auth, (req, res) => {
+    const gateways = syncGateways({ store });
+    res.json({ ok: true, gateways });
+  });
+
+  /**
+   * 保存前先把网关连起来。
+   * 官方后台不展示群 openid，只能等消息事件，所以必须先连上才能「读」到会话；
+   * 这里建的是临时网关，保存出口后会被 syncGateways 接管。
+   */
+  router.post('/qq/connect', auth, wrap(async (req, res) => {
+    const b = req.body || {};
+    const appId = String(b.appId || '').trim();
+    let appSecret = String(b.appSecret || '').trim();
+    if (!appId) return bad(res, 'AppID 要填');
+    // 编辑已有出口时前端拿不到明文密钥，用库里同 AppID 的密钥兜底
+    if (!appSecret) {
+      for (const t of store.listNotifyTargets()) {
+        if (t.type !== 'qq-official') continue;
+        let cfg = {};
+        try { cfg = JSON.parse(t.config || '{}'); } catch { cfg = {}; }
+        if (String(cfg.appId || '') !== appId) continue;
+        const stored = qqSecret(cfg);
+        if (stored) { appSecret = stored; break; }
+      }
+    }
+    if (!appSecret) return bad(res, 'AppSecret 要填');
+    try {
+      const gw = ensureGateway({ appId, appSecret, sandbox: !!b.sandbox, store });
+      await gw.waitOnline(6000);
+      res.json({
+        ok: gw.online,
+        status: gw.status,
+        error: gw.online ? '' : (gw.error || '还没连上：检查 IP 白名单、AppID / AppSecret')
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err && err.message ? err.message : String(err) });
+    }
+  }));
 
   router.post('/notify-targets/:id/test', auth, wrap(async (req, res) => {
     const t = store.listNotifyTargets().find((x) => x.id === req.params.id);
     if (!t) return res.status(404).json({ ok: false, error: '通知目标不存在' });
-    const r = await alerter.sendOne(t, '[测试] 渠道监控', '**这是一条测试消息**\n如果你看到它，说明通知链路是通的。');
+    // 官方 QQ 要先把网关拉起来，否则第一次测试会因为没过 READY 而失败
+    if (t.type === 'qq-official') syncGateways({ store });
+    const r = await alerter.sendOne(t, '[测试] 渠道监控', '**这是一条测试消息**\n如果你看到它，说明通知链路是通的。', { store });
+    store.markNotifyResult(t.id, r.ok, r.ok ? '' : r.error);
+    invalidate();
     res.json({ ok: r.ok, result: r });
   }));
 
@@ -500,7 +705,11 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
       }
       accepted.push(rec);
     }
-    const result = store.importChannels(accepted, { group: '测速同步' });
+    const result = store.importChannels(accepted, {
+      group: '测速同步',
+      intervalSec: settings.defaultIntervalSec,
+      timeoutMs: settings.probeTimeoutMs
+    });
     invalidate();
     res.json({ ok: true, ...result, blocked, received: records.length });
   });
@@ -517,7 +726,12 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
     if (records.length > 500) return bad(res, '单次最多导入 500 条渠道');
     const settings = store.getSettings();
     const valid = records.filter((r) => validateChannelUrl(r && (r.url || r.baseUrl), settings.allowPrivate).ok);
-    const result = store.importChannels(valid, { group: '导入', enabled: false });
+    const result = store.importChannels(valid, {
+      group: '导入',
+      enabled: false,
+      intervalSec: settings.defaultIntervalSec,
+      timeoutMs: settings.probeTimeoutMs
+    });
     invalidate();
     res.json({ ok: true, ...result, skippedInvalid: records.length - valid.length, enabled: false });
   });
