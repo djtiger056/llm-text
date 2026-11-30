@@ -57,7 +57,7 @@
   .header h1 span { color: var(--info); }
   .header p { color: var(--text-muted); font-size: 0.76rem; margin-top: 3px; }
 
-  .topnav { display: inline-flex; gap: 3px; padding: 3px; border-radius: 20px; background: var(--glass-bg); border: 1px solid var(--glass-border); }
+  .topnav { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; max-width: 72%; gap: 3px; padding: 3px; border-radius: 20px; background: var(--glass-bg); border: 1px solid var(--glass-border); }
   .topnav a {
     padding: 6px 12px; border-radius: 16px; font-size: 0.78rem; color: var(--text-secondary);
     text-decoration: none; transition: all 0.18s ease; white-space: nowrap;
@@ -429,6 +429,7 @@
       <a href="/tools.html">🧰 工具调用</a>
       <a href="/verify.html">🔍 模型验真</a>
       <a href="/concurrency.html">🚦 并发压测</a>
+      <a href="/monitor.html">📡 渠道监控</a>
     </nav>
   </div>
 
