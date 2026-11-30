@@ -4552,7 +4552,7 @@ app.use((err, req, res, next) => {
   return res.status(500).json({ error: '服务端异常：' + (err && err.message ? err.message : String(err)) });
 });
 
-const httpServer = app.listen(PORT, () => {
+const httpServer = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   warmStaticCache().catch(() => { /* 预热失败则回落到磁盘读取 */ });
   rebuildLogIndex()
     .then(() => { if (logIndex.size) console.log(`  📒 已加载历史日志 ${logIndex.size} 份（logs/）`); })
