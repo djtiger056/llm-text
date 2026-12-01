@@ -192,6 +192,11 @@
       if (!btn) return;
       switchTab(btn.dataset.tab);
     });
+    // 空状态里的引导按钮：跳到「评测配置」
+    document.addEventListener('click', (e) => {
+      const jump = e.target.closest('[data-goto-tab]');
+      if (jump) switchTab(jump.dataset.gotoTab);
+    });
   }
 
   function switchTab(name) {
@@ -600,6 +605,27 @@
     $('weightNote').textContent = '权重方案：' + profileLabel +
       ' · ' + (run.config ? run.config.dialoguesPerScenario * run.config.scenarioIds.length : 0) + ' 段/模型' +
       ' · ' + (run.config ? run.config.turns : 0) + ' 轮/段';
+
+    // 结果区顶部摘要条（第 3 批工作台改造）
+    (function fillSummary() {
+      const setEl = (id, val, cls) => {
+        const el = $(id);
+        if (!el) return;
+        el.textContent = val;
+        el.classList.remove('ok', 'warn', 'bad');
+        if (cls) el.classList.add(cls);
+      };
+      const totals = models.map(m => m.total).filter(v => typeof v === 'number');
+      const best = totals.length ? Math.max.apply(null, totals) : null;
+      const avgCov = models.length ? models.reduce((a, m) => a + (m.coverage || 0), 0) / models.length : 0;
+      const failSum = models.reduce((a, m) => a + (m.errors || 0), 0);
+      const dialogSum = models.reduce((a, m) => a + (m.dialogues || 0), 0);
+      setEl('sumModels', String(models.length));
+      setEl('sumBest', best == null ? '—' : num(best), 'ok');
+      setEl('sumCoverage', models.length ? Math.round(avgCov * 100) + '%' : '—');
+      setEl('sumDialogues', String(dialogSum));
+      setEl('sumFail', String(failSum), failSum ? 'bad' : 'ok');
+    })();
 
     $('modelCards').innerHTML = models.map(m => {
       const g = gradeOf(m.total);

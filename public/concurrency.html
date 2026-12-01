@@ -5,607 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>LLM Speed Test - 并发压测</title>
   <link rel="icon" href="data:,">
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-
-    :root {
-      --bg-primary: #0a0e1a;
-      --bg-secondary: #111827;
-      --glass-bg: rgba(255, 255, 255, 0.04);
-      --glass-border: rgba(255, 255, 255, 0.08);
-      --glass-hover: rgba(255, 255, 255, 0.07);
-      --accent: #6366f1;
-      --accent-glow: rgba(99, 102, 241, 0.3);
-      --accent-light: #818cf8;
-      --success: #34d399;
-      --warning: #fbbf24;
-      --danger: #f87171;
-      --text-primary: #f1f5f9;
-      --text-secondary: #94a3b8;
-      --text-muted: #64748b;
-      --radius: 16px;
-      --radius-sm: 10px;
-      --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace;
-    }
-
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-      background: var(--bg-primary);
-      color: var(--text-primary);
-      min-height: 100vh;
-    }
-
-    .bg-effects { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
-    .bg-effects::before {
-      content: '';
-      position: absolute;
-      top: -30%; left: -10%;
-      width: 600px; height: 600px;
-      background: radial-gradient(circle, rgba(99, 102, 241, 0.12) 0%, transparent 70%);
-    }
-    .bg-effects::after {
-      content: '';
-      position: absolute;
-      bottom: -20%; right: -10%;
-      width: 500px; height: 500px;
-      background: radial-gradient(circle, rgba(52, 211, 153, 0.08) 0%, transparent 70%);
-    }
-
-    .conn-banner {
-      position: fixed; top: 0; left: 0; right: 0; z-index: 100;
-      padding: 10px 20px;
-      background: rgba(251, 191, 36, 0.12);
-      border-bottom: 1px solid rgba(251, 191, 36, 0.35);
-      color: var(--warning);
-      font-size: 13px;
-      text-align: center;
-      backdrop-filter: blur(10px);
-    }
-    .conn-banner code {
-      font-family: var(--font-mono);
-      background: rgba(0, 0, 0, 0.3);
-      padding: 1px 6px;
-      border-radius: 4px;
-    }
-    .conn-banner b { color: var(--text-primary); }
-
-    .container {
-      position: relative;
-      z-index: 1;
-      max-width: 1440px;
-      margin: 0 auto;
-      padding: 14px 18px 48px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    /* ---------- 顶栏 ---------- */
-    .topbar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
-    .header h1 { font-size: 1.32rem; font-weight: 700; letter-spacing: -0.01em; }
-    .header p { font-size: 0.76rem; color: var(--text-secondary); margin-top: 3px; }
-
-    .topnav {
-      display: inline-flex;
-      gap: 4px;
-      padding: 4px;
-      border-radius: 13px;
-      background: var(--glass-bg);
-      border: 1px solid var(--glass-border);
-      margin-left: auto;
-      flex-shrink: 0;
-      flex-wrap: wrap;
-    }
-    .topnav a {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 7px 11px;
-      border-radius: 9px;
-      color: var(--text-secondary);
-      font-size: 0.78rem;
-      text-decoration: none;
-      transition: all 0.2s ease;
-      white-space: nowrap;
-    }
-    .topnav a:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.05); }
-    .topnav a.active {
-      color: #fff;
-      background: linear-gradient(135deg, var(--accent), #8b5cf6);
-      box-shadow: 0 4px 14px var(--accent-glow);
-    }
-
-    /* 压测进行中锁定参数区：改参数对本轮无效，容易误以为生效 */
-    body.testing #channelBarSlot,
-    body.testing .ctrl-row,
-    body.testing #thinkingSlot { opacity: 0.55; pointer-events: none; }
-
-    /* ---------- 通用卡片 ---------- */
-    .glass-card {
-      background: var(--glass-bg);
-      border: 1px solid var(--glass-border);
-      border-radius: var(--radius);
-      padding: 12px 14px;
-      backdrop-filter: blur(20px);
-      -webkit-backdrop-filter: blur(20px);
-      transition: background 0.25s ease, border-color 0.25s ease;
-    }
-    .glass-card:hover { background: var(--glass-hover); border-color: rgba(255, 255, 255, 0.12); }
-
-    .sec-title { font-size: 0.85rem; font-weight: 600; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
-    .sec-title .sec-hint { font-size: 0.7rem; color: var(--text-muted); font-weight: 400; }
-
-    /* ---------- 配置区 ---------- */
-    .config-card { display: flex; flex-direction: column; gap: 9px; }
-
-    .ctrl-row { display: flex; flex-wrap: wrap; gap: 8px; }
-    .form-group { display: flex; flex-direction: column; gap: 3px; min-width: 96px; flex: 1 1 118px; }
-    .form-group.grow-2 { flex: 2 1 220px; }
-    .form-group.grow-3 { flex: 3 1 300px; }
-    .form-group label {
-      font-size: 0.71rem;
-      color: var(--text-secondary);
-      font-weight: 500;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .lab-tip { font-size: 0.66rem; color: var(--text-muted); font-weight: 400; margin-left: 4px; }
-    .form-group input, .form-group select {
-      width: 100%;
-      padding: 7px 10px;
-      border-radius: 9px;
-      border: 1px solid var(--glass-border);
-      background: rgba(0, 0, 0, 0.3);
-      color: var(--text-primary);
-      font-size: 0.82rem;
-      font-family: var(--font-mono);
-      outline: none;
-      transition: all 0.2s ease;
-    }
-    .form-group select { font-family: inherit; }
-    .form-group select option { background: #111827; }
-    .form-group input:focus, .form-group select:focus {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-glow);
-    }
-    .form-group input::placeholder { color: var(--text-muted); }
-
-    .input-affix {
-      display: flex; align-items: stretch; min-width: 0;
-      border: 1px solid var(--glass-border);
-      border-radius: 9px;
-      background: rgba(0, 0, 0, 0.3);
-      transition: all 0.2s ease;
-      overflow: hidden;
-    }
-    .input-affix:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
-    .input-affix input, .input-affix input:focus {
-      flex: 1 1 auto; width: auto; min-width: 0;
-      border: none; border-radius: 0; background: transparent; box-shadow: none;
-    }
-    .affix-btn {
-      flex-shrink: 0;
-      display: inline-flex; align-items: center;
-      padding: 0 10px;
-      border: none; border-left: 1px solid rgba(255, 255, 255, 0.07);
-      background: transparent; color: var(--text-muted);
-      cursor: pointer; font-size: 0.8rem;
-      transition: all 0.18s ease;
-    }
-    .affix-btn:hover { color: var(--text-primary); background: rgba(255, 255, 255, 0.05); }
-
-    .check-field {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      height: 33px;
-      align-self: flex-end;
-      padding: 0 11px;
-      border-radius: 9px;
-      border: 1px solid var(--glass-border);
-      background: rgba(0, 0, 0, 0.22);
-      color: var(--text-secondary);
-      font-size: 0.76rem;
-      cursor: pointer;
-      user-select: none;
-      white-space: nowrap;
-      transition: all 0.18s ease;
-      flex: 0 0 auto;
-    }
-    .check-field:hover { border-color: rgba(99, 102, 241, 0.5); color: var(--text-primary); }
-    .check-field input { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
-
-    /* 定压 / 阶梯 参数互斥显示 */
-    .config-card[data-mode="steady"] .only-ramp { display: none; }
-    .config-card[data-mode="ramp"] .only-steady { display: none; }
-    .mode-group { display: flex; gap: 8px; flex: 0 1 auto; }
-    .mode-group.hidden { display: none; }
-
-    /* ---------- 按钮 ---------- */
-    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .btn {
-      padding: 9px 18px;
-      border-radius: var(--radius-sm);
-      border: none;
-      font-size: 0.83rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.25s ease;
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-family: inherit;
-    }
-    .btn-primary {
-      background: linear-gradient(135deg, #6366f1, #4f46e5);
-      color: #fff;
-      box-shadow: 0 4px 20px var(--accent-glow);
-    }
-    .btn-primary:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 6px 28px rgba(99, 102, 241, 0.45); }
-    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
-    .btn-secondary {
-      background: var(--glass-bg);
-      color: var(--text-secondary);
-      border: 1px solid var(--glass-border);
-      font-weight: 500;
-    }
-    .btn-secondary:hover:not(:disabled) { background: var(--glass-hover); color: var(--text-primary); }
-    .btn-secondary:disabled { opacity: 0.4; cursor: not-allowed; }
-    .btn-stop {
-      background: linear-gradient(135deg, #ef4444, #dc2626);
-      color: #fff;
-      box-shadow: 0 4px 20px rgba(239, 68, 68, 0.3);
-    }
-    .btn-stop:hover:not(:disabled) { box-shadow: 0 6px 26px rgba(239, 68, 68, 0.45); }
-    .btn-stop:disabled { opacity: 0.4; cursor: not-allowed; box-shadow: none; }
-
-    .run-status {
-      display: none;
-      align-items: center;
-      gap: 7px;
-      font-size: 0.76rem;
-      color: var(--accent-light);
-      font-family: var(--font-mono);
-      white-space: nowrap;
-      max-width: 46%;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    body.testing .run-status { display: inline-flex; }
-    .run-status::before {
-      content: '';
-      width: 7px; height: 7px; border-radius: 50%;
-      background: var(--accent-light);
-      animation: pulse 1.4s infinite;
-    }
-    @keyframes pulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.35; transform: scale(0.8); }
-    }
-    .run-status.done::before { animation: none; background: var(--success); }
-    .run-status.err::before { animation: none; background: var(--danger); }
-    .cost-hint {
-      margin-left: auto;
-      font-size: 0.71rem;
-      color: var(--text-muted);
-      font-family: var(--font-mono);
-      white-space: nowrap;
-    }
-    .cost-hint b { color: var(--text-secondary); font-weight: 500; }
-
-    /* ---------- 结论 ---------- */
-    .verdict {
-      display: flex;
-      gap: 12px;
-      align-items: flex-start;
-      padding: 12px 16px;
-      border-radius: 14px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass-bg);
-    }
-    /* .verdict 自带 display:flex，会盖掉 hidden 属性的 UA 样式，这里显式补回 */
-    .verdict[hidden] { display: none; }
-
-    .verdict-mark {
-      flex-shrink: 0;
-      width: 4px;
-      align-self: stretch;
-      border-radius: 4px;
-      background: var(--text-muted);
-    }
-    .verdict-title { font-size: 0.95rem; font-weight: 600; }
-    .verdict-detail { font-size: 0.78rem; color: var(--text-secondary); line-height: 1.65; margin-top: 3px; }
-    .verdict[data-level="good"] { border-color: rgba(52, 211, 153, 0.3); background: rgba(52, 211, 153, 0.07); }
-    .verdict[data-level="good"] .verdict-mark { background: var(--success); }
-    .verdict[data-level="good"] .verdict-title { color: var(--success); }
-    .verdict[data-level="ok"] { border-color: rgba(99, 102, 241, 0.32); background: rgba(99, 102, 241, 0.08); }
-    .verdict[data-level="ok"] .verdict-mark { background: var(--accent-light); }
-    .verdict[data-level="ok"] .verdict-title { color: var(--accent-light); }
-    .verdict[data-level="warn"] { border-color: rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.07); }
-    .verdict[data-level="warn"] .verdict-mark { background: var(--warning); }
-    .verdict[data-level="warn"] .verdict-title { color: var(--warning); }
-    .verdict[data-level="bad"] { border-color: rgba(248, 113, 113, 0.32); background: rgba(248, 113, 113, 0.07); }
-    .verdict[data-level="bad"] .verdict-mark { background: var(--danger); }
-    .verdict[data-level="bad"] .verdict-title { color: var(--danger); }
-
-    /* ---------- KPI ---------- */
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(8, minmax(0, 1fr));
-      gap: 8px;
-    }
-    .kpi {
-      background: var(--glass-bg);
-      border: 1px solid var(--glass-border);
-      border-radius: 12px;
-      padding: 9px 12px;
-      min-width: 0;
-    }
-    .kpi-label { font-size: 0.69rem; color: var(--text-muted); letter-spacing: 0.02em; white-space: nowrap; }
-    .kpi-value {
-      font-family: var(--font-mono);
-      font-size: 1.1rem;
-      font-weight: 600;
-      margin-top: 3px;
-      letter-spacing: -0.02em;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .kpi-value small { font-size: 0.66rem; color: var(--text-muted); font-weight: 400; margin-left: 3px; }
-    .kpi-value.good { color: var(--success); }
-    .kpi-value.warn { color: var(--warning); }
-    .kpi-value.bad { color: var(--danger); }
-    .kpi-value.muted { color: var(--text-muted); }
-    .kpi-foot {
-      font-size: 0.66rem;
-      color: var(--text-muted);
-      margin-top: 2px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-family: var(--font-mono);
-    }
-
-    /* ---------- 图表 ---------- */
-    .chart-card { padding: 12px 14px 10px; }
-    .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
-    .card-head h2 { font-size: 0.85rem; font-weight: 600; }
-    .chart-hint { font-size: 0.7rem; color: var(--text-muted); }
-    .legend { margin-left: auto; display: flex; gap: 14px; font-size: 0.7rem; color: var(--text-muted); }
-    .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
-    .legend .dot-ok { background: var(--success); }
-    .legend .dot-fail { background: var(--danger); }
-    .chart-wrap { position: relative; }
-    #latencyChart { display: block; width: 100%; height: 288px; }
-    .chart-empty {
-      position: absolute;
-      inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 0.78rem;
-      color: var(--text-muted);
-      pointer-events: none;
-    }
-
-    /* ---------- 表格 ---------- */
-    .table-wrap { overflow: auto; max-height: 320px; border-radius: 10px; }
-    .data-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.75rem;
-      font-family: var(--font-mono);
-    }
-    .data-table th {
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      background: #111827;
-      color: var(--text-muted);
-      font-weight: 500;
-      text-align: left;
-      padding: 7px 9px;
-      border-bottom: 1px solid var(--glass-border);
-      font-family: inherit;
-      font-size: 0.69rem;
-      white-space: nowrap;
-    }
-    .data-table td {
-      padding: 5px 9px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-      color: var(--text-secondary);
-      white-space: nowrap;
-    }
-    .data-table tr:hover td { background: rgba(255, 255, 255, 0.03); }
-    .data-table .num { text-align: right; }
-    .data-table .err-cell {
-      max-width: 420px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      color: var(--text-muted);
-    }
-    .pill {
-      display: inline-block;
-      padding: 1px 7px;
-      border-radius: 99px;
-      font-size: 0.68rem;
-      line-height: 1.5;
-    }
-    .pill.ok { background: rgba(52, 211, 153, 0.14); color: var(--success); }
-    .pill.err { background: rgba(248, 113, 113, 0.14); color: var(--danger); }
-    .pill.warn { background: rgba(251, 191, 36, 0.14); color: var(--warning); }
-    .pill.muted { background: rgba(148, 163, 184, 0.12); color: var(--text-muted); }
-
-    .empty-note { font-size: 0.76rem; color: var(--text-muted); padding: 8px 0; }
-
-    /* ---------- 错误分布 ---------- */
-    .err-row {
-      display: grid;
-      grid-template-columns: 170px 54px minmax(0, 1fr);
-      gap: 10px;
-      align-items: center;
-      padding: 7px 0;
-      border-bottom: 1px dashed rgba(255, 255, 255, 0.06);
-    }
-    .err-row:last-child { border-bottom: none; }
-    .err-kind { font-size: 0.77rem; color: var(--text-primary); }
-    .err-count { font-family: var(--font-mono); font-size: 0.78rem; color: var(--danger); text-align: right; }
-    .err-detail { min-width: 0; }
-    .err-bar { height: 5px; border-radius: 3px; background: rgba(248, 113, 113, 0.32); margin-bottom: 4px; }
-    .err-sample {
-      font-family: var(--font-mono);
-      font-size: 0.68rem;
-      color: var(--text-muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    /* ---------- 共享组件（shared.js 注入） ---------- */
-    .sc-label { display: block; font-size: 0.74rem; color: var(--text-secondary); font-weight: 500; margin-bottom: 4px; letter-spacing: 0.02em; }
-    .sc-select, .sc-input {
-      width: 100%;
-      padding: 7px 10px;
-      border-radius: var(--radius-sm);
-      border: 1px solid var(--glass-border);
-      background: rgba(0, 0, 0, 0.3);
-      color: var(--text-primary);
-      font-size: 0.82rem;
-      font-family: inherit;
-      outline: none;
-      transition: border-color 0.2s, box-shadow 0.2s;
-    }
-    .sc-select:focus, .sc-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
-    .sc-select option { background: #111827; }
-    .sc-btn {
-      padding: 7px 12px;
-      border-radius: 9px;
-      border: 1px solid var(--glass-border);
-      background: rgba(255, 255, 255, 0.05);
-      color: var(--text-secondary);
-      font-size: 0.78rem;
-      font-weight: 500;
-      font-family: inherit;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: all 0.2s ease;
-    }
-    .sc-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--text-primary); background: rgba(99, 102, 241, 0.12); }
-    .sc-btn:disabled { opacity: 0.38; cursor: not-allowed; }
-    .sc-btn.accent { border-color: rgba(99, 102, 241, 0.45); color: var(--accent-light); background: rgba(99, 102, 241, 0.12); }
-    .sc-hint { margin: 6px 0 0; font-size: 0.72rem; line-height: 1.65; color: var(--text-muted); }
-
-    .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 0.78rem; color: var(--text-secondary); cursor: pointer; user-select: none; }
-    .switch input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
-
-    .think-grid { display: grid; grid-template-columns: 110px minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
-    #thinkingSlot .sc-field-block { display: flex; flex-direction: column; gap: 6px; }
-    #thinkingSlot .sc-label { margin-bottom: 0; }
-    #thinkingSlot .sc-code {
-      font-family: var(--font-mono);
-      font-size: 0.71rem;
-      color: var(--text-muted);
-      background: rgba(0, 0, 0, 0.28);
-      border: 1px dashed var(--glass-border);
-      border-radius: 8px;
-      padding: 6px 9px;
-    }
-    #thinkingSlot .sc-code.active { color: var(--accent-light); border-color: rgba(99, 102, 241, 0.35); }
-    #thinkingSlot .sc-hint { margin: 0; }
-
-    .chan-bar { display: flex; flex-direction: column; gap: 8px; }
-    .chan-head { display: flex; align-items: center; gap: 8px; }
-    .chan-head .sc-label { margin: 0; }
-    .chan-head .sc-btn { margin-left: auto; }
-    .chan-row.chan-edit { display: flex; gap: 8px; }
-    .chan-row.chan-edit .sc-input { flex: 1 1 auto; }
-    .chan-bubbles {
-      display: flex; flex-wrap: wrap; align-content: flex-start;
-      gap: 6px; min-width: 0; max-height: 66px;
-      overflow-x: hidden; overflow-y: auto;
-      padding: 2px 6px 2px 0;
-      user-select: none;
-      -webkit-user-select: none;
-    }
-    .chan-empty { font-size: 0.74rem; color: var(--text-muted); padding: 7px 0; white-space: nowrap; }
-    .chan-bubble {
-      display: inline-flex; align-items: center; gap: 7px;
-      height: 28px; max-width: 280px;
-      padding: 5px 8px 5px 12px;
-      border-radius: 20px;
-      border: 1px solid var(--glass-border);
-      background: var(--glass-bg);
-      color: var(--text-secondary);
-      font-size: 0.78rem;
-      font-family: inherit;
-      cursor: pointer;
-      transition: all 0.18s ease;
-      position: relative;
-    }
-    .chan-bubble:hover { border-color: var(--accent); color: var(--text-primary); background: rgba(99, 102, 241, 0.12); }
-    .chan-bubble.active { border-color: var(--accent); color: #fff; background: rgba(99, 102, 241, 0.2); box-shadow: 0 0 0 1px var(--accent-glow); }
-    .chan-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
-    .chan-model {
-      font-size: 0.68rem; color: var(--text-muted);
-      padding: 1px 6px; border-radius: 8px;
-      background: rgba(255, 255, 255, 0.06);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100px;
-    }
-    .chan-del {
-      display: inline-flex; align-items: center; justify-content: center;
-      width: 17px; height: 17px; border-radius: 50%;
-      font-size: 13px; line-height: 1;
-      color: var(--text-muted);
-      transition: all 0.18s ease;
-      flex-shrink: 0;
-    }
-    .chan-del:hover { background: rgba(248, 113, 113, 0.22); color: var(--danger); }
-
-    .save-row {
-      display: none; position: fixed; right: 20px; bottom: 20px; z-index: 400;
-      flex-wrap: wrap; gap: 8px; align-items: center;
-      padding: 12px 14px;
-      background: rgba(17, 24, 39, 0.97);
-      border: 1px solid rgba(99, 102, 241, 0.4);
-      border-radius: 12px;
-      box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
-      max-width: min(480px, 92vw);
-    }
-    .save-row .sc-input { flex: 1 1 200px; width: auto; }
-    .save-row .sc-hint { flex-basis: 100%; margin: 0; font-size: 0.7rem; }
-
-    .sc-toast {
-      position: fixed; left: 50%; bottom: 34px;
-      transform: translateX(-50%) translateY(14px);
-      opacity: 0;
-      padding: 10px 20px;
-      border-radius: 11px;
-      background: rgba(17, 24, 39, 0.96);
-      border: 1px solid var(--glass-border);
-      color: var(--text-primary);
-      font-size: 0.85rem;
-      z-index: 9999;
-      pointer-events: none;
-      transition: all 0.2s ease;
-    }
-    .sc-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
-    .sc-toast.ok { border-color: rgba(52, 211, 153, 0.45); }
-    .sc-toast.err { border-color: rgba(248, 113, 113, 0.45); }
-
-    @media (max-width: 1180px) {
-      .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-      .think-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-    @media (max-width: 720px) {
-      .topnav { margin-left: 0; }
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .think-grid { grid-template-columns: 1fr; }
-      .cost-hint { margin-left: 0; flex-basis: 100%; }
-      .err-row { grid-template-columns: 120px 44px minmax(0, 1fr); }
-    }
-  </style>
+  <link rel="stylesheet" href="/pages/concurrency.css" data-ui-style="page-concurrency">
+  <link rel="stylesheet" href="/ui/workbench.css" data-ui-style="workbench.css">
 </head>
 <body>
   <div class="conn-banner" id="connBanner" style="display:none">
@@ -615,240 +16,232 @@
   <div class="bg-effects"></div>
 
   <div class="container">
-    <div class="topbar">
-      <div class="header">
-        <h1>并发压测</h1>
-        <p>简单请求压并发 · 看上游能接住多少</p>
-      </div>
-      <nav class="topnav">
-        <a href="/">⚡ 速度测试</a>
-        <a href="/chat.html">💬 聊天测试</a>
-        <a href="/tts.html">🎙 语音合成</a>
-        <a href="/pipeline.html">🔗 链路联调</a>
-        <a href="/voice.html">🎧 语音对话</a>
-        <a href="/tools.html">🧰 工具调用</a>
-        <a href="/verify.html">🔍 模型验真</a>
-        <a href="/concurrency.html" class="active">🚦 并发压测</a>
-        <a href="/monitor.html">📡 渠道监控</a>
-      </nav>
-    </div>
+    <div class="ui-wb ui-wb-split">
+      <!-- ==================== 左侧：配置 ==================== -->
+      <aside class="ui-wb-side">
+        <div class="glass-card config-card" id="configCard" data-mode="steady">
+          <div class="ui-wb-title">压测配置</div>
+          <div id="channelBarSlot"></div>
 
-    <!-- ==================== 配置 ==================== -->
-    <div class="glass-card config-card" id="configCard" data-mode="steady">
-      <div id="channelBarSlot"></div>
+          <div class="ctrl-row">
+            <div class="form-group grow-3">
+              <label>API 地址<span class="lab-tip">OpenAI 兼容端点</span></label>
+              <input type="text" id="apiUrl" placeholder="https://你的中转站/v1" spellcheck="false" autocomplete="off">
+            </div>
+            <div class="form-group grow-2">
+              <label>API Key</label>
+              <div class="input-affix">
+                <input type="password" id="apiKey" placeholder="sk-..." spellcheck="false" autocomplete="off">
+                <button type="button" class="affix-btn" id="keyToggle" title="显示 / 隐藏 Key">👁</button>
+              </div>
+            </div>
+            <div class="form-group">
+              <label>模型名称</label>
+              <input type="text" id="modelName" placeholder="deepseek-chat" spellcheck="false" autocomplete="off">
+            </div>
+          </div>
 
-      <div class="ctrl-row">
-        <div class="form-group grow-3">
-          <label>API 地址<span class="lab-tip">OpenAI 兼容端点</span></label>
-          <input type="text" id="apiUrl" placeholder="https://你的中转站/v1" spellcheck="false" autocomplete="off">
-        </div>
-        <div class="form-group grow-2">
-          <label>API Key</label>
-          <div class="input-affix">
-            <input type="password" id="apiKey" placeholder="sk-..." spellcheck="false" autocomplete="off">
-            <button type="button" class="affix-btn" id="keyToggle" title="显示 / 隐藏 Key">👁</button>
+          <div class="ctrl-row">
+            <div class="form-group">
+              <label>压测模式</label>
+              <select id="mode">
+                <option value="steady">定压（固定并发）</option>
+                <option value="ramp">阶梯（逐档加压）</option>
+              </select>
+            </div>
+
+            <div class="mode-group only-steady">
+              <div class="form-group">
+                <label>并发数</label>
+                <input type="number" id="concurrency" value="8" min="1" max="64" step="1">
+              </div>
+              <div class="form-group">
+                <label>总请求数</label>
+                <input type="number" id="total" value="24" min="1" max="500" step="1">
+              </div>
+            </div>
+
+            <div class="mode-group only-ramp">
+              <div class="form-group">
+                <label>起始并发</label>
+                <input type="number" id="startConcurrency" value="1" min="1" max="64" step="1">
+              </div>
+              <div class="form-group">
+                <label>最大并发</label>
+                <input type="number" id="maxConcurrency" value="16" min="1" max="64" step="1">
+              </div>
+              <div class="form-group">
+                <label>每档请求</label>
+                <input type="number" id="perStage" value="8" min="1" max="100" step="1">
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>超时<span class="lab-tip">秒</span></label>
+              <input type="number" id="timeoutSec" value="60" min="3" max="120" step="1">
+            </div>
+            <div class="form-group">
+              <label>Max Tokens</label>
+              <input type="number" id="maxTokens" value="64" min="1" max="8192" step="1">
+            </div>
+            <div class="form-group">
+              <label>Temperature</label>
+              <input type="number" id="temperature" value="0.7" min="0" max="2" step="0.1">
+            </div>
+          </div>
+
+          <div class="ctrl-row">
+            <div class="form-group grow-3">
+              <label>测试 Prompt<span class="lab-tip">留空用默认「只回复 OK」</span></label>
+              <input type="text" id="testPrompt" placeholder="留空则用默认：只回复 OK 两个字，不要解释。" spellcheck="false">
+            </div>
+            <label class="check-field" title="流式能额外采到首包延迟（TTFT），但请求开销略高">
+              <input type="checkbox" id="stream"> 流式（采 TTFT）
+            </label>
+            <label class="check-field" title="每个请求拼一个随机后缀，避开上游对相同 prompt 的缓存">
+              <input type="checkbox" id="uniquePrompt" checked> 避开缓存
+            </label>
+          </div>
+
+          <div id="thinkingSlot"></div>
+
+          <div class="btn-row">
+            <button class="btn btn-primary" id="startBtn">▶ 开始压测</button>
+            <button class="btn btn-stop" id="stopBtn" disabled>■ 停止</button>
+            <button class="btn btn-secondary" id="exportBtn" disabled>导出报告</button>
+            <span class="run-status" id="liveStatus"></span>
+            <span class="cost-hint" id="costHint"></span>
           </div>
         </div>
-        <div class="form-group">
-          <label>模型名称</label>
-          <input type="text" id="modelName" placeholder="deepseek-chat" spellcheck="false" autocomplete="off">
-        </div>
-      </div>
+      </aside>
 
-      <div class="ctrl-row">
-        <div class="form-group">
-          <label>压测模式</label>
-          <select id="mode">
-            <option value="steady">定压（固定并发）</option>
-            <option value="ramp">阶梯（逐档加压）</option>
-          </select>
-        </div>
-
-        <div class="mode-group only-steady">
-          <div class="form-group">
-            <label>并发数</label>
-            <input type="number" id="concurrency" value="8" min="1" max="64" step="1">
-          </div>
-          <div class="form-group">
-            <label>总请求数</label>
-            <input type="number" id="total" value="24" min="1" max="500" step="1">
+      <!-- ==================== 右侧：结果 ==================== -->
+      <main class="ui-wb-main">
+        <!-- 结论 -->
+        <div class="verdict" id="verdict" data-level="muted" hidden>
+          <div class="verdict-mark"></div>
+          <div>
+            <div class="verdict-title" id="verdictTitle"></div>
+            <div class="verdict-detail" id="verdictDetail"></div>
           </div>
         </div>
 
-        <div class="mode-group only-ramp">
-          <div class="form-group">
-            <label>起始并发</label>
-            <input type="number" id="startConcurrency" value="1" min="1" max="64" step="1">
+        <!-- KPI：实时进度 + 延迟分布 -->
+        <div class="kpi-grid" id="kpiGrid">
+          <div class="kpi">
+            <div class="kpi-label">完成 / 总数</div>
+            <div class="kpi-value" id="kpiProgress">0 <small>/ 0</small></div>
+            <div class="kpi-foot" id="kpiProgressFoot">待开始</div>
           </div>
-          <div class="form-group">
-            <label>最大并发</label>
-            <input type="number" id="maxConcurrency" value="16" min="1" max="64" step="1">
+          <div class="kpi">
+            <div class="kpi-label">成功率</div>
+            <div class="kpi-value muted" id="kpiRate">—</div>
+            <div class="kpi-foot" id="kpiRateFoot">成功 0 · 失败 0</div>
           </div>
-          <div class="form-group">
-            <label>每档请求</label>
-            <input type="number" id="perStage" value="8" min="1" max="100" step="1">
+          <div class="kpi">
+            <div class="kpi-label">QPS</div>
+            <div class="kpi-value muted" id="kpiQps">—</div>
+            <div class="kpi-foot" id="kpiQpsFoot">墙钟 0s</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">P50 延迟</div>
+            <div class="kpi-value muted" id="kpiP50">—</div>
+            <div class="kpi-foot">成功请求</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">P95 延迟</div>
+            <div class="kpi-value muted" id="kpiP95">—</div>
+            <div class="kpi-foot">成功请求</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">P99 延迟</div>
+            <div class="kpi-value muted" id="kpiP99">—</div>
+            <div class="kpi-foot">成功请求</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">平均延迟</div>
+            <div class="kpi-value muted" id="kpiAvg">—</div>
+            <div class="kpi-foot" id="kpiAvgFoot">最快 — · 最慢 —</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">首包 TTFT</div>
+            <div class="kpi-value muted" id="kpiTtft">—</div>
+            <div class="kpi-foot" id="kpiTtftFoot">仅流式采集</div>
           </div>
         </div>
 
-        <div class="form-group">
-          <label>超时<span class="lab-tip">秒</span></label>
-          <input type="number" id="timeoutSec" value="60" min="3" max="120" step="1">
+        <!-- 图表 -->
+        <div class="glass-card chart-card">
+          <div class="card-head">
+            <h2>延迟时间线</h2>
+            <span class="chart-hint" id="chartHint">X = 完成时刻 · Y = 请求延迟</span>
+            <div class="legend">
+              <span><i class="dot-ok"></i>成功</span>
+              <span><i class="dot-fail"></i>失败</span>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="latencyChart"></canvas>
+            <div class="chart-empty" id="chartEmpty">开始压测后，每个请求的延迟会落在图上</div>
+          </div>
         </div>
-        <div class="form-group">
-          <label>Max Tokens</label>
-          <input type="number" id="maxTokens" value="64" min="1" max="8192" step="1">
+
+        <!-- 阶梯结果 -->
+        <div class="glass-card" id="stageCard" hidden>
+          <div class="sec-title">阶梯结果<span class="sec-hint">每档单独统计，看从哪一档开始掉</span></div>
+          <div class="table-wrap" style="max-height:260px">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>档位</th>
+                  <th class="num">并发</th>
+                  <th class="num">完成</th>
+                  <th class="num">成功</th>
+                  <th class="num">成功率</th>
+                  <th class="num">P50</th>
+                  <th class="num">P95</th>
+                  <th class="num">QPS</th>
+                  <th>主要错误</th>
+                </tr>
+              </thead>
+              <tbody id="stageBody"></tbody>
+            </table>
+          </div>
         </div>
-        <div class="form-group">
-          <label>Temperature</label>
-          <input type="number" id="temperature" value="0.7" min="0" max="2" step="0.1">
+
+        <!-- 失败原因（失败样本） -->
+        <div class="glass-card" id="errorCard" hidden>
+          <div class="sec-title">失败原因<span class="sec-hint" id="errorHint"></span></div>
+          <div id="errorList"></div>
         </div>
-      </div>
 
-      <div class="ctrl-row">
-        <div class="form-group grow-3">
-          <label>测试 Prompt<span class="lab-tip">留空用默认「只回复 OK」</span></label>
-          <input type="text" id="testPrompt" placeholder="留空则用默认：只回复 OK 两个字，不要解释。" spellcheck="false">
+        <!-- 请求明细 -->
+        <div class="glass-card" id="detailCard" hidden>
+          <div class="sec-title">请求明细<span class="sec-hint" id="detailMeta"></span></div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="num">#</th>
+                  <th class="num">并发</th>
+                  <th>状态</th>
+                  <th class="num">延迟</th>
+                  <th class="num">TTFT</th>
+                  <th class="num">完成于</th>
+                  <th>错误</th>
+                </tr>
+              </thead>
+              <tbody id="detailBody"></tbody>
+            </table>
+          </div>
         </div>
-        <label class="check-field" title="流式能额外采到首包延迟（TTFT），但请求开销略高">
-          <input type="checkbox" id="stream"> 流式（采 TTFT）
-        </label>
-        <label class="check-field" title="每个请求拼一个随机后缀，避开上游对相同 prompt 的缓存">
-          <input type="checkbox" id="uniquePrompt" checked> 避开缓存
-        </label>
-      </div>
-
-      <div id="thinkingSlot"></div>
-
-      <div class="btn-row">
-        <button class="btn btn-primary" id="startBtn">▶ 开始压测</button>
-        <button class="btn btn-stop" id="stopBtn" disabled>■ 停止</button>
-        <button class="btn btn-secondary" id="exportBtn" disabled>导出报告</button>
-        <span class="run-status" id="liveStatus"></span>
-        <span class="cost-hint" id="costHint"></span>
-      </div>
-    </div>
-
-    <!-- ==================== 结论 ==================== -->
-    <div class="verdict" id="verdict" data-level="muted" hidden>
-      <div class="verdict-mark"></div>
-      <div>
-        <div class="verdict-title" id="verdictTitle"></div>
-        <div class="verdict-detail" id="verdictDetail"></div>
-      </div>
-    </div>
-
-    <!-- ==================== KPI ==================== -->
-    <div class="kpi-grid" id="kpiGrid">
-      <div class="kpi">
-        <div class="kpi-label">完成 / 总数</div>
-        <div class="kpi-value" id="kpiProgress">0 <small>/ 0</small></div>
-        <div class="kpi-foot" id="kpiProgressFoot">待开始</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">成功率</div>
-        <div class="kpi-value muted" id="kpiRate">—</div>
-        <div class="kpi-foot" id="kpiRateFoot">成功 0 · 失败 0</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">QPS</div>
-        <div class="kpi-value muted" id="kpiQps">—</div>
-        <div class="kpi-foot" id="kpiQpsFoot">墙钟 0s</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">P50 延迟</div>
-        <div class="kpi-value muted" id="kpiP50">—</div>
-        <div class="kpi-foot">成功请求</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">P95 延迟</div>
-        <div class="kpi-value muted" id="kpiP95">—</div>
-        <div class="kpi-foot">成功请求</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">P99 延迟</div>
-        <div class="kpi-value muted" id="kpiP99">—</div>
-        <div class="kpi-foot">成功请求</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">平均延迟</div>
-        <div class="kpi-value muted" id="kpiAvg">—</div>
-        <div class="kpi-foot" id="kpiAvgFoot">最快 — · 最慢 —</div>
-      </div>
-      <div class="kpi">
-        <div class="kpi-label">首包 TTFT</div>
-        <div class="kpi-value muted" id="kpiTtft">—</div>
-        <div class="kpi-foot" id="kpiTtftFoot">仅流式采集</div>
-      </div>
-    </div>
-
-    <!-- ==================== 图表 ==================== -->
-    <div class="glass-card chart-card">
-      <div class="card-head">
-        <h2>延迟时间线</h2>
-        <span class="chart-hint" id="chartHint">X = 完成时刻 · Y = 请求延迟</span>
-        <div class="legend">
-          <span><i class="dot-ok"></i>成功</span>
-          <span><i class="dot-fail"></i>失败</span>
-        </div>
-      </div>
-      <div class="chart-wrap">
-        <canvas id="latencyChart"></canvas>
-        <div class="chart-empty" id="chartEmpty">开始压测后，每个请求的延迟会落在图上</div>
-      </div>
-    </div>
-
-    <!-- ==================== 阶梯结果 ==================== -->
-    <div class="glass-card" id="stageCard" hidden>
-      <div class="sec-title">阶梯结果<span class="sec-hint">每档单独统计，看从哪一档开始掉</span></div>
-      <div class="table-wrap" style="max-height:260px">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>档位</th>
-              <th class="num">并发</th>
-              <th class="num">完成</th>
-              <th class="num">成功</th>
-              <th class="num">成功率</th>
-              <th class="num">P50</th>
-              <th class="num">P95</th>
-              <th class="num">QPS</th>
-              <th>主要错误</th>
-            </tr>
-          </thead>
-          <tbody id="stageBody"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <!-- ==================== 失败原因 ==================== -->
-    <div class="glass-card" id="errorCard" hidden>
-      <div class="sec-title">失败原因<span class="sec-hint" id="errorHint"></span></div>
-      <div id="errorList"></div>
-    </div>
-
-    <!-- ==================== 请求明细 ==================== -->
-    <div class="glass-card" id="detailCard" hidden>
-      <div class="sec-title">请求明细<span class="sec-hint" id="detailMeta"></span></div>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th class="num">#</th>
-              <th class="num">并发</th>
-              <th>状态</th>
-              <th class="num">延迟</th>
-              <th class="num">TTFT</th>
-              <th class="num">完成于</th>
-              <th>错误</th>
-            </tr>
-          </thead>
-          <tbody id="detailBody"></tbody>
-        </table>
-      </div>
+      </main>
     </div>
   </div>
 
   <script src="/shared.js"></script>
   <script src="/concurrency.js"></script>
+  <script src="/ui/icons.js" defer></script>
+  <script src="/ui/shell.js" defer></script>
 </body>
 </html>

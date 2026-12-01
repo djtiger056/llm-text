@@ -1,0 +1,35 @@
+@charset "UTF-8";
+.ui-icon { width: 18px; height: 18px; display: inline-block; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.ui-btn { min-height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 7px 12px; border: 1px solid var(--ui-border-strong); border-radius: var(--ui-radius-sm); background: var(--ui-surface-raised); color: var(--ui-text); font: 500 13px/1.2 var(--ui-font-sans); text-decoration: none; cursor: pointer; transition: background 140ms, border-color 140ms, color 140ms; }
+.ui-btn:hover:not(:disabled) { background: var(--ui-surface-hover); border-color: #506575; }
+.ui-btn:focus-visible, .ui-icon-btn:focus-visible, .ui-nav-link:focus-visible, .ui-command-item:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+.ui-btn:disabled { opacity: .45; cursor: not-allowed; }
+.ui-btn.primary { background: var(--ui-accent); border-color: var(--ui-accent); color: #062126; }
+.ui-btn.primary:hover:not(:disabled) { background: var(--ui-accent-strong); border-color: var(--ui-accent-strong); }
+.ui-btn.ghost { background: transparent; border-color: var(--ui-border); color: var(--ui-text-secondary); }
+.ui-btn.danger { color: var(--ui-bad); border-color: rgba(255, 124, 115, .35); background: transparent; }
+.ui-btn.sm { min-height: 30px; padding: 5px 9px; font-size: 12px; }
+.ui-icon-btn { width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center; flex: none; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-sm); background: transparent; color: var(--ui-text-secondary); cursor: pointer; }
+.ui-icon-btn:hover { color: var(--ui-text); background: var(--ui-surface-hover); }
+.ui-status { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 2px 8px; border: 1px solid var(--ui-border); border-radius: 999px; color: var(--ui-text-secondary); background: rgba(255,255,255,.02); font-size: 12px; white-space: nowrap; }
+.ui-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.ui-status.up, .ui-status.ok { color: var(--ui-ok); border-color: rgba(85,214,160,.25); background: rgba(85,214,160,.07); }
+.ui-status.degraded, .ui-status.warn { color: var(--ui-warn); border-color: rgba(243,189,91,.25); background: rgba(243,189,91,.07); }
+.ui-status.down, .ui-status.bad { color: var(--ui-bad); border-color: rgba(255,124,115,.3); background: rgba(255,124,115,.08); }
+.ui-status.recovering { color: var(--ui-recover); border-color: rgba(121,174,252,.25); }
+.ui-status.unknown, .ui-status.mute { color: var(--ui-text-muted); }
+.ui-kpi { min-width: 0; padding: 14px 16px; border: 1px solid var(--ui-border); border-radius: var(--ui-radius); background: var(--ui-surface); }
+.ui-kpi-label { color: var(--ui-text-secondary); font-size: 12px; }
+.ui-kpi-value { margin-top: 6px; color: var(--ui-text); font: 600 25px/1.15 var(--ui-font-mono); letter-spacing: -.04em; }
+.ui-kpi-value small { margin-left: 4px; color: var(--ui-text-muted); font-size: 12px; font-weight: 400; letter-spacing: 0; }
+.ui-kpi-meta { margin-top: 5px; color: var(--ui-text-muted); font-size: 11px; }
+.ui-kpi.bad { border-color: rgba(255,124,115,.38); }
+.ui-kpi.bad .ui-kpi-value { color: var(--ui-bad); }
+.ui-kpi.warn .ui-kpi-value { color: var(--ui-warn); }
+.ui-empty { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 28px; text-align: center; border: 1px dashed var(--ui-border-strong); border-radius: var(--ui-radius); color: var(--ui-text-secondary); }
+.ui-empty .ui-icon { width: 28px; height: 28px; color: var(--ui-text-muted); }
+.ui-empty h3 { margin: 0; color: var(--ui-text); font-size: 16px; }
+.ui-empty p { max-width: 480px; margin: 0; font-size: 13px; line-height: 1.6; }
+.ui-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 4px; }
+.ui-sr-only { position: absolute !important; width: 1px !important; height: 1px !important; padding: 0 !important; margin: -1px !important; overflow: hidden !important; clip: rect(0,0,0,0) !important; white-space: nowrap !important; border: 0 !important; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; } }

@@ -196,6 +196,17 @@
     }, 400);
   }
 
+  /* 从监控抽屉的「并发压测」跳转过来时带 ?model=，优先于本地存档 */
+  function applyModelFromUrl() {
+    var m = '';
+    try { m = new URLSearchParams(location.search).get('model') || ''; } catch (e) { m = ''; }
+    if (!m) return;
+    var el = $('modelName');
+    if (!el) return;
+    el.value = m;
+    if (typeof savePrefsSoon === 'function') { try { savePrefsSoon(); } catch (e) { /* 忽略 */ } }
+  }
+
   function restorePrefs() {
     var p = {};
     try { p = JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}; } catch (e) { p = {}; }
@@ -880,6 +891,8 @@
       restorePrefs();
     }
     bind();
+    /* 监控抽屉跳转带 ?model=，覆盖已恢复的存档值 */
+    applyModelFromUrl();
     applyMode($('mode').value);
     updateCostHint();
     updateButtons();

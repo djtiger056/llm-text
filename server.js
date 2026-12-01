@@ -234,8 +234,12 @@ app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verif
   return res.send(cached.body);
 });
 
-// 其余静态资源（图片等）仍走 express 静态中间件
-app.use(express.static(join(__dirname, 'public'), { maxAge: '1h' }));
+// UI 共享模块处于活跃重构期，禁用一小时强缓存，避免本地联调拿到旧脚本。
+app.use('/ui', express.static(join(__dirname, 'public', 'ui'), { maxAge: 0, etag: true }));
+
+// 其余静态资源：样式与脚本处于活跃重构期，用 ETag 协商缓存而不是一小时强缓存，
+// 否则改完 CSS 刷新还是旧样式。图片等仍受 ETag 保护，命中时只回 304。
+app.use(express.static(join(__dirname, 'public'), { maxAge: 0, etag: true }));
 
 /* ---------------- 渠道监控子系统 ----------------
  * 探测、调度、健康度、告警与大屏都在 monitor/ 内；这里是唯一挂载点。
