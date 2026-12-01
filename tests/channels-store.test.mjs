@@ -60,7 +60,10 @@ test('密钥文件 0600 并持久化到数据目录', async () => {
     const secret = (await readFile(secretFile, 'utf8')).trim();
     assert.ok(secret.length >= 32);
     const { statSync } = await import('fs');
-    assert.equal(statSync(secretFile).mode & 0o777, 0o600);
+    // Windows 没有 POSIX 权限位：chmod 是 no-op，mode 恒为 0666，只在类 Unix 上校验
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(secretFile).mode & 0o777, 0o600);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
