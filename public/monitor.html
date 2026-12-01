@@ -18,7 +18,7 @@
       <p>添加渠道 → 自动分级探测 → 大屏与告警</p>
     </div>
     <div class="admin-actions">
-      <a class="m-btn ghost" id="backLink" href="/">← 返回测速</a>
+      <a class="m-btn ghost" id="backLink" href="/index.html">← 返回测速</a>
       <a class="m-btn ghost" href="/wall.html">中控大屏</a>
       <a class="m-btn primary" href="/monitor.html" aria-current="page">渠道管理</a>
 
@@ -255,8 +255,8 @@
     if (!link) return;
     const q = new URLSearchParams(location.search);
     const back = q.get('back');
-    if (back && /^\//.test(back)) {
-      link.href = back;
+    if (back && /^\/(?![\/\\])/.test(back)) {
+      link.href = back.replace(/^\/(?=[?#]|$)/, '/index.html');
       link.textContent = '← 返回测速';
       return;
     }
@@ -264,7 +264,7 @@
       const ref = document.referrer ? new URL(document.referrer) : null;
       if (!ref || ref.origin !== location.origin) return;
       if (/\/(monitor|wall)\.html$/.test(ref.pathname)) return; // 监控内部互跳不算来路
-      link.href = ref.pathname + ref.search;
+      link.href = (ref.pathname === '/' ? '/index.html' : ref.pathname) + ref.search;
       link.textContent = /^\/(index\.html)?$/.test(ref.pathname) ? '← 返回测速' : '← 返回上一页';
     } catch { /* referrer 不可解析时保持默认根路径 */ }
   })();
