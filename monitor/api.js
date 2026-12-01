@@ -197,6 +197,23 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
         return { t, total: h ? h.total : 0, up: h ? h.success + h.degraded : 0, down: h ? h.failed : 0, ttft: h ? h.ttftAvg : null };
       });
       const state = row.state || 'unknown';
+      const levelsCfg = String(row.levels || 'l1,l2,l3').split(',').map((s) => s.trim()).filter(Boolean);
+      // 一次取最近 32 条探测，按层取最新一条，供中控台抽屉画 L1→L4 链路
+      const recentAll = store.recentProbesAll(row.id, 32);
+      const lastByLevel = {};
+      for (const lv of ['l1', 'l2', 'l3', 'l4']) {
+        const hit = recentAll.find((p) => p.level === lv);
+        lastByLevel[lv] = hit ? {
+          ok: !!hit.ok,
+          ts: hit.ts,
+          state: hit.state || null,
+          ttftMs: Number.isFinite(hit.ttft_ms) ? hit.ttft_ms : null,
+          totalMs: Number.isFinite(hit.total_ms) ? hit.total_ms : null,
+          errorKind: hit.error_kind || null,
+          errorLabel: errorLabel(hit.error_kind),
+          errorMsg: hit.error_msg || ''
+        } : null;
+      }
       return {
         id: row.id,
         channelId: row.channel_id,
@@ -208,6 +225,8 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
         stateLabel: STATE_LABELS[state] || state,
         score: Number(row.score) || 0,
         since: row.since || null,
+        levels: levelsCfg,
+        lastByLevel,
         lastProbeAt: row.last_probe_at || null,
         lastOkAt: row.last_ok_at || null,
         lastErrorKind: row.last_error_kind || null,
@@ -355,6 +374,17 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
       if (!valid.ok) return bad(res, valid.error);
     }
     store.updateChannel(c.id, b);
+    // Probe fields in the channel editor apply to its existing model targets.
+    const targetPatch = {};
+    for (const key of ['intervalSec', 'timeoutMs', 'maxTokens', 'levels', 'deepIntervalSec']) {
+      if (b[key] != null) targetPatch[key] = b[key];
+    }
+    if (Object.keys(targetPatch).length) {
+      for (const target of store.listTargets(c.id)) {
+        store.updateTarget(target.id, targetPatch);
+        if (targetPatch.intervalSec != null) scheduler.rescheduleTarget(target.id);
+      }
+    }
     invalidate();
     res.json({ ok: true, channel: channelView(store, store.getChannel(c.id)) });
   });
@@ -395,7 +425,9 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
   router.patch('/targets/:id', auth, (req, res) => {
     const t = store.getTarget(req.params.id);
     if (!t) return res.status(404).json({ ok: false, error: '模型目标不存在' });
-    store.updateTarget(t.id, req.body || {});
+    const patch = req.body || {};
+    store.updateTarget(t.id, patch);
+    if (patch.intervalSec != null) scheduler.rescheduleTarget(t.id);
     invalidate();
     res.json({ ok: true });
   });

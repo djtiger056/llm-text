@@ -8,7 +8,8 @@
  *   3) 顶部「速度测试 / 聊天测试」切换由各页面静态导航承担
  *
  * 注意：buildThinkingParams 必须与 server.js 中的同名函数保持一致。
- * API Key 与渠道配置只写入本机浏览器 localStorage，不上传任何第三方。
+ * 渠道配置以服务端 /api/channels 为权威副本（API Key 落盘加密），本机 localStorage
+ * 只是缓存：页面打开自动拉回，保存 / 删除自动同步。不向任何第三方上传。
  * ========================================================= */
 (function (global) {
   'use strict';
@@ -385,6 +386,12 @@
         '  </div>' +
         '  <p class="sc-hint" id="channelHint">点气泡即可把该渠道的配置（含思考设置）载入表单；「×」删除。测试通过后可从底部一键存为新渠道。</p>' +
         '</div>' +
+        '<div class="mon-sync" id="srvSync">' +
+        '  <span class="mon-sync-label">服务器</span>' +
+        '  <button class="mon-btn" id="srvPull" title="从服务器拉取渠道并合并到本页（换浏览器 / 清缓存后恢复）">从服务器拉取</button>' +
+        '  <button class="mon-btn" id="srvPush" title="把本页全部渠道上传并覆盖服务器上的渠道">上传覆盖服务器</button>' +
+        '  <span class="mon-sync-state" id="srvSyncState"></span>' +
+        '</div>' +
         '<div class="mon-sync" id="monSync">' +
         '  <span class="mon-sync-label">渠道监控</span>' +
         '  <button class="mon-btn" id="monPushAll" title="把本页所有渠道（地址 / Key / 模型）加到渠道监控">全部上监控</button>' +
@@ -394,6 +401,7 @@
         '</div>';
       injectMonitorStyle();
       setupChannelStrip();
+      setupServerSync();
       setupMonitorSync(page);
     }
 
@@ -509,12 +517,13 @@
       list.forEach(function (c) { seen[channelMatchKey(c)] = 1; });
       var added = 0;
       var now = Date.now();
+      var fresh = [];
       (records || []).forEach(function (r, i) {
         if (!r || !r.url || !r.model) return;
         var k = channelMatchKey(r);
         if (seen[k]) return;
         seen[k] = 1;
-        list.unshift({
+        var rec = {
           id: 'm' + (now + i).toString(36) + Math.random().toString(36).slice(2, 6),
           name: String(r.name || autoName(r)),
           url: String(r.url).trim(),
@@ -526,10 +535,16 @@
           thinking: r.thinking || { enabled: false, style: 'auto', effort: 'medium', budget: '' },
           createdAt: now,
           updatedAt: now
-        });
+        };
+        list.unshift(rec);
+        fresh.push(rec);
         added++;
       });
-      if (added) writeChannels(list);
+      if (added) {
+        writeChannels(list);
+        // 从监控导入的也要进服务端仓库，否则换浏览器就又没了
+        pushChannelsToServer(fresh);
+      }
       return added;
     }
 
@@ -611,6 +626,225 @@
         if (btn) { btn.disabled = false; btn.textContent = '全部上监控'; }
       };
       return pushChannelsToMonitor(readChannels()).then(done, done);
+    }
+
+    /* ---------- 服务端渠道仓库（/api/channels）----------
+     * 渠道配置的权威副本在服务器：打开页面自动拉回，保存 / 删除自动同步，
+     * localStorage 退化为缓存，换浏览器 / 换机器不再丢渠道。
+     * 接口按用户决策不鉴权，只在可信网络使用。 */
+    var serverState = { total: null, at: 0 }; // null = 还没拉过
+
+    function channelsRequest(path, opts) {
+      opts = opts || {};
+      var headers = {};
+      if (opts.body) headers['Content-Type'] = 'application/json';
+      return fetch('/api/channels' + (path || ''), {
+        method: opts.method || 'GET',
+        headers: headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        cache: 'no-store'
+      }).then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (!res.ok) {
+            var err = new Error((data && data.error) || ('HTTP ' + res.status));
+            err.status = res.status;
+            throw err;
+          }
+          return data;
+        });
+      });
+    }
+
+    function channelsErrorText(err) {
+      var status = err && err.status;
+      if (status === 404) return '服务端还没有渠道接口，重启 node server.js 后再试';
+      return (err && err.message) || '未知错误';
+    }
+
+    /** 服务端记录 → 本地记录（字段名一致，补齐缺省字段） */
+    function fromServer(r) {
+      return {
+        id: r.id,
+        name: r.name || autoName(r),
+        url: String(r.url || '').trim(),
+        apiKey: r.apiKey || '',
+        model: String(r.model || '').trim(),
+        maxTokens: r.maxTokens || '',
+        temperature: r.temperature || '',
+        extras: r.extras || {},
+        thinking: r.thinking || { enabled: false, style: 'auto', effort: 'medium', budget: '' },
+        createdAt: r.createdAt || Date.now(),
+        updatedAt: r.updatedAt || r.createdAt || Date.now()
+      };
+    }
+
+    /**
+     * 把服务端记录并入本地渠道表：
+     *   同 id         → updatedAt 新者胜
+     *   同地址+模型+Key → 视为同一渠道，跳过
+     *   其余          → 新增
+     * 返回 { added, updated, skipped }
+     */
+    function mergeFromServer(records) {
+      var list = readChannels();
+      var byId = {};
+      var byKey = {};
+      list.forEach(function (c) { byId[c.id] = c; byKey[channelMatchKey(c)] = c; });
+      var added = 0;
+      var updated = 0;
+      var skipped = 0;
+      (records || []).forEach(function (r) {
+        if (!r || !r.url || !r.model) { skipped++; return; }
+        var rec = fromServer(r);
+        var local = byId[rec.id];
+        if (local) {
+          if ((rec.updatedAt || 0) > (local.updatedAt || 0)) {
+            for (var i = 0; i < list.length; i++) {
+              if (list[i].id === local.id) { list[i] = rec; break; }
+            }
+            updated++;
+          } else {
+            skipped++;
+          }
+          return;
+        }
+        var k = channelMatchKey(rec);
+        if (byKey[k]) { skipped++; return; }
+        byKey[k] = rec;
+        byId[rec.id] = rec;
+        list.unshift(rec);
+        added++;
+      });
+      if (added || updated) writeChannels(list);
+      return { added: added, updated: updated, skipped: skipped };
+    }
+
+    function renderServerState() {
+      var el = $('srvSyncState');
+      if (!el) return;
+      el.textContent = serverState.total == null
+        ? ''
+        : (serverState.total ? ('服务器 ' + serverState.total + ' 个渠道') : '服务器暂无渠道');
+    }
+
+    /** 把指定渠道推到服务端（合并，按 id 覆盖）。失败只记控制台，不打扰操作 */
+    function pushChannelsToServer(list) {
+      list = (list || []).filter(function (c) { return c && c.url && c.model; });
+      if (!list.length) return Promise.resolve(null);
+      return channelsRequest('', { method: 'POST', body: { records: list } })
+        .then(function (d) {
+          serverState.total = readChannels().length;
+          renderServerState();
+          return d;
+        })
+        .catch(function (err) {
+          if (typeof console !== 'undefined') console.warn('[channels] 自动上传跳过：', channelsErrorText(err));
+          return null;
+        });
+    }
+
+    function deleteChannelOnServer(id) {
+      if (!id) return Promise.resolve(null);
+      return channelsRequest('/' + encodeURIComponent(id), { method: 'DELETE' })
+        .then(function () { serverState.total = Math.max(0, (serverState.total || 0) - 1); renderServerState(); return true; })
+        .catch(function () { return null; });
+    }
+
+    /**
+     * 从服务端拉取：合并到本地，再把「本地有、服务端没有」的补推上去（双向同步）。
+     * opts.auto = true 为页面打开时的静默拉取，只在真有变化时才提示。
+     */
+    function pullChannelsFromServer(opts) {
+      opts = opts || {};
+      var btn = $('srvPull');
+      if (btn && !opts.auto) { btn.disabled = true; btn.textContent = '拉取中…'; }
+      var done = function () {
+        if (btn && !opts.auto) { btn.disabled = false; btn.textContent = '从服务器拉取'; }
+      };
+      return channelsRequest('')
+        .then(function (d) {
+          var remote = Array.isArray(d.records) ? d.records : [];
+          var r = mergeFromServer(remote);
+          serverState.total = remote.length;
+          serverState.at = Date.now();
+          renderServerState();
+          renderChannelBubbles();
+          syncOverwriteBtn();
+
+          // 本地有、服务端没有的 → 补推上去
+          var ids = {};
+          var keys = {};
+          remote.forEach(function (x) { ids[x.id] = 1; keys[channelMatchKey(x)] = 1; });
+          var missing = readChannels().filter(function (c) { return !ids[c.id] && !keys[channelMatchKey(c)]; });
+          var pushP = missing.length ? pushChannelsToServer(missing) : Promise.resolve(null);
+
+          return pushP.then(function () {
+            // 换浏览器 / 清过缓存：本地没有「上次用的渠道」，自动载入服务端最新一条
+            if (opts.auto && !getLastId()) {
+              var first = readChannels()[0];
+              var cfg = readConfig(currentPage);
+              if (first && !cfg.url && !cfg.model) {
+                applyConfig(currentPage, first);
+                setLastId(first.id);
+                renderChannelBubbles();
+                revealActiveChannel();
+                emit('changed', first);
+              }
+            }
+            if (!opts.auto) {
+              var parts = [];
+              if (r.added) parts.push('新增 ' + r.added);
+              if (r.updated) parts.push('更新 ' + r.updated);
+              if (missing.length) parts.push('上传本地 ' + missing.length);
+              toast(parts.length ? '同步完成：' + parts.join(' / ') : '本地与服务器已一致', parts.length ? 'ok' : '');
+            } else if (r.added || r.updated) {
+              toast('已从服务器恢复 ' + (r.added + r.updated) + ' 个渠道', 'ok');
+            }
+            return r;
+          });
+        })
+        .catch(function (err) {
+          if (!opts.auto) toast('从服务器拉取失败：' + channelsErrorText(err), 'err');
+          return null;
+        })
+        .then(function (r) { done(); return r; });
+    }
+
+    /** 手动：把本页全部渠道上传并覆盖服务器（服务器多出来的会被删） */
+    function pushAllChannelsToServer() {
+      var list = readChannels();
+      if (!list.length) { toast('本页还没有可上传的渠道', 'err'); return Promise.resolve(null); }
+      if (!confirm('把本页 ' + list.length + ' 个渠道上传并覆盖服务器？\n服务器上多出来的渠道会被删除。')) return Promise.resolve(null);
+      var btn = $('srvPush');
+      if (btn) { btn.disabled = true; btn.textContent = '上传中…'; }
+      return channelsRequest('', { method: 'PUT', body: { records: list } })
+        .then(function (d) {
+          serverState.total = list.length;
+          renderServerState();
+          toast('已上传覆盖服务器：' + list.length + ' 个渠道', 'ok');
+          return d;
+        })
+        .catch(function (err) {
+          toast('上传失败：' + channelsErrorText(err), 'err');
+          return null;
+        })
+        .then(function (d) {
+          if (btn) { btn.disabled = false; btn.textContent = '上传覆盖服务器'; }
+          return d;
+        });
+    }
+
+    var serverPullStarted = false;
+    function setupServerSync() {
+      if (!$('srvSync')) return;
+      if ($('srvPull')) $('srvPull').addEventListener('click', function () { pullChannelsFromServer({}); });
+      if ($('srvPush')) $('srvPush').addEventListener('click', pushAllChannelsToServer);
+      renderServerState();
+      // 页面打开自动拉一次（每个页面只拉一次，避免切换时重复请求）
+      if (!serverPullStarted) {
+        serverPullStarted = true;
+        pullChannelsFromServer({ auto: true });
+      }
     }
 
     /* ---------- 通用渠道选择器（监控页与测速页共用） ---------- */
@@ -1172,6 +1406,8 @@
       syncOverwriteBtn();
       toast('已删除渠道：' + c.name);
       emit('changed', null);
+      // 服务端同步删除，否则下次拉取又会被恢复回来
+      deleteChannelOnServer(id);
     }
 
     /** 载入指定渠道到表单 */
@@ -1253,6 +1489,8 @@
 
       toast(existing ? ('已更新：' + record.name) : ('已保存：' + record.name), 'ok');
       emit('saved', record);
+      // 服务端是权威副本：保存即上传，换浏览器 / 清缓存都能拉回来
+      pushChannelsToServer([record]);
       // 默认开启「保存时自动上监控」；关掉开关时接口根本不会发
       if (autoSyncOn()) pushChannelsToMonitor([record], { auto: true });
       return record;

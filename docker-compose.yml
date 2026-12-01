@@ -12,7 +12,9 @@ services:
       MONITOR_DATA_DIR: /app/data/monitor
       # 管理令牌：留空表示不鉴权，建议在内网/反代后面再决定
       MONITOR_TOKEN: ${MONITOR_TOKEN:-}
-      # 加密渠道 Key 的主密钥；留空会自动生成并写到 data/monitor/.secret
+      # 加密渠道 Key 的主密钥（监控库与渠道仓库共用）；留空会自动生成并写到
+      # data/monitor/.secret / logs/.channels-secret。强烈建议显式设一个固定值：
+      # 否则清理 logs/ 目录时若误删 .channels-secret，已加密的渠道 Key 将无法解密。
       MONITOR_SECRET: ${MONITOR_SECRET:-}
       # 监控本机 new-api / one-api 时置 1
       MONITOR_ALLOW_PRIVATE: ${MONITOR_ALLOW_PRIVATE:-0}
@@ -21,6 +23,7 @@ services:
       MONITOR_RETENTION_DAYS: ${MONITOR_RETENTION_DAYS:-365}
     volumes:
       - ./data:/app/data
+      # logs/ 同时存放测速历史 channels.json（服务端渠道仓库）及其密钥 .channels-secret，务必挂卷且勿删
       - ./logs:/app/logs
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3210/api/health"]

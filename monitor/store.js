@@ -580,6 +580,17 @@ export class MonitorStore {
       .reverse();
   }
 
+  /**
+   * 取最近若干条「不分层」的探测记录（按时间倒序）。
+   * 中控台抽屉要一次拼出 L1–L4 各层最近结果，用一次查询代替每层一次。
+   */
+  recentProbesAll(targetId, limit = 32) {
+    return this.db.prepare(`SELECT ts, level, ok, state, http_status, ttft_ms, total_ms,
+      error_kind, error_msg FROM probes
+      WHERE target_id = ? ORDER BY ts DESC LIMIT ?`)
+      .all(targetId, Math.min(200, Math.max(1, limit)));
+  }
+
   /** 探测历史：hours=0 表示不限时间，只受保留期约束 */
   listProbes(targetId, { hours = 24, level = 'l3', limit = 200 } = {}) {
     const n = Math.min(2000, Math.max(1, Number(limit) || 200));

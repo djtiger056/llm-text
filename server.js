@@ -9,6 +9,7 @@ import { spawn } from 'child_process';
 import net from 'net';
 import { WebSocketServer, WebSocket as WsClient } from 'ws';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
+import { ChannelStore, CHANNELS_MAX } from './channels-store.js';
 import { runToolProbes, PROBES, DEFAULT_PROBE_IDS, selectProbes } from './tool-probe.js';
 import {
   buildPlan,
@@ -54,6 +55,8 @@ const PORT = process.env.PORT || 3210;
 // LOG_DIR 可覆盖数据目录：测试用临时目录，避免污染仓库内的 logs/
 const LOG_DIR = process.env.LOG_DIR ? resolve(process.env.LOG_DIR) : join(__dirname, 'logs');
 const speedHistory = new SpeedHistoryStore({ file: join(LOG_DIR, 'speed-history.json') });
+// 渠道档案仓库：服务端持久化，换浏览器 / 换机器打开页面即可拉回（API Key 落盘加密）
+const channelStore = new ChannelStore({ file: join(LOG_DIR, 'channels.json') });
 
 /* 端点补全与思考参数构造已抽到 ./llm-endpoint.js，供测速 / 工具探测 / 模型验真共用 */
 
@@ -235,8 +238,12 @@ app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verif
   return res.send(cached.body);
 });
 
-// 其余静态资源（图片等）仍走 express 静态中间件
-app.use(express.static(join(__dirname, 'public'), { maxAge: '1h' }));
+// UI 共享模块处于活跃重构期，禁用一小时强缓存，避免本地联调拿到旧脚本。
+app.use('/ui', express.static(join(__dirname, 'public', 'ui'), { maxAge: 0, etag: true }));
+
+// 其余静态资源：样式与脚本处于活跃重构期，用 ETag 协商缓存而不是一小时强缓存，
+// 否则改完 CSS 刷新还是旧样式。图片等仍受 ETag 保护，命中时只回 304。
+app.use(express.static(join(__dirname, 'public'), { maxAge: 0, etag: true }));
 
 /* ---------------- 渠道监控子系统 ----------------
  * 探测、调度、健康度、告警与大屏都在 monitor/ 内；这里是唯一挂载点。
@@ -278,7 +285,7 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     name: 'llm-speed-test',
-    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor', 'monitor-sync', 'eval'],
+    features: ['test', 'chat', 'tts', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'channels', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor', 'monitor-sync', 'eval'],
     // 速度可信度判定的常识上限：超过即判为「不可信」，只展示保守下限
     maxPlausibleTps: MAX_PLAUSIBLE_TPS,
     monitor: monitor.status(),
@@ -329,6 +336,76 @@ app.post('/api/speed-history/import', async (req, res) => {
     res.json({ ok: true, ...result });
   } catch (err) {
     res.status(500).json({ error: `导入测试记录失败：${err.message || err}` });
+  }
+});
+
+/**
+ * 渠道档案：服务端持久化（data 落盘，API Key 加密），换浏览器打开即拉回。
+ *
+ *   GET    /api/channels           全部渠道（含明文 Key，供新浏览器直接测）
+ *   POST   /api/channels           批量合并（按 id，updatedAt 新者胜）—— 保存渠道后调用
+ *   PUT    /api/channels           全量覆盖（手动「上传覆盖服务端」）
+ *   DELETE /api/channels/:id       删除一条
+ *   DELETE /api/channels           清空
+ *
+ * 按用户决策不做鉴权：只部署在可信网络或反代后面。
+ */
+app.get('/api/channels', async (req, res) => {
+  try {
+    const records = await channelStore.list();
+    res.json({ ok: true, records, total: records.length, max: CHANNELS_MAX });
+  } catch (err) {
+    res.status(500).json({ error: `读取渠道失败：${err.message || err}` });
+  }
+});
+
+app.post('/api/channels', async (req, res) => {
+  const records = req.body && req.body.records;
+  if (!Array.isArray(records)) {
+    return res.status(400).json({ error: 'records 必须是数组' });
+  }
+  if (records.length > CHANNELS_MAX) {
+    return res.status(400).json({ error: `一次最多合并 ${CHANNELS_MAX} 条` });
+  }
+  try {
+    const result = await channelStore.merge(records);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: `合并渠道失败：${err.message || err}` });
+  }
+});
+
+app.put('/api/channels', async (req, res) => {
+  const records = req.body && req.body.records;
+  if (!Array.isArray(records)) {
+    return res.status(400).json({ error: 'records 必须是数组' });
+  }
+  if (records.length > CHANNELS_MAX) {
+    return res.status(400).json({ error: `一次最多 ${CHANNELS_MAX} 条` });
+  }
+  try {
+    const result = await channelStore.replaceAll(records);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: `覆盖渠道失败：${err.message || err}` });
+  }
+});
+
+app.delete('/api/channels/:id', async (req, res) => {
+  try {
+    const removed = await channelStore.remove(String(req.params.id || ''));
+    res.json({ ok: true, removed });
+  } catch (err) {
+    res.status(500).json({ error: `删除渠道失败：${err.message || err}` });
+  }
+});
+
+app.delete('/api/channels', async (req, res) => {
+  try {
+    const result = await channelStore.clear();
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: `清空渠道失败：${err.message || err}` });
   }
 });
 
