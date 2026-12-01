@@ -21,7 +21,8 @@
     cfg: 'llm-voice-cfg-v1',
     last: 'llm-voice-last-v1',
     session: 'llm-voice-session-v1',
-    hf: 'llm-voice-hf-v1'
+    hf: 'llm-voice-hf-v1',
+    keys: 'llm-voice-keys-v1'   // 三个面板各自的 API Key，填了就记住，不依赖「保存到资源池」
   };
   var MAX_TURNS_KEEP = 40;
 
@@ -44,9 +45,12 @@
     controller: null,
     player: null,
     recorder: null,
+    streamAsr: null,   // 实时流式识别会话（null = 走文件转写）
     recTimer: 0,
     maxTimer: 0,
     rms: [],
+    micId: '',        // 选中的麦克风 deviceId，空 = 跟随系统默认
+    micLabel: '',     // 选中设备的可读名，仅用于提示/日志
     asrT0: 0,
     pcmChunks: [],
     pcmBytes: 0,
@@ -60,6 +64,7 @@
     openLog: null,
     /* 免提 VAD */
     hf: null,
+    hfAsr: null,       // 免提当前这一段的实时识别会话
     hfOn: false,
     hfLevel: [],
     hfSrv: null,
@@ -85,6 +90,38 @@
   function safeSet(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); return true; }
     catch (e) { toast('本地保存失败：空间已满或隐私模式', true); return false; }
+  }
+
+  /* ---------- API Key 即时记忆 ----------
+   * 之前只有点「保存到资源池」才会把 key 写进 localStorage，填完直接录音、
+   * 刷新后就被 applyXxx 的 `rec.apiKey || ''` 清空 —— 每次进来都要重新复制一遍。
+   * 现在输入即落盘，applyXxx 也会在配置没有 key 时兜底取这里。
+   */
+  function storedKeys() {
+    var m = safeGet(LS.keys, null);
+    return m && typeof m === 'object' ? m : {};
+  }
+
+  function rememberKey(kind, value) {
+    var m = storedKeys();
+    var v = String(value == null ? '' : value).trim();
+    if ((m[kind] || '') === v) return;
+    m[kind] = v;
+    safeSet(LS.keys, m);
+  }
+
+  function setKeyField(kind, value) {
+    $(kind + 'Key').value = value == null ? '' : value;
+    rememberKey(kind, value);
+  }
+
+  /** 恢复配置时用：资源池里的 key 优先，没有再退回「上次填过的」 */
+  function pickKey(rec, kind) {
+    var fromRec = rec && rec.apiKey ? String(rec.apiKey).trim() : '';
+    if (fromRec) return fromRec;
+    var cur = ($(kind + 'Key').value || '').trim();
+    if (cur) return cur;
+    return storedKeys()[kind] || '';
   }
 
   function uid(prefix) { return (prefix || 'v') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
@@ -255,7 +292,7 @@
     rec = rec || {};
     $('llmName').value = rec.name || '';
     $('llmUrl').value = rec.url || '';
-    $('llmKey').value = rec.apiKey || '';
+    setKeyField('llm', pickKey(rec, 'llm'));
     $('llmModel').value = rec.model || '';
     $('llmMaxTokens').value = rec.maxTokens || 256;
     $('llmTemp').value = rec.temperature == null ? 0.7 : rec.temperature;
@@ -287,7 +324,7 @@
       state.llm.unshift(rec);
       state.activeLlm = rec.id;
     }
-    persistLlm(); renderPool(); saveLast();
+    persistLlm(); rememberKey('llm', rec.apiKey); renderPool(); saveLast();
     toast('已保存 LLM 通道');
   }
 
@@ -353,7 +390,7 @@
     $('ttsName').value = rec.name || '';
     $('ttsKind').value = rec.kind === 'openai' ? 'openai' : 'aliyun';
     $('ttsUrl').value = rec.url || '';
-    $('ttsKey').value = rec.apiKey || '';
+    setKeyField('tts', pickKey(rec, 'tts'));
     $('ttsFamily').value = rec.family || detectFamily(rec.model);
     $('ttsModel').value = rec.model || '';
     $('ttsVoice').value = rec.voice || '';
@@ -417,7 +454,7 @@
       state.tts.unshift(rec);
       state.activeTts = rec.id;
     }
-    persistTts(); renderPool(); saveLast();
+    persistTts(); rememberKey('tts', rec.apiKey); renderPool(); saveLast();
     toast('已保存 TTS 通道');
   }
 
@@ -475,7 +512,9 @@
   function syncAsrModelUi() {
     var m = currentAsrModel();
     if (!m) return;
-    $('asrModelNote').textContent = (m.note || '') + ' · 最多 ' + m.maxLangs + ' 个语种提示'
+    $('asrModelNote').textContent = (m.note || '')
+      + (m.streaming ? ' · 实时流式（WebSocket）' : ' · 文件转写')
+      + ' · 最多 ' + m.maxLangs + ' 个语种提示'
       + (m.context ? ' · 支持上下文锚定' : ' · 不支持上下文锚定');
     $('asrAnchor').disabled = !m.context;
     $('asrKeepDialect').disabled = !m.keepDialect;
@@ -544,7 +583,7 @@
     rec = rec || {};
     $('asrName').value = rec.name || '';
     $('asrBase').value = rec.base || 'https://dashscope.aliyuncs.com';
-    $('asrKey').value = rec.apiKey || '';
+    setKeyField('asr', pickKey(rec, 'asr'));
     if (rec.model) $('asrModel').value = rec.model;
     setPickedLangs(rec.langs && rec.langs.length ? rec.langs : ['zh']);
     $('asrAnchor').checked = rec.anchor !== false;
@@ -581,7 +620,7 @@
       state.asr.unshift(rec);
       state.activeAsr = rec.id;
     }
-    persistAsr(); renderPool(); saveLast();
+    persistAsr(); rememberKey('asr', rec.apiKey); renderPool(); saveLast();
     toast('已保存 ASR 配置');
   }
 
@@ -768,6 +807,38 @@
     return out;
   }
 
+  /**
+   * 流式降采样：AudioContext 的 48k/44.1k Float32 → 16k Int16（实时推给 ASR）。
+   * 带状态（acc/n/frac），跨块保留余量；每块单独抽取会在块边界产生周期性跳变。
+   */
+  function StreamDownsampler(from, to) {
+    this.ratio = (from || 48000) / (to || 16000);
+    this.acc = 0;
+    this.n = 0;
+    this.frac = 0;
+  }
+
+  StreamDownsampler.prototype.push = function (input) {
+    var out = new Int16Array(Math.ceil(input.length / this.ratio) + 2);
+    var o = 0;
+    for (var i = 0; i < input.length; i++) {
+      var v = input[i];
+      if (v > 1) v = 1; else if (v < -1) v = -1;
+      this.acc += v;
+      this.n++;
+      this.frac += 1;
+      if (this.frac >= this.ratio) {
+        var s = this.acc / this.n;
+        out[o++] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+        this.acc = 0;
+        this.n = 0;
+        this.frac -= this.ratio;
+      }
+    }
+    return o === out.length ? out : out.subarray(0, o);
+  };
+
+
   function encodeWav(samples, sampleRate) {
     var n = samples.length;
     var buf = new ArrayBuffer(44 + n * 2);
@@ -793,25 +864,59 @@
     return new Uint8Array(buf);
   }
 
+  /** 麦克风约束：指定 deviceId 时用 exact，设备没了要能回退 */
+  function micConstraints(deviceId) {
+    var audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    if (deviceId) audio.deviceId = { exact: deviceId };
+    return { audio: audio };
+  }
+
+  /**
+   * 打开麦克风。deviceId 失效（拔了/换了口）时回退到系统默认，
+   * 否则页面会一直卡在 OverconstrainedError 上，用户只看到「打不开麦克风」。
+   */
+  function openMicStream(deviceId) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return Promise.reject(new Error('浏览器不支持麦克风采集（需 https 或 localhost）'));
+    }
+    return navigator.mediaDevices.getUserMedia(micConstraints(deviceId)).catch(function (err) {
+      if (!deviceId) throw err;
+      return navigator.mediaDevices.getUserMedia(micConstraints('')).then(function (stream) {
+        state.micId = '';
+        safeSet('voice.mic', '');
+        syncMicSelect();
+        toast('上次选的麦克风不可用（' + ((err && err.name) || '错误') + '），已回到系统默认', true);
+        return stream;
+      });
+    });
+  }
+
   function Recorder() {
     this.bufs = [];
     this.rms = [];
     this.samples = 0;
     this.rate = 48000;
+    this.peak = 0;          // 全程最大振幅，用于判断「录到的是一片静音」
+    this.deviceLabel = '';
+    this.deviceId = '';
+    this.ds = null;         // 流式降采样器（走实时 ASR 时才有）
+    this.onPcm = null;      // 实时回调：每块 16k Int16 PCM
   }
 
-  Recorder.prototype.start = function () {
+  Recorder.prototype.start = function (deviceId) {
     var self = this;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      return Promise.reject(new Error('浏览器不支持麦克风采集（需 https 或 localhost）'));
-    }
-    return navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-    }).then(function (stream) {
+    return openMicStream(deviceId).then(function (stream) {
       self.stream = stream;
+      var track = stream.getAudioTracks()[0];
+      self.deviceLabel = (track && track.label) || '';
+      try {
+        var st = track && track.getSettings ? track.getSettings() : {};
+        self.deviceId = st.deviceId || '';
+      } catch (e) { /* 忽略 */ }
       var AC = window.AudioContext || window.webkitAudioContext;
       self.ac = new AC();
       self.rate = self.ac.sampleRate || 48000;
+      self.ds = new StreamDownsampler(self.rate, 16000);
       self.src = self.ac.createMediaStreamSource(stream);
       self.proc = self.ac.createScriptProcessor(2048, 1, 1);
       self.silent = self.ac.createGain();
@@ -822,15 +927,26 @@
         copy.set(input);
         self.bufs.push(copy);
         self.samples += copy.length;
-        var sum = 0;
-        for (var i = 0; i < copy.length; i++) sum += copy[i] * copy[i];
+        var sum = 0, pk = 0;
+        for (var i = 0; i < copy.length; i++) {
+          sum += copy[i] * copy[i];
+          var a = copy[i] < 0 ? -copy[i] : copy[i];
+          if (a > pk) pk = a;
+        }
+        if (pk > self.peak) self.peak = pk;
         self.rms.push(Math.sqrt(sum / copy.length));
+        if (self.onPcm) {
+          try { self.onPcm(self.ds.push(copy)); } catch (e) { /* 推流出错不该影响本地录音 */ }
+        }
         if (self.onFrame) self.onFrame(self.rms, self.durationMs());
       };
       self.src.connect(self.proc);
       self.proc.connect(self.silent);
       self.silent.connect(self.ac.destination);
-      return self.ac.resume();
+      return self.ac.resume().then(function () {
+        // 授权过之后设备名才有值，这时候把下拉列表补全
+        if (self.deviceLabel) refreshMicList(false);
+      });
     });
   };
 
@@ -848,10 +964,17 @@
     var off = 0;
     for (var j = 0; j < bufs.length; j++) { merged.set(bufs[j], off); off += bufs[j].length; }
     var durationMs = Math.round((total / rate) * 1000);
+    var peak = this.peak || 0;
+    var deviceLabel = this.deviceLabel || '';
+    var deviceId = this.deviceId || '';
     this.teardown();
     var target = 16000;
     var down = downsample(merged, rate, target);
-    return { wav: encodeWav(down, target), durationMs: durationMs, sourceRate: rate, sampleRate: target };
+    return {
+      wav: encodeWav(down, target), durationMs: durationMs,
+      sourceRate: rate, sampleRate: target,
+      peak: peak, deviceLabel: deviceLabel, deviceId: deviceId
+    };
   };
 
   Recorder.prototype.teardown = function () {
@@ -863,6 +986,366 @@
     try { if (this.stream) this.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* 忽略 */ }
     this.ac = null; this.stream = null; this.src = null; this.proc = null;
   };
+
+  /* ==================== 实时 ASR（WebSocket 双向流） ==================== */
+
+  function uuidish() {
+    var s = '';
+    for (var i = 0; i < 32; i++) s += Math.floor(Math.random() * 16).toString(16);
+    return s.slice(0, 8) + '-' + s.slice(8, 12) + '-' + s.slice(12, 16) + '-' + s.slice(16, 20) + '-' + s.slice(20, 32);
+  }
+
+  function isStreamModel(modelId) {
+    for (var i = 0; i < state.asrModels.length; i++) {
+      if (state.asrModels[i].id === modelId) return !!state.asrModels[i].streaming;
+    }
+    return false;
+  }
+
+  /**
+   * 实时 ASR 会话：浏览器 → /ws/asr（Node 代加 Authorization）→ DashScope。
+   *
+   * 时序 init → proxy-open → run-task → task-started → 推 PCM → finish-task
+   *      → result-generated… → task-finished
+   * task-started 之前录到的音频先排队，否则开头一两个字必丢。
+   */
+  function StreamAsr(cfg) {
+    this.cfg = cfg;
+    this.ws = null;
+    this.taskId = uuidish();
+    this.ready = false;
+    this.finished = false;
+    this.queue = [];
+    this.pend = new Int16Array(0);
+    this.bytes = 0;
+    this.finals = [];
+    this.live = '';
+    this.partials = 0;
+    this.errors = [];
+    this.firstResultMs = null;
+    this.connectMs = null;
+    this.t0 = 0;
+    this.onPartial = null;
+    this._resolveFinish = null;
+    this._rejectFinish = null;
+    this._finishTimer = 0;
+  }
+
+  StreamAsr.prototype.text = function () {
+    // 中文直接拼；英文句子之间补空格，否则会粘成一片
+    var out = '';
+    for (var i = 0; i < this.finals.length; i++) {
+      var s = this.finals[i];
+      if (!s) continue;
+      if (out && /[A-Za-z0-9]$/.test(out) && /^[A-Za-z0-9]/.test(s)) out += ' ';
+      out += s;
+    }
+    if (this.live) {
+      if (out && /[A-Za-z0-9]$/.test(out) && /^[A-Za-z0-9]/.test(this.live)) out += ' ';
+      out += this.live;
+    }
+    return out.trim();
+  };
+
+  StreamAsr.prototype.start = function () {
+    var self = this;
+    this._startPromise = new Promise(function (resolve, reject) {
+      var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      var ws;
+      try {
+        ws = new WebSocket(proto + '//' + location.host + '/ws/asr');
+      } catch (e) {
+        return reject(new Error('建不了 WebSocket：' + e.message));
+      }
+      self.ws = ws;
+      self.t0 = performance.now();
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        self.close();
+        reject(new Error('实时识别连接超时（8s）'));
+      }, 8000);
+
+      function ok() {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      }
+      function no(err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+
+      function handleFrame(str) {
+        var msg;
+        try { msg = JSON.parse(str); } catch (e) { return; }
+        if (msg.type === 'proxy-open') {
+          self.connectMs = performance.now() - self.t0;
+          ws.send(JSON.stringify(self.runTask()));
+          return;
+        }
+        if (msg.type === 'proxy-error') {
+          self.errors.push(msg.message);
+          no(new Error(msg.message));
+          self.settleFinish(new Error(msg.message));
+          return;
+        }
+        if (msg.type === 'proxy-close') {
+          if (!self.finished) {
+            var m = '上游断开 ' + (msg.code || '') + (msg.reason ? '：' + msg.reason : '');
+            self.errors.push(m);
+            no(new Error(m));
+            self.settleFinish(new Error(m));
+          }
+          return;
+        }
+        if (msg.header && msg.header.event) self.onEvent(msg, ok, no);
+      }
+
+      ws.onopen = function () {
+        ws.send(JSON.stringify({ type: 'init', key: self.cfg.apiKey, base: self.cfg.base }));
+      };
+      ws.onmessage = function (ev) {
+        var data = ev.data;
+        if (typeof data === 'string') return handleFrame(data);
+        // DashScope 理论上发文本帧，但代理/浏览器组合下可能落成 Blob 或 ArrayBuffer，
+        // 之前只认 string，遇到二进制帧就整段丢弃 —— 表现就是「说了话什么都不显示」
+        if (data instanceof ArrayBuffer) return handleFrame(new TextDecoder().decode(data));
+        if (data && typeof data.text === 'function') {
+          data.text().then(handleFrame).catch(function () { /* 读帧失败 */ });
+          return;
+        }
+        if (typeof Blob !== 'undefined' && data instanceof Blob) {
+          data.text().then(handleFrame).catch(function () { /* 读帧失败 */ });
+        }
+      };
+      ws.onerror = function () {
+        var e = new Error('实时识别连接失败（检查 API Key、模型是否支持实时）');
+        self.errors.push(e.message);
+        no(e);
+        self.settleFinish(e);
+      };
+      ws.onclose = function () {
+        if (!self.finished && self.ready) {
+          var e = new Error('实时识别连接被关闭');
+          self.errors.push(e.message);
+          self.settleFinish(e);
+        }
+      };
+    });
+    return this._startPromise;
+  };
+
+  StreamAsr.prototype.runTask = function () {
+    var c = this.cfg;
+    var params = { format: 'pcm', sample_rate: 16000 };
+    if (c.langs && c.langs.length) params.language_hints = c.langs.slice(0, 4);
+    if (c.hotWords && c.hotWords.length) {
+      var vocab = {};
+      c.hotWords.forEach(function (w) { vocab[w] = 5; });
+      params.vocabulary = vocab;
+    }
+    return {
+      header: { action: 'run-task', task_id: this.taskId, streaming: 'duplex' },
+      payload: {
+        task_group: 'audio',
+        task: 'asr',
+        function: 'recognition',
+        model: c.model,
+        parameters: params,
+        input: {}
+      }
+    };
+  };
+
+  StreamAsr.prototype.onEvent = function (msg, ok, no) {
+    var self = this;
+    var ev = msg.header.event;
+    if (ev === 'task-started') {
+      self.ready = true;
+      ok();
+      self.flush();
+      return;
+    }
+    if (ev === 'result-generated') {
+      var s = (msg.payload && msg.payload.output && msg.payload.output.sentence) || {};
+      // 心跳包只有保活意义；但「心跳带文本」是真的有内容，不能一起扔掉
+      if (s.heartbeat && !s.text) return;
+      if (self.firstResultMs == null) self.firstResultMs = performance.now() - self.t0;
+      var txt = String(s.text || '');
+      if (s.sentence_end) {
+        var t = txt.trim();
+        if (t) {
+          var all = self.finals.join('');
+          // 服务端可能按「分句」给，也可能给「整段累计」。累计式直接替换，
+          // 分句式才追加 —— 不做这个判断，整段文本会重复一遍。
+          if (all && t.length >= all.length && t.slice(0, Math.min(all.length, 12)) === all.slice(0, Math.min(all.length, 12))) {
+            self.finals = [t];
+          } else if (self.finals.indexOf(t) < 0) {
+            self.finals.push(t);
+          }
+        }
+        self.live = '';
+      } else {
+        self.live = txt;
+      }
+      self.partials++;
+      if (self.onPartial) self.onPartial(self.text(), self.live, !!s.sentence_end, self.partials);
+      return;
+    }
+    if (ev === 'task-finished') {
+      self.finished = true;
+      self.settleFinish(null);
+      return;
+    }
+    if (ev === 'task-failed') {
+      var e = (msg.header && (msg.header.error_message || msg.header.error_code)) || '未知错误';
+      self.errors.push(e);
+      self.settleFinish(new Error(e));
+    }
+  };
+
+  StreamAsr.prototype.push = function (i16) {
+    if (this.finished || !i16 || !i16.length) return;
+    if (!this.ready) { this.queue.push(i16); return; }
+    this.sendPcm(i16);
+  };
+
+  StreamAsr.prototype.flush = function () {
+    var q = this.queue;
+    this.queue = [];
+    for (var i = 0; i < q.length; i++) this.sendPcm(q[i]);
+  };
+
+  StreamAsr.prototype.sendPcm = function (i16) {
+    if (!this.ws || this.ws.readyState !== 1) return;
+    var merged = new Int16Array(this.pend.length + i16.length);
+    merged.set(this.pend, 0);
+    merged.set(i16, this.pend.length);
+    var CHUNK = 1600;                 // 100ms @16k，官方示例也是这个粒度
+    var off = 0;
+    while (merged.length - off >= CHUNK) {
+      this.ws.send(merged.subarray(off, off + CHUNK));
+      this.bytes += CHUNK * 2;
+      off += CHUNK;
+    }
+    this.pend = merged.subarray(off);
+  };
+
+  StreamAsr.prototype.finish = function () {
+    var self = this;
+    // 短句会遇到「已经说完但连接还没 task-started」：等它建好再收尾，
+    // 否则直接判「连接已断开」→ 白说一句 → 又掉回 2s 的文件转写。
+    return Promise.resolve(this._startPromise).then(function () {
+      if (!self.ws || self.ws.readyState !== 1) {
+        throw new Error('实时识别连接未就绪');
+      }
+      if (self.pend.length) {           // 尾巴不足 100ms 的也要发
+        self.ws.send(self.pend);
+        self.bytes += self.pend.length * 2;
+        self.pend = new Int16Array(0);
+      }
+      return new Promise(function (resolve, reject) {
+        self._resolveFinish = resolve;
+        self._rejectFinish = reject;
+        self._finishTimer = setTimeout(function () {
+          self.close();
+          reject(new Error('实时识别收尾超时（6s）'));
+        }, 6000);
+        try {
+          self.ws.send(JSON.stringify({
+            header: { action: 'finish-task', task_id: self.taskId, streaming: 'duplex' },
+            payload: { input: {} }
+          }));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+  };
+
+  StreamAsr.prototype.settleFinish = function (err) {
+    clearTimeout(this._finishTimer);
+    this._finishTimer = 0;
+    var res = this._resolveFinish;
+    var rej = this._rejectFinish;
+    this._resolveFinish = null;
+    this._rejectFinish = null;
+    this.close();
+    if (!res && !rej) return;
+    if (err) { if (rej) rej(err); }
+    else if (res) res();
+  };
+
+  StreamAsr.prototype.close = function () {
+    clearTimeout(this._finishTimer);
+    this._finishTimer = 0;
+    try { if (this.ws && this.ws.readyState <= 1) this.ws.close(); } catch (e) { /* 已断开 */ }
+    this.ws = null;
+  };
+
+  /* ---------- 麦克风设备列表 ---------- */
+
+  /**
+   * 填充麦克风下拉。Chrome 在拿到授权前不会给 label，所以
+   * askPermission=true 时会先要一次权限（拿到流立刻关掉）。
+   */
+  function refreshMicList(askPermission) {
+    var sel = $('micDevice');
+    if (!sel || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return Promise.resolve();
+    var pre = Promise.resolve();
+    if (askPermission) {
+      pre = navigator.mediaDevices.getUserMedia(micConstraints(''))
+        .then(function (s) { s.getTracks().forEach(function (t) { t.stop(); }); })
+        .catch(function () { /* 用户拒绝授权就算了，下拉保留「系统默认」 */ });
+    }
+    return pre
+      .then(function () { return navigator.mediaDevices.enumerateDevices(); })
+      .then(function (devs) {
+        // 未授权时 Chrome 只给一个 deviceId 为空的占位项，去掉它，免得和「系统默认」重复
+        var inputs = devs.filter(function (d) { return d.kind === 'audioinput' && d.deviceId; });
+        var html = '<option value="">系统默认</option>';
+        inputs.forEach(function (d, i) {
+          var name = d.label || ('麦克风 ' + (i + 1));
+          html += '<option value="' + esc(d.deviceId) + '">' + esc(name) + '</option>';
+        });
+        sel.innerHTML = html;
+        syncMicSelect();
+      })
+      .catch(function () { /* 枚举失败就保持不变 */ });
+  }
+
+  function syncMicSelect() {
+    var sel = $('micDevice');
+    if (!sel) return;
+    var want = state.micId || '';
+    sel.value = want;
+    if (want && sel.value !== want) {
+      // 存着的设备已不在列表里（拔了/换口），回到系统默认
+      state.micId = '';
+      sel.value = '';
+      safeSet('voice.mic', '');
+    }
+    var cur = sel.options[sel.selectedIndex];
+    sel.title = cur ? cur.textContent : '';
+  }
+
+  function pickMicDevice() {
+    var sel = $('micDevice');
+    if (!sel) return;
+    state.micId = sel.value || '';
+    safeSet('voice.mic', state.micId);
+    var cur = sel.options[sel.selectedIndex];
+    state.micLabel = cur ? cur.textContent : '';
+    sel.title = state.micLabel;
+    if (state.micId) setHint('已选麦克风：' + state.micLabel + '（下次录音 / 免提都走它）', 'live');
+    else setHint('麦克风跟随系统默认输入（Windows 设置 → 系统 → 声音 → 输入）', 'live');
+  }
+
 
   function drawWave(rms) {
     var cv = $('recCanvas');
@@ -1103,6 +1586,34 @@
   }
 
   /** 免提拿到一段完整语音：ASR → EoU 精修 → 定时发送 */
+  /**
+   * 免提开口：马上开一条实时识别会话并把 preRoll 灌进去。
+   * 建连（300~800ms）与用户说话并行，等 VAD 闭口确认（650ms）时它早就 task-started 了，
+   * 所以「说完 → 出文本」只剩收尾那 200~400ms，不需要复用连接。
+   */
+  function onHfUtterBegin(chunks, samples, merge) {
+    var prev = state.hfAsr;
+    state.hfAsr = null;
+    if (prev) prev.close();
+
+    var asr = collectAsr();
+    if (!asr.apiKey || !isStreamModel(asr.model)) return;  // 非流式模型就等闭口走文件转写
+
+    var sa = new StreamAsr(asr);
+    // 先把 preRoll 推进队列（此时必然还没 task-started，顺序天然正确），
+    // 若放到 start().then 里再推，会排在 flush 之后 —— 音频顺序就反了
+    for (var i = 0; i < chunks.length; i++) sa.push(chunks[i]);
+    state.hfAsr = sa;
+    sa.onPartial = function (full) {
+      if (!full) return;
+      setHint('免提实时：' + full.slice(-20) + (full.length > 20 ? '…' : ''), 'live');
+    };
+    sa.start().catch(function (err) {
+      if (state.hfAsr === sa) state.hfAsr = null;
+      if (state.hfOn) hfEvent('实时识别不可用', String((err && err.message) || err).slice(0, 40), 'warn');
+    });
+  }
+
   function onHfUtterance(utt) {
     if (!state.hfOn) return;
     var asr = collectAsr();
@@ -1117,39 +1628,93 @@
     }
     hfEvent('闭口', (utt.durationMs / 1000).toFixed(1) + 's · 语音 ' + (utt.speechMs / 1000).toFixed(1) + 's');
 
-    postAsr(utt, asr).then(function (out) {
-      var j = out.j || {};
-      if (!out.ok || !j.ok) {
-        pushWarn('免提识别失败：' + (j.error || ('HTTP ' + out.status)), true);
-        hfEvent('识别失败', '', 'warn');
-        return;
-      }
-      setMetric('m-asr', fmtMs(out.ms), metricClass(out.ms, 1500, 3500));
-      $('asrText').value = j.text || '';
-      if (!j.text) { hfEvent('识别为空', '', 'warn'); return; }
-      state.lastAsr = { text: j.text, metrics: j.metrics, logId: j.logId, model: asr.model };
-      hfEvent('识别', j.text.slice(0, 18) + (j.text.length > 18 ? '…' : ''));
+    var sa = state.hfAsr;
+    state.hfAsr = null;
+    var t0 = performance.now();
 
-      state.hf.link.eouEval(j.text, utt.speechMs).then(function (d) {
-        if (!state.hfOn) return;
-        if (d.reject === 'filler') {
-          hfEvent('忽略语气词', d.text || '', 'warn');
+    var fallback = function (why) {
+      if (why) hfEvent('转文件转写', String(why).slice(0, 40), 'warn');
+      postAsr(utt, asr).then(function (out) {
+        var j = out.j || {};
+        if (!out.ok || !j.ok) {
+          pushWarn('免提识别失败：' + (j.error || ('HTTP ' + out.status)), true);
+          hfEvent('识别失败', '', 'warn');
           return;
         }
-        var wait = Math.max(0, Number(d.wait_ms) || 0);
-        hfEvent(d.is_end_of_turn ? 'EoU 说完' : 'EoU 可能没说完',
-          '等 ' + Math.round(wait) + 'ms · ' + (d.reason || ''), d.is_end_of_turn ? '' : 'warn');
-        scheduleVoiceSend({
-          text: j.text,
-          utt: utt,
-          decision: d,
-          dueAt: performance.now() + wait,
-          asrMs: out.ms
-        });
+        setMetric('m-asr', fmtMs(out.ms), metricClass(out.ms, 1500, 3500));
+        afterHfText(j.text, { totalMs: out.ms, via: 'file', logId: j.logId }, utt, asr);
+      }).catch(function (err) {
+        pushWarn('免提识别请求失败：' + (err && err.message ? err.message : err), true);
+        hfEvent('识别请求失败', '', 'warn');
       });
+    };
+
+    if (!sa) return fallback('');
+
+    sa.finish().then(function () {
+      var text = sa.text();
+      var ms = Math.round(performance.now() - t0);
+      if (!text) throw new Error('实时识别没有返回文本');
+      setMetric('m-asr', fmtMs(ms), metricClass(ms, 400, 900));
+      hfEvent('实时识别', ms + 'ms');
+      afterHfText(text, {
+        totalMs: ms,
+        via: 'stream',
+        connectMs: Math.round(sa.connectMs || 0),
+        firstResultMs: sa.firstResultMs == null ? null : Math.round(sa.firstResultMs)
+      }, utt, asr);
+      postStreamLog({
+        ok: true,
+        text: text,
+        base: asr.base,
+        model: asr.model,
+        modelLabel: (currentAsrModel() || {}).label || '',
+        langs: asr.langs,
+        anchor: asr.anchor,
+        context: asr.context,
+        hotWords: String(asr.hotWords || '').split(/[,，\s]+/).filter(Boolean),
+        sessionId: state.sessionId,
+        micLabel: (state.hf && state.hf.deviceLabel) || '',
+        peak: null,
+        audioMs: utt.durationMs,
+        audioBytes: sa.bytes,
+        startedAtMs: Math.round(Date.now() - utt.durationMs - ms),
+        metrics: {
+          totalMs: ms,
+          connectMs: Math.round(sa.connectMs || 0),
+          firstResultMs: sa.firstResultMs == null ? null : Math.round(sa.firstResultMs),
+          finishMs: ms,
+          partialCount: sa.partials
+        }
+      }).then(function () { loadLogs(); });
     }).catch(function (err) {
-      pushWarn('免提识别请求失败：' + (err && err.message ? err.message : err), true);
-      hfEvent('识别请求失败', '', 'warn');
+      fallback((err && err.message) || String(err));
+    });
+  }
+
+  /** 拿到文本之后：填框、记日志、走 EoU 决定何时发送（实时 / 文件转写共用） */
+  function afterHfText(text, meta, utt, asr) {
+    $('asrText').value = text || '';
+    if (!text) { hfEvent('识别为空', '', 'warn'); return; }
+    state.lastAsr = { text: text, metrics: meta, logId: meta.logId || '', model: asr.model };
+    hfEvent('识别', text.slice(0, 18) + (text.length > 18 ? '…' : ''));
+
+    state.hf.link.eouEval(text, utt.speechMs).then(function (d) {
+      if (!state.hfOn) return;
+      if (d.reject === 'filler') {
+        hfEvent('忽略语气词', d.text || '', 'warn');
+        return;
+      }
+      var wait = Math.max(0, Number(d.wait_ms) || 0);
+      hfEvent(d.is_end_of_turn ? 'EoU 说完' : 'EoU 可能没说完',
+        '等 ' + Math.round(wait) + 'ms · ' + (d.reason || ''), d.is_end_of_turn ? '' : 'warn');
+      scheduleVoiceSend({
+        text: text,
+        utt: utt,
+        decision: d,
+        dueAt: performance.now() + wait,
+        asrMs: meta.totalMs
+      });
     });
   }
 
@@ -1216,7 +1781,7 @@
       .then(function (st) {
         state.hfSrv = st;
         if (!st.running) throw new Error(st.error || 'VAD 服务未就绪');
-        return state.hf.start();
+        return state.hf.start(state.micId);
       })
       .then(function () {
         state.hfOn = true;
@@ -1224,10 +1789,12 @@
         state.hfLevel = [];
         btn.textContent = '⏹ 停止免提';
         btn.className = 'btn btn-danger';
-        $('hfNote').textContent = '免提中 · 说话即识别';
+        $('hfNote').textContent = '免提中 · ' + (state.hf.deviceLabel || '麦克风') + ' · 说话即识别';
         $('statusDot').className = 'status-dot running';
         setStatus('免提中');
-        setHint('免提已开：直接说话，停顿后自动识别；再点一次停止', 'live');
+        setHint(isStreamModel(collectAsr().model)
+          ? '免提已开（实时识别）：直接说话，停顿后自动识别；再点一次停止'
+          : '免提已开（文件转写）：直接说话，停顿后自动识别；再点一次停止', 'live');
         hfEvent('免提已开启');
         if ($('bargeIn').checked) stopPlayback();
       })
@@ -1247,6 +1814,7 @@
     var wasOn = state.hfOn;
     state.hfOn = false;
     cancelVoicePending(false);
+    if (state.hfAsr) { state.hfAsr.close(); state.hfAsr = null; }
     if (state.hf) state.hf.stop();
     $('btnHandsFree').textContent = '🎧 开始免提';
     $('btnHandsFree').className = 'btn btn-primary';
@@ -1277,6 +1845,8 @@
       onLevel: onHfLevel,
       onEvent: onHfEvent,
       onUtterance: onHfUtterance,
+      onUtterBegin: onHfUtterBegin,
+      onUtterPcm: function (i16) { if (state.hfAsr) state.hfAsr.push(i16); },
       onBargeIn: onHfBargeIn,
       onError: function (msg) {
         toast(msg, true);
@@ -1308,7 +1878,9 @@
       sampleRate: '16000',
       durationMs: String(res.durationMs),
       storeAudio: asr.storeAudio ? '1' : '0',
-      sessionId: state.sessionId
+      sessionId: state.sessionId,
+      micLabel: res.deviceLabel || '',
+      peak: res.peak == null ? '' : String(res.peak)
     });
     var t0 = performance.now();
     return fetch('/api/asr/transcribe?' + qs.toString(), {
@@ -1322,8 +1894,14 @@
   }
 
 
-  function runAsr(res) {
-    var asr = collectAsr();
+  function runAsr(res, override) {
+    var asr = override || collectAsr();
+    // 流式模型不能提交给文件转写接口（服务端会 400）。实时链路挂了的时候
+    // 会走到这里，自动换成同代 filetrans，别让这一轮白白作废。
+    if (isStreamModel(asr.model)) {
+      asr = Object.assign({}, asr, { model: 'qwen-audio-3.1-asr-flash-filetrans' });
+      pushWarn('实时模型没法走文件转写，本轮改用 qwen-audio-3.1-asr-flash-filetrans', true);
+    }
     if (!asr.apiKey) {
       switchTab('asr');
       setHint('缺少 ASR API Key：左侧 ASR 面板填一下', 'err');
@@ -1352,7 +1930,11 @@
       setMetric('m-asr', fmtMs(ms), metricClass(ms, 1500, 3500));
       var j = out.j || {};
       if (!out.ok || !j.ok) {
-        setHint('识别失败：' + (j.error || ('HTTP ' + out.status)), 'err');
+        var emsg = j.error || ('HTTP ' + out.status);
+        if (/ASR_RESPONSE_HAVE_NO_WORDS|NO_VALID_FRAGMENT/i.test(emsg)) {
+          emsg += '（音频里没有语音内容：麦克风静音、没说话，或语种选错）';
+        }
+        setHint('识别失败：' + emsg, 'err');
         setStatus('识别失败');
         toast('识别失败，详见上方提示', true);
         loadLogs();
@@ -1395,14 +1977,42 @@
     if (state.recording) return;
     if ($('bargeIn').checked) stopPlayback();
 
+    var asr = collectAsr();
+    var live = !!asr.apiKey && isStreamModel(asr.model);
+
     state.recorder = new Recorder();
     state.rms = [];
     state.recorder.onFrame = function (rms) { drawWave(rms); };
-    setHint('正在录音…再点一下结束', 'live');
-    setStatus('录音中');
+
+    if (live) {
+      $('asrText').value = '';      // 上一轮的文本留着会让人以为「这次没识别」
+      state.streamAsr = new StreamAsr(asr);
+      state.streamAsr.onPartial = function (full, cur, isEnd, n) {
+        var t = (full || '') + (cur || '');
+        if (!t) {
+          // 有事件没文字：多半是还在首字、或上游只回心跳。把计数亮出来便于定位
+          setHint('实时识别中…已收到 ' + n + ' 个事件，还没有文字', 'live');
+          return;
+        }
+        $('asrText').value = t;
+        setHint((isEnd ? '已识别 ' : '正在识别 ') + t.slice(-18) + (t.length > 18 ? '…' : ''), 'live');
+      };
+      state.streamAsr.start().catch(function (err) {
+        // 连不上就退回文件转写，别让用户这一轮白说
+        if (state.streamAsr) { state.streamAsr.close(); state.streamAsr = null; }
+        if (state.recorder) state.recorder.onPcm = null;
+        pushWarn('实时识别不可用，已回退文件转写：' + (err && err.message ? err.message : err), true);
+      });
+      state.recorder.onPcm = function (pcm) {
+        if (state.streamAsr) state.streamAsr.push(pcm);
+      };
+    }
+
+    setHint(live ? '实时识别中…说完点一下结束' : '正在录音…再点一下结束', 'live');
+    setStatus(live ? '录音中（实时识别）' : '录音中');
     $('statusDot').className = 'status-dot recording';
 
-    state.recorder.start().then(function () {
+    state.recorder.start(state.micId).then(function () {
       state.recording = true;
       $('micBtn').className = 'mic-btn rec';
       $('micBtn').textContent = '■';
@@ -1446,7 +2056,111 @@
       drawWave(null);
       return;
     }
+    // 全零 = 麦克风根本没推数据（虚拟声卡 / 被独占 / 系统禁用）。
+    // 这种音频发出去只会换来上游的 ASR_RESPONSE_HAVE_NO_WORDS，不如在这里说清楚。
+    if (res.peak === 0) {
+      var dev = res.deviceLabel || '当前麦克风';
+      setHint('录到的是纯静音：「' + dev + '」没有输出任何数据。先在上面的麦克风下拉换一个，或到 Windows 设置 → 系统 → 声音 → 输入 检查默认设备', 'err');
+      setStatus('麦克风无信号');
+      $('statusDot').className = 'status-dot';
+      toast('没有采集到任何声音，已拦下这条（否则只会得到「ASR 无词」）', true);
+      resetMicUi();
+      drawWave(null);
+      return;
+    }
+    if (res.peak < 0.004) {
+      toast('音量很低（峰值 ' + res.peak.toFixed(4) + '），可能识别不出，靠近麦克风再说一次', true);
+    }
+    if (state.streamAsr) { finishStreamAsr(res); return; }
     runAsr(res);
+  }
+
+  function postStreamLog(payload) {
+    return fetch('/api/asr/stream-log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (r) { return r.json(); }).catch(function () { return null; });
+  }
+
+  /**
+   * 实时识别收尾。用户体感的延迟就是「说完 → 出文本」这一段，
+   * 前面说话的几秒是边说边识别完的，不算等待。
+   */
+  function finishStreamAsr(res) {
+    var sa = state.streamAsr;
+    state.streamAsr = null;
+    if (!sa) { runAsr(res); return; }
+
+    var asr = collectAsr();
+    state.asrBusy = true;
+    $('micBtn').className = 'mic-btn busy';
+    $('micBtn').textContent = '⏳';
+    $('micBtn').disabled = true;
+    setStatus('实时识别收尾…');
+    setHint('实时识别收尾中…', 'live');
+    var t0 = performance.now();
+
+    sa.finish().then(function () {
+      var text = sa.text();
+      if (!text) throw new Error('实时识别没有返回文本');
+      var finishMs = Math.round(performance.now() - t0);
+      var meta = {
+        totalMs: finishMs,
+        connectMs: Math.round(sa.connectMs || 0),
+        firstResultMs: sa.firstResultMs == null ? null : Math.round(sa.firstResultMs),
+        finishMs: finishMs,
+        partials: sa.partials
+      };
+      state.lastAsr = { text: text, metrics: meta, logId: '', model: asr.model };
+      setMetric('m-asr', fmtMs(finishMs), metricClass(finishMs, 400, 900));
+      $('asrText').value = text;
+      setStatus('识别完成');
+      setHint('实时识别 ' + fmtDur(finishMs)
+        + '（连接 ' + meta.connectMs + 'ms · 首字 ' + (meta.firstResultMs == null ? '—' : meta.firstResultMs + 'ms')
+        + ' · ' + text.length + ' 字）', 'live');
+
+      postStreamLog({
+        ok: true,
+        text: text,
+        base: asr.base,
+        model: asr.model,
+        modelLabel: (currentAsrModel() || {}).label || '',
+        langs: asr.langs,
+        anchor: asr.anchor,
+        context: asr.context,
+        hotWords: String(asr.hotWords || '').split(/[,，\s]+/).filter(Boolean),
+        sessionId: state.sessionId,
+        micLabel: res.deviceLabel,
+        peak: res.peak,
+        audioMs: res.durationMs,
+        audioBytes: sa.bytes,
+        startedAtMs: Math.round(Date.now() - res.durationMs - finishMs),
+        metrics: {
+          totalMs: finishMs,
+          connectMs: meta.connectMs,
+          firstResultMs: meta.firstResultMs,
+          finishMs: finishMs,
+          partialCount: sa.partials
+        }
+      }).then(function (r) {
+        if (r && r.logId && state.lastAsr) state.lastAsr.logId = r.logId;
+        loadLogs();
+      });
+
+      if ($('autoSend').checked) sendTurn(text, 'asr');
+      else { setStatus('识别完成，待发送'); toast('识别完成，确认文本后点发送'); }
+    }).catch(function (err) {
+      var msg = err && err.message ? err.message : String(err);
+      pushWarn('实时识别失败，回退文件转写：' + msg, true);
+      var fb = collectAsr();
+      fb.model = 'qwen-audio-3.1-asr-flash-filetrans';
+      fb.name = fb.name || '文件转写';
+      runAsr(res, fb);
+    }).then(function () {
+      state.asrBusy = false;
+      resetMicUi();
+    });
   }
 
   /* ==================== 一轮对话 ==================== */
@@ -2553,8 +3267,15 @@
       var key = $('asrKey').value.trim() || $('llmKey').value.trim() || $('ttsKey').value.trim();
       var src = $('asrKey').value.trim() ? '（已是当前值）' : ($('llmKey').value.trim() ? '来自 LLM' : ($('ttsKey').value.trim() ? '来自 TTS' : ''));
       if (!key) return toast('LLM / TTS 面板里也还没填 Key', true);
-      $('asrKey').value = key;
+      setKeyField('asr', key);
       toast('已填入 Key ' + src);
+    });
+
+    // Key 填了就落盘，不用点「保存到资源池」也不会丢
+    ['llmKey', 'ttsKey', 'asrKey'].forEach(function (id) {
+      var kind = id.slice(0, -3);
+      $(id).addEventListener('input', function () { rememberKey(kind, this.value); });
+      $(id).addEventListener('change', function () { rememberKey(kind, this.value); });
     });
 
     ['llmUrl', 'llmModel', 'thinkEnabled', 'thinkStyle', 'thinkEffort', 'thinkBudget'].forEach(function (id) {
@@ -2567,7 +3288,18 @@
       refreshVoices();
     });
     $('ttsKind').addEventListener('change', syncTtsKind);
-    $('asrModel').addEventListener('change', syncAsrModelUi);
+    $('asrModel').addEventListener('change', function () {
+      syncAsrModelUi();
+      // 模型本身就是链路的开关（实时流式 / 文件转写）。不写回去的话，
+      // 用户切到实时、刷新后又被换回文件转写，只会觉得「怎么还是慢」。
+      var rec = null;
+      for (var i = 0; i < state.asr.length; i++) if (state.asr[i].id === state.activeAsr) rec = state.asr[i];
+      if (rec) {
+        rec.model = $('asrModel').value;
+        persistAsr();
+        renderPool();
+      }
+    });
     $('asrLangs').addEventListener('click', function (e) {
       var btn = e.target.closest('.chip-btn');
       if (!btn) return;
@@ -2694,6 +3426,7 @@
 
   function init() {
     loadStore();
+    state.micId = safeGet('voice.mic', '') || '';
     restoreCfg();
     restoreSession();
     bindEvents();
@@ -2715,6 +3448,14 @@
     updateThinkPreview();
     drawWave(null);
     resetMicUi();
+    refreshMicList(false);
+    if ($('micDevice')) $('micDevice').addEventListener('change', pickMicDevice);
+    if ($('btnMicRefresh')) {
+      $('btnMicRefresh').addEventListener('click', function () { refreshMicList(true); });
+    }
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', function () { refreshMicList(false); });
+    }
     drawTimeline();
     initHandsFree();
     loadVadStatus(true);

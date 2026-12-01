@@ -255,6 +255,7 @@
     this.allowMerge = false;
 
     this.state = 'IDLE';
+    this.deviceLabel = '';
     this.prob = 0;
     this.volume = 0;
     this.threshold = 0;
@@ -263,7 +264,7 @@
     this.bargeIn = true;
   }
 
-  HandsFree.prototype.start = function () {
+  HandsFree.prototype.start = function (deviceId) {
     var self = this;
     if (this.capturing) return Promise.resolve();
     return this.link.connect().then(function (ready) {
@@ -272,11 +273,19 @@
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('浏览器不支持麦克风采集（需 https 或 localhost）');
       }
-      return navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      var audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+      if (deviceId) audio.deviceId = { exact: deviceId };
+      return navigator.mediaDevices.getUserMedia({ audio: audio }).catch(function (err) {
+        if (!deviceId) throw err;
+        // 选过的设备不在了：退回系统默认，总比开不了免提强
+        return navigator.mediaDevices.getUserMedia({
+          audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
       });
     }).then(function (stream) {
       self.stream = stream;
+      var tr = stream.getAudioTracks()[0];
+      self.deviceLabel = (tr && tr.label) || '';
       var AC = window.AudioContext || window.webkitAudioContext;
       self.ac = new AC();
       self.rate = self.ac.sampleRate || 48000;
@@ -334,6 +343,8 @@
     if (this.utt) {
       this.utt.chunks.push(i16);
       this.utt.samples += i16.length;
+      // 实时 ASR 跟着吃同一份音频，保证它和最终落盘的段完全对得上
+      if (this.o.onUtterPcm) this.o.onUtterPcm(i16);
       if (this.utt.samples > 16000 * MAX_UTTER_MS / 1000) {
         this._finishUtterance({ speechMs: MAX_UTTER_MS, silenceMs: 0, eou: { wait_ms: 0, category: 'long' } },
           performance.now(), 'too_long');
@@ -431,6 +442,8 @@
       continued: !!merge,
       startedAt: now
     };
+    // 开口即建连：后面的建连耗时与用户说话并行，等闭口时连接一般已经 task-started
+    if (this.o.onUtterBegin) this.o.onUtterBegin(chunks.slice(), samples, !!merge);
   };
 
   HandsFree.prototype._finishUtterance = function (msg, now, why) {
@@ -493,6 +506,7 @@
     try { if (this.ac) this.ac.close(); } catch (e) { /* 忽略 */ }
     try { if (this.stream) this.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* 忽略 */ }
     this.ac = null; this.proc = null; this.src = null; this.sink = null; this.stream = null;
+    this.deviceLabel = '';
     this.link.close();
     if (this.o.onStop) this.o.onStop();
   };

@@ -712,6 +712,14 @@
           <div class="sec-title cyan"><i></i>说话</div>
           <div class="sec-note">点一下开始，再点一下结束（最长 60s）</div>
         </div>
+        <div class="field" style="margin-bottom:0">
+          <label class="lbl">麦克风（默认跟随 Windows）</label>
+          <div style="display:grid;grid-template-columns:1fr max-content;gap:7px">
+            <select id="micDevice"><option value="">系统默认</option></select>
+            <button class="btn btn-sm" id="btnMicRefresh" style="white-space:nowrap" title="重新请求权限并刷新设备列表">刷新</button>
+          </div>
+        </div>
+        <div class="sec-note" style="margin:4px 0 8px">录出来是纯静音时先看这里：Windows 常把默认输入抢给虚拟声卡（Steam / Virtual Desktop / Oculus）。</div>
         <div class="rec-bar">
           <button class="mic-btn" id="micBtn" title="开始录音">🎙</button>
           <canvas id="recCanvas" height="46"></canvas>

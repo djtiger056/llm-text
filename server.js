@@ -7,6 +7,7 @@ import { createReadStream, existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { spawn } from 'child_process';
 import net from 'net';
+import { WebSocketServer, WebSocket as WsClient } from 'ws';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
 import { runToolProbes, PROBES, DEFAULT_PROBE_IDS, selectProbes } from './tool-probe.js';
 import {
@@ -3662,6 +3663,13 @@ const ASR_MODELS = [
     note: '19 语种；支持方言保留、即时热词、上下文增强'
   },
   {
+    id: 'qwen-audio-3.1-asr-flash-streaming',
+    label: 'Qwen-Audio 3.1 ASR 实时流式（低延迟）',
+    streaming: true,
+    maxLangs: 4, context: true, keepDialect: true, vocabulary: true, diarization: false,
+    note: '边说边出字；延迟约 0.3~0.6s（文件转写要 2s+）；不支持说话人分离'
+  },
+  {
     id: 'qwen-audio-3.0-asr-flash-filetrans',
     label: 'Qwen-Audio 3.0 ASR',
     fileField: 'file_urls', maxLangs: 4, context: true, keepDialect: false, vocabulary: true, diarization: true,
@@ -4073,6 +4081,9 @@ app.post('/api/asr/transcribe', express.raw({ type: () => true, limit: '40mb' })
   const modelId = String(q.model || ASR_MODELS[0].id);
   const model = asrModelMap.get(modelId);
   if (!model) return res.status(400).json({ error: `未知 ASR 模型：${modelId}` });
+  if (model.streaming) {
+    return res.status(400).json({ error: `${modelId} 是实时流式模型，要走 /ws/asr 通道，不能按文件转写提交` });
+  }
 
   const langParse = parseAsrLangs(q.langs, model);
   const warnings = [];
@@ -4101,12 +4112,17 @@ app.post('/api/asr/transcribe', express.raw({ type: () => true, limit: '40mb' })
   const inFile = q.storeAudio === '0'
     ? null
     : await saveLogAudio(runId, 'in', audio, { sampleRate: config.sampleRate });
+  // 采集端自检结果：哪个麦克风录的、峰值多少。
+  // 静音录音（peak=0）最典型的原因是 Windows 默认输入被切到了虚拟声卡，光看上游报错看不出来。
+  const clientPeak = Number(q.peak);
   const audioMeta = {
     input: inFile,
     bytes: audio.length,
     mime: config.mime,
     sampleRate: config.sampleRate,
-    durationMs: config.clientDurationMs || null
+    durationMs: config.clientDurationMs || null,
+    micLabel: String(q.micLabel || '').slice(0, 120) || null,
+    peak: q.peak == null || q.peak === '' || !Number.isFinite(clientPeak) ? null : clientPeak
   };
 
   try {
@@ -4215,6 +4231,71 @@ app.post('/api/asr/transcribe', express.raw({ type: () => true, limit: '40mb' })
     });
     res.status(502).json({ error: message, logId: runId, warnings });
   }
+});
+
+/**
+ * POST /api/asr/stream-log —— 实时流式识别结束后补一条日志
+ * 流式链路里音频不经过 Node（浏览器 → /ws/asr → DashScope），
+ * 所以指标由前端回传；不补这条 /logs 里就看不到语音输入了。
+ */
+app.post('/api/asr/stream-log', express.json({ limit: '2mb' }), async (req, res) => {
+  const b = req.body || {};
+  const runId = newLogId('asr');
+  const now = Date.now();
+  const startedAtMs = Number(b.startedAtMs) > 0 ? Number(b.startedAtMs) : now;
+  const text = String(b.text || '').slice(0, 20000);
+  const m = b.metrics && typeof b.metrics === 'object' ? b.metrics : {};
+  const totalMs = Number(m.totalMs) || Math.max(0, now - startedAtMs);
+  const audioMs = Number(b.audioMs) || null;
+  const peak = Number(b.peak);
+
+  const doc = {
+    v: 1,
+    kind: 'asr',
+    via: 'stream',
+    runId,
+    sessionId: String(b.sessionId || '').slice(0, 48) || null,
+    startedAt: new Date(startedAtMs).toISOString(),
+    startedAtMs,
+    finishedAt: new Date(now).toISOString(),
+    durationMs: Math.max(0, now - startedAtMs),
+    ok: !!b.ok && !!text,
+    user: { text, source: 'asr' },
+    assistant: { text: '', reasoning: '', chars: 0 },
+    config: {
+      base: String(b.base || 'https://dashscope.aliyuncs.com'),
+      model: String(b.model || ''),
+      modelLabel: String(b.modelLabel || ''),
+      langs: Array.isArray(b.langs) ? b.langs.slice(0, 8) : [],
+      anchor: b.anchor !== false,
+      context: String(b.context || '').slice(0, 400),
+      hotWords: Array.isArray(b.hotWords) ? b.hotWords.slice(0, 50) : [],
+      transport: 'websocket'
+    },
+    metrics: {
+      totalMs,
+      asrMs: totalMs,
+      connectMs: Number(m.connectMs) || null,
+      firstResultMs: Number(m.firstResultMs) || null,
+      finishMs: Number(m.finishMs) || null,
+      partialCount: Number(m.partialCount) || 0,
+      audioMs
+    },
+    audio: {
+      input: null,                    // 流式不出音频文件：不落盘，避免每次对话都写一份 PCM
+      bytes: Number(b.audioBytes) || null,
+      mime: 'audio/pcm',
+      sampleRate: 16000,
+      durationMs: audioMs,
+      micLabel: String(b.micLabel || '').slice(0, 120) || null,
+      peak: Number.isFinite(peak) ? peak : null
+    },
+    errors: Array.isArray(b.errors) ? b.errors.map((e) => String(e).slice(0, 400)) : [],
+    warnings: Array.isArray(b.warnings) ? b.warnings.map((w) => String(w).slice(0, 300)) : [],
+    trace: []
+  };
+  await writeRunLog(doc);
+  res.json({ ok: true, logId: runId });
 });
 
 /* ==========================================================================
@@ -4582,6 +4663,127 @@ const httpServer = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
     .catch((err) => console.warn('  ⚠️  VAD 服务启动异常:', err && err.message ? err.message : err));
 });
 
+/* ---------------- /ws/asr：实时 ASR 的鉴权代理 ----------------
+ * 浏览器的 WebSocket 不能带 Authorization 头（DashScope 只在握手阶段认这个头），
+ * 所以由 Node 代连上游。约定：连上后前端先发一条 {type:'init', key, base}，
+ * 之后所有帧原样双向透传 —— run-task / finish-task 由前端构造，代理层不掺和协议细节。
+ */
+const asrWs = new WebSocketServer({ noServer: true });
+
+/* 实时 ASR 的事件流水：一次会话一个文件，出问题时不用让用户复述「刚才说了啥」。
+ * 上游 result-generated 的中间/最终文本、前端推了多少音频、task-failed 的原始错误，全在里面。 */
+const WS_ASR_DIR = join(__dirname, 'logs', 'ws-asr');
+const WS_ASR_KEEP = 80;
+
+async function saveAsrWsTrace(trace) {
+  try {
+    await mkdir(WS_ASR_DIR, { recursive: true });
+    await writeFile(join(WS_ASR_DIR, `${trace.id}.json`), JSON.stringify(trace, null, 2), 'utf8');
+    const names = (await readdir(WS_ASR_DIR)).filter((n) => n.endsWith('.json')).sort();
+    while (names.length > WS_ASR_KEEP) {
+      await unlink(join(WS_ASR_DIR, names.shift())).catch(() => { /* 已被清理 */ });
+    }
+  } catch { /* 诊断日志失败不影响识别 */ }
+}
+
+
+/** https://dashscope.aliyuncs.com → wss://dashscope.aliyuncs.com/api-ws/v1/inference */
+function asrWsUrlOf(base) {
+  const raw = String(base || 'https://dashscope.aliyuncs.com').trim().replace(/\/+$/, '');
+  const wsBase = raw.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+  return wsBase + '/api-ws/v1/inference';
+}
+
+function handleAsrUpgrade(req, socket, head) {
+  asrWs.handleUpgrade(req, socket, head, (client) => {
+    let upstream = null;
+    let settled = false;
+    const trace = {
+      id: 'ws-' + Date.now().toString(36) + '-' + randomUUID().slice(0, 6),
+      at: new Date().toISOString(),
+      client: { init: null, texts: [], bytes: 0, chunks: 0 },
+      upstream: { events: [], bytes: 0, frames: 0 },
+      error: null
+    };
+
+    const closeBoth = () => {
+      if (settled) return;
+      settled = true;
+      try { if (upstream && upstream.readyState <= 1) upstream.close(); } catch { /* 已断开 */ }
+      try { if (client.readyState <= 1) client.close(); } catch { /* 已断开 */ }
+      if (trace.upstream.frames || trace.error) saveAsrWsTrace(trace);
+    };
+    const fail = (message) => {
+      trace.error = message;
+      try { client.send(JSON.stringify({ type: 'proxy-error', message })); } catch { /* 已断开 */ }
+      closeBoth();
+    };
+
+    client.on('message', (data, isBinary) => {
+      // 第一条必须是 init：之后再出现文本帧就是 run-task / finish-task，直接透传
+      if (!upstream) {
+        if (isBinary) return fail('第一条消息必须是 init JSON');
+        let init = null;
+        try { init = JSON.parse(data.toString()); } catch { return fail('init 不是合法 JSON'); }
+        if (!init || init.type !== 'init' || !init.key) return fail('init 缺少 api key');
+        // 只记元信息，key 本身不入日志
+        trace.client.init = { type: init.type, base: init.base || '', keyLen: String(init.key).length };
+        const url = asrWsUrlOf(init.base);
+        trace.upstream.url = url;
+        try {
+          upstream = new WsClient(url, { headers: { Authorization: `Bearer ${init.key}` } });
+        } catch (err) {
+          return fail('连接上游失败：' + (err && err.message ? err.message : err));
+        }
+        upstream.on('open', () => {
+          try { client.send(JSON.stringify({ type: 'proxy-open' })); } catch { /* 已断开 */ }
+        });
+        upstream.on('message', (d, bin) => {
+          if (bin) {
+            trace.upstream.bytes += d.length || 0;
+            trace.upstream.frames += 1;
+          } else {
+            const s = d.toString();
+            trace.upstream.frames += 1;
+            // 上游事件都记；中间结果可能很多，截断单条长度防止文件爆炸
+            try {
+              const j = JSON.parse(s);
+              const ev = (j.header && j.header.event) || 'unknown';
+              const sen = (j.payload && j.payload.output && j.payload.output.sentence) || null;
+              trace.upstream.events.push(sen
+                ? { ev, t: sen.text, end: !!sen.sentence_end, hb: !!sen.heartbeat }
+                : { ev, h: s.slice(0, 300) });
+            } catch {
+              trace.upstream.events.push({ ev: 'raw', h: s.slice(0, 300) });
+            }
+          }
+          if (client.readyState === 1) client.send(d, { binary: bin });
+        });
+        upstream.on('close', (code, reason) => {
+          const text = reason && reason.length ? reason.toString() : '';
+          trace.upstream.close = { code, reason: text };
+          try { client.send(JSON.stringify({ type: 'proxy-close', code, reason: text })); } catch { /* 已断开 */ }
+          closeBoth();
+        });
+        upstream.on('error', (err) => {
+          fail('上游连接错误：' + (err && err.message ? err.message : err));
+        });
+        return;
+      }
+      if (isBinary) {
+        trace.client.bytes += data.length || 0;
+        trace.client.chunks += 1;
+      } else {
+        const s = data.toString();
+        try { trace.client.texts.push(JSON.parse(s)); } catch { trace.client.texts.push(s.slice(0, 300)); }
+      }
+      if (upstream.readyState === 1) upstream.send(data, { binary: isBinary });
+    });
+    client.on('close', closeBoth);
+    client.on('error', closeBoth);
+  });
+}
+
 /* ---------------- /ws/vad：把浏览器的 WebSocket 原样转发给 Python 侧车 ----------------
  * 不做帧解析，直接转发握手请求 + 双向 pipe，避免在 Node 里引入 ws 依赖。
  * 好处是页面只认 3210 一个源，不用为第二个端口处理跨域 / 代理。
@@ -4589,6 +4791,10 @@ const httpServer = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
 httpServer.on('upgrade', (req, socket, head) => {
   let pathname = '';
   try { pathname = new URL(req.url, 'http://127.0.0.1').pathname; } catch { pathname = ''; }
+  if (pathname === '/ws/asr') {
+    handleAsrUpgrade(req, socket, head);
+    return;
+  }
   if (pathname !== '/ws/vad') {
     socket.destroy();
     return;
