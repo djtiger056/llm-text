@@ -945,6 +945,12 @@
     checkHealth();
     bindBankRefresh();
 
+    // 从监控抽屉的「模型验真」跳转过来时带 ?model=，覆盖默认模型
+    try {
+      var qModel = new URLSearchParams(location.search).get('model') || '';
+      if (qModel && $('modelName')) $('modelName').value = qModel;
+    } catch (e) { /* 参数不可解析时忽略 */ }
+
     // ?id=<runId> 直接打开某条历史（可收藏 / 分享单次结果）
     var autoId = '';
     try { autoId = new URLSearchParams(location.search).get('id') || ''; } catch (e) { autoId = ''; }

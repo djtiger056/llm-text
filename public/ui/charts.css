@@ -1,0 +1,162 @@
+/* LLMCharts 主题 — 全部颜色取自 tokens.css 的 CSS 变量 */
+.llm-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--ui-font-sans);
+  font-size: 11px;
+}
+
+.llm-chart text {
+  fill: var(--ui-text-secondary);
+  user-select: none;
+}
+
+/* 网格与坐标轴 */
+.llm-chart .llm-grid line {
+  stroke: var(--ui-border);
+  stroke-width: 1;
+  shape-rendering: crispEdges;
+}
+
+.llm-chart .llm-axis-y,
+.llm-chart .llm-axis-x,
+.llm-chart .llm-hm-col,
+.llm-chart .llm-hm-rowlabel {
+  fill: var(--ui-text-muted);
+}
+
+.llm-empty {
+  fill: var(--ui-text-muted);
+  font-size: 12px;
+}
+
+/* 折线 */
+.llm-chart .llm-line-path {
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.llm-chart .llm-dot {
+  opacity: 0;
+  stroke: var(--ui-bg);
+  stroke-width: 1.5;
+  cursor: pointer;
+  transition: opacity .12s ease;
+}
+
+.llm-chart .llm-dot:focus-visible,
+.llm-chart .llm-overlay:focus-visible,
+.llm-chart .llm-hm-row:focus-visible {
+  outline: none;
+  stroke: var(--ui-accent-strong);
+  stroke-width: 2;
+  opacity: 1;
+}
+
+.llm-chart .llm-threshold line {
+  stroke-dasharray: 5 4;
+  stroke-width: 1.5;
+}
+
+.llm-chart .llm-threshold-label {
+  font-size: 10px;
+}
+
+/* 图例 */
+.llm-chart .llm-legend text {
+  fill: var(--ui-text-secondary);
+}
+
+/* 悬停 */
+.llm-chart .llm-hover-line {
+  stroke: var(--ui-border-strong);
+  stroke-dasharray: 3 3;
+}
+
+.llm-chart .llm-hover-dot {
+  stroke: var(--ui-bg);
+  stroke-width: 2;
+}
+
+.llm-chart .llm-overlay {
+  cursor: crosshair;
+  outline-offset: 2px;
+}
+
+/* 热力图 */
+.llm-hm-cell {
+  fill: var(--ui-surface-hover);
+  stroke: var(--ui-border);
+  stroke-width: 1;
+}
+
+.llm-hm-cell.ok    { fill: color-mix(in srgb, var(--ui-ok) 55%, transparent);     stroke: var(--ui-ok); }
+.llm-hm-cell.warn  { fill: color-mix(in srgb, var(--ui-warn) 55%, transparent);   stroke: var(--ui-warn); }
+.llm-hm-cell.bad   { fill: color-mix(in srgb, var(--ui-bad) 55%, transparent);    stroke: var(--ui-bad); }
+.llm-hm-cell.info  { fill: color-mix(in srgb, var(--ui-accent) 45%, transparent); stroke: var(--ui-accent); }
+.llm-hm-cell.empty { fill: var(--ui-surface); stroke-dasharray: 3 3; }
+
+.llm-hm-row.clickable {
+  cursor: pointer;
+}
+
+.llm-hm-row.clickable:hover .llm-hm-rowlabel {
+  fill: var(--ui-accent-strong);
+}
+
+/* Sparkline */
+.llm-chart.llm-spark .llm-spark-path {
+  stroke: var(--ui-accent);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.llm-chart.llm-spark .llm-spark-dot {
+  fill: var(--ui-accent-strong);
+}
+
+/* 健康度环 */
+.llm-donut-track {
+  fill: none;
+  stroke: var(--ui-border);
+  stroke-width: 8;
+}
+
+.llm-donut-arc {
+  fill: none;
+  stroke-width: 8;
+  stroke-linecap: round;
+  animation: llm-donut-in .6s ease-out both;
+}
+
+.llm-donut-arc.no-anim {
+  animation: none;
+}
+
+@keyframes llm-donut-in {
+  from { stroke-dashoffset: var(--llm-donut-from, 0); }
+}
+
+.llm-donut-value {
+  fill: var(--ui-text);
+  font-size: 18px;
+  font-weight: 600;
+  font-family: var(--ui-font-mono);
+}
+
+.llm-donut-label {
+  fill: var(--ui-text-muted);
+  font-size: 10px;
+}
+
+/* 降低动效：不播放任何持续动画 */
+@media (prefers-reduced-motion: reduce) {
+  .llm-chart * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

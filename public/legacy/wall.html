@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>渠道监控 · 中控大屏</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/legacy/monitor.css">
+</head>
+<body class="wall">
+  <div class="wall-fx" aria-hidden="true"></div>
+  <div class="wall-top">
+    <div class="wall-title">
+      <i class="title-mark"></i>
+      <span class="title-cn">渠道健康监控 <em>/</em> 中控大屏</span>
+      <span class="title-en">CHANNEL HEALTH · OPS CENTER</span>
+    </div>
+    <div class="wall-live"><i class="pulse"></i><span id="liveText">连接中</span></div>
+    <div class="sys-badge" id="sysBadge">系统自检中</div>
+    <div class="wall-meta">
+      <span>数据延迟 <b id="delay">—</b></span>
+      <span>第 <b id="pageText">1/1</b> 页</span>
+      <span class="wall-clock" id="clock">--:--:--</span>
+      <button class="m-btn sm ghost kiosk-hide" id="motionToggle" title="暂停/继续动效（P 键）" aria-label="暂停或继续动效">暂停动效</button>
+      <a class="m-btn sm ghost kiosk-hide" href="/monitor.html">渠道管理</a>
+      <a class="m-btn sm ghost kiosk-hide" id="backLink" href="/">测速工具</a>
+      <button class="m-btn sm ghost kiosk-only" id="kioskExit" title="退出大屏模式（Esc）">退出大屏</button>
+    </div>
+  </div>
+
+  <div class="wall-kpis" id="kpis"></div>
+
+  <div class="wall-main">
+    <div class="wall-left">
+      <div class="cards" id="cards"></div>
+      <div class="trend" id="trend"></div>
+    </div>
+    <div class="wall-side">
+      <div class="side-card" style="flex:1;">
+        <div class="side-head">
+          <h2>需要关注</h2>
+          <span class="count" id="incCount">0 条</span>
+        </div>
+        <div class="side-list" id="incidents"></div>
+      </div>
+      <div class="side-card" style="flex:0 0 auto; max-height:38%;">
+        <div class="side-head"><h2>最近异常</h2></div>
+        <div class="side-list" id="events"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="heat" id="heat"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const q = new URLSearchParams(location.search);
+    const TOKEN = q.get('token') || (() => {
+      try { return localStorage.getItem('llm-monitor-token-v1') || ''; } catch { return ''; }
+    })();
+    if (TOKEN) {
+      try { localStorage.setItem('llm-monitor-token-v1', TOKEN); } catch { /* 忽略 */ }
+    }
+    if (q.get('kiosk') === '1') document.body.classList.add('kiosk');
+    const API = (p) => p + (p.includes('?') ? '&' : '?') + (TOKEN ? 'token=' + encodeURIComponent(TOKEN) : '');
+
+    /* 大屏（kiosk）会隐藏顶部入口；Esc 或「退出大屏」必须能出来，否则现场投屏后没有出口 */
+    function exitKiosk() {
+      document.body.classList.remove('kiosk');
+      try {
+        const u = new URL(location.href);
+        u.searchParams.delete('kiosk');
+        history.replaceState(null, '', u.pathname + u.search + u.hash);
+      } catch { /* 忽略 */ }
+      if (document.fullscreenElement && document.exitFullscreen) {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && document.body.classList.contains('kiosk')) exitKiosk();
+    });
+    if ($('kioskExit')) $('kioskExit').addEventListener('click', exitKiosk);
+    if ($('backLink')) {
+      try {
+        const ref = document.referrer ? new URL(document.referrer) : null;
+        if (ref && ref.origin === location.origin && !/\/(monitor|wall)\.html$/.test(ref.pathname)) {
+          $('backLink').href = ref.pathname + ref.search;
+        }
+      } catch { /* 保持默认根路径 */ }
+    }
+
+    const STATE_ORDER = { down: 0, degraded: 1, recovering: 2, unknown: 3, up: 4 };
+    const STATE_CLASS = { up: 's-up', degraded: 's-degraded', down: 's-down', recovering: 's-recovering', unknown: 's-unknown' };
+    const TREND_COLORS = ['#818cf8', '#34d399', '#fbbf24', '#f472b6', '#60a5fa', '#a78bfa', '#2dd4bf', '#fb923c'];
+
+    function pageSize() {
+      if (window.innerWidth >= 1500) return 12;
+      if (window.innerWidth >= 1100) return 9;
+      return 6;
+    }
+
+    let S = null;
+    let page = 0;
+    let receivedAt = 0;
+    let paused = false;
+    let eventSource = null;
+
+    // 动效偏好：系统 reduced-motion 与手动暂停都关闭装饰性动画
+    const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motionOff = () => reduceMotion || paused;
+    const raf = window.requestAnimationFrame.bind(window);
+
+    const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const pad = (n) => String(n).padStart(2, '0');
+    const clockText = (ts) => { const d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
+    const ago = (ts) => {
+      if (!ts) return '—';
+      const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+      if (s < 60) return s + 's 前';
+      if (s < 3600) return Math.round(s / 60) + 'm 前';
+      return Math.round(s / 3600) + 'h 前';
+    };
+    const pct = (v) => (v == null ? '—' : (v * 100).toFixed(v >= 0.995 ? 1 : 2) + '%');
+    const ms = (v) => (v == null ? '—' : (v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms'));
+
+    function sortedCards() {
+      const cards = (S && S.cards) ? S.cards.slice() : [];
+      return cards.sort((a, b) => {
+        const d = (STATE_ORDER[a.state] ?? 9) - (STATE_ORDER[b.state] ?? 9);
+        if (d) return d;
+        return String(a.channel + a.model).localeCompare(String(b.channel + b.model), 'zh-CN');
+      });
+    }
+
+    function pageCount() {
+      return Math.max(1, Math.ceil(sortedCards().length / pageSize()));
+    }
+
+    // 数字从 0 滚到目标值；只改 textContent，不触发布局属性
+    function tickNum(el) {
+      if (!el) return;
+      const target = Number(el.dataset.num);
+      if (!Number.isFinite(target) || motionOff()) { el.textContent = el.dataset.text || ''; return; }
+      const dur = 700, t0 = performance.now();
+      const fmt = (v) => (Number.isInteger(target) ? Math.round(v) : v.toFixed(2));
+      const step = (now) => {
+        if (motionOff()) { el.textContent = el.dataset.text || ''; return; }
+        const p = Math.min(1, (now - t0) / dur);
+        el.textContent = fmt(target * (1 - Math.pow(1 - p, 3)));
+        if (p < 1) raf(step);
+        else el.textContent = el.dataset.text || '';
+      };
+      el.textContent = fmt(0);
+      raf(step);
+    }
+
+    let firstKpiRender = true;
+    function renderKpis() {
+      if (!S) return;
+      const s = S.summary || {};
+      const avail = s.availability;
+      const p95 = s.p95;
+      const cells = [
+        ['渠道总数', s.total ?? 0, ''],
+        ['在线', s.up ?? 0, 'ok'],
+        ['降级', s.degraded ?? 0, s.degraded ? 'warn' : ''],
+        ['故障', s.down ?? 0, s.down ? 'bad' : ''],
+        ['24h 可用率', avail == null ? '—' : (avail * 100).toFixed(2) + '<small>%</small>', avail != null && avail < 0.99 ? 'warn' : 'ok'],
+        ['P95 首包', p95 == null ? '—' : (p95 >= 1000 ? (p95 / 1000).toFixed(2) + '<small>s</small>' : Math.round(p95) + '<small>ms</small>'), '']
+      ];
+      const box = $('kpis');
+      box.innerHTML = cells.map(([k, v, cls]) => {
+        // 纯整数才做数字滚动；带 <small> 单位的值保留原 HTML
+        const numeric = typeof v === 'number' || /^\d+$/.test(String(v));
+        const inner = numeric
+          ? '<span class="num" data-num="' + Number(v) + '" data-text="' + v + '">' + v + '</span>'
+          : v;
+        return '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + cls + '">' + inner + '</div></div>';
+      }).join('');
+      // 仅首次入场滚动；后续 SSE 刷新直接显示，避免数字反复跳动
+      if (firstKpiRender) {
+        firstKpiRender = false;
+        box.querySelectorAll('.num').forEach(tickNum);
+      }
+      const badge = $('sysBadge');
+      if (badge) {
+        const down = s.down ?? 0, degraded = s.degraded ?? 0;
+        const next = down > 0 ? 'bad' : degraded > 0 ? 'warn' : 'ok';
+        const html = down > 0 ? '<i class="pulse"></i>系统告警 · ' + down + ' 个故障'
+          : degraded > 0 ? '<i class="pulse"></i>注意 · ' + degraded + ' 个降级'
+          : '<i class="pulse"></i>系统正常';
+        if (badge.dataset.state !== next) {
+          badge.className = 'sys-badge ' + next;
+          badge.dataset.state = next;
+          badge.innerHTML = html;
+          badge.classList.add('badge-swap');
+          setTimeout(() => badge.classList.remove('badge-swap'), 450);
+        }
+      }
+    }
+
+    function errorLine(c) {
+      if (c.state === 'down' || c.state === 'degraded') {
+        const label = c.lastErrorLabel || c.lastErrorKind || (c.state === 'down' ? '故障' : '降级');
+        const detail = c.lastErrorMsg ? ' · ' + c.lastErrorMsg : '';
+        return '<div class="ch-err" title="' + esc(label + detail) + '">' + esc(label) + esc(detail) + '</div>';
+      }
+      if (c.state === 'up') return '<div class="ch-err calm">连续正常' + (c.lastOkAt ? ' · 最近成功 ' + ago(c.lastOkAt) : '') + '</div>';
+      if (c.state === 'recovering') return '<div class="ch-err calm">恢复观察中 · 等待连续成功确认</div>';
+      return '<div class="ch-err calm">等待首次探测</div>';
+    }
+
+    function cardHtml(c, i) {
+      const scoreCls = c.score >= 80 ? 'ok' : (c.score >= 60 ? 'warn' : 'bad');
+      const stateCls = STATE_CLASS[c.state] || 's-unknown';
+      return '<div class="ch-card s-' + esc(c.state) + '" data-id="' + esc(c.id) + '" style="--i:' + (i || 0) + '">' +
+        '<i class="card-sweep" aria-hidden="true"></i>' +
+        '<div class="ch-head">' +
+          '<i class="dot ' + (c.state === 'up' ? 'ok' : c.state === 'degraded' ? 'warn' : c.state === 'down' ? 'bad' : c.state === 'recovering' ? 'recover' : '') + '"></i>' +
+          '<div class="ch-name" title="' + esc(c.channel) + '">' + esc(c.channel) + '</div>' +
+          '<span class="ch-state ' + stateCls + '">' + esc(c.stateLabel || c.state) + '</span>' +
+        '</div>' +
+        '<div class="ch-model" title="' + esc(c.model) + '">' + esc(c.model) + '</div>' +
+        '<div class="ch-mid">' +
+          '<div class="ch-score ' + scoreCls + '" style="--pct:' + Math.max(0, Math.min(100, Math.round(c.score || 0))) + '"><span>' + Math.round(c.score || 0) + '</span><small>健康度</small></div>' +
+          '<div class="ch-metrics">' +
+            '可用率 <b>' + pct(c.availability) + '</b><br>' +
+            'P95 <b>' + ms(c.p95) + '</b> · <b>' + ago(c.lastProbeAt) + '</b>' +
+          '</div>' +
+        '</div>' +
+        errorLine(c) +
+      '</div>';
+    }    function renderCards() {
+      if (!S) return;
+      const all = sortedCards();
+      const pages = Math.max(1, Math.ceil(all.length / pageSize()));
+      if (page >= pages) page = 0;
+      $('pageText').textContent = (page + 1) + '/' + pages;
+      const size = pageSize();
+      const slice = all.slice(page * size, page * size + size);
+      if (!slice.length) {
+        $('cards').innerHTML = '<div class="empty" style="grid-column:1/-1;"><b>还没有配置渠道</b><span>去 <a href="/monitor.html" style="color:#818cf8">渠道管理</a> 添加第一个渠道，探测结果会自动出现在这里。</span></div>';
+        return;
+      }
+      $('cards').innerHTML = slice.map((c, i) => cardHtml(c, i)).join('');
+    }
+
+    function renderIncidents() {
+      if (!S) return;
+      const list = (S.incidents || []).slice(0, 6);
+      $('incCount').textContent = (S.incidents || []).length + ' 条';
+      if (!list.length) {
+        $('incidents').innerHTML = '<div class="muted" style="font-size:0.76rem;padding:6px 0;">当前没有未恢复事件</div>';
+        return;
+      }
+      $('incidents').innerHTML = list.map((i) => {
+        const mins = Math.max(1, Math.round((Date.now() - i.startedAt) / 60000));
+        const why = (i.causeLabel || i.cause || '异常') + (i.detail ? ' · ' + i.detail : '');
+        return '<div class="inc-item ' + (i.severity === 'warning' ? 'warn' : '') + '">' +
+          '<div class="inc-name" title="' + esc(i.channel + ' / ' + i.model) + '">' + esc(i.channel) + ' · ' + esc(i.model) + '</div>' +
+          '<div class="inc-why" title="' + esc(why) + '">' + esc(why) + '</div>' +
+          '<div class="inc-time">已持续 ' + mins + ' 分钟</div>' +
+        '</div>';
+      }).join('');
+    }
+
+    function renderEvents() {
+      if (!S) return;
+      const list = (S.cards || [])
+        .filter((c) => c.state === 'down' || c.state === 'degraded')
+        .sort((a, b) => (b.lastProbeAt || 0) - (a.lastProbeAt || 0))
+        .slice(0, 5);
+      if (!list.length) {
+        $('events').innerHTML = '<div class="muted" style="font-size:0.76rem;padding:6px 0;">最近没有异常</div>';
+        return;
+      }
+      $('events').innerHTML = list.map((c) => {
+        const t = c.lastProbeAt ? clockText(c.lastProbeAt) : '--:--';
+        const why = (c.lastErrorLabel || c.lastErrorKind || c.stateLabel) + (c.lastErrorMsg ? ' · ' + c.lastErrorMsg : '');
+        return '<div class="event-item"><time>' + t + '</time><span title="' + esc(why) + '">' +
+          esc(c.channel) + ' · ' + esc(why) + '</span></div>';
+      }).join('');
+    }
+
+    function renderHeat() {
+      if (!S) return;
+      const rows = sortedCards().slice(0, 8);
+      if (!rows.length) {
+        $('heat').innerHTML = '<div class="heat-head"><h2>24 小时可用率</h2></div><div class="muted" style="font-size:0.76rem;">暂无数据</div>';
+        return;
+      }
+      const legend = '<div class="legend">' +
+        '<span><i style="background:#34d399"></i>正常</span>' +
+        '<span><i style="background:#fbbf24"></i>降级</span>' +
+        '<span><i style="background:#f87171"></i>故障</span>' +
+        '<span><i style="background:rgba(255,255,255,.07)"></i>无数据</span>' +
+      '</div>';
+      const body = rows.map((c) => {
+        const cells = (c.series || []).map((h, j) => {
+          const d = new Date(h.t);
+          const label = pad(d.getHours()) + ':00';
+          if (!h.total) return '<i style="--i:' + j + '" title="' + label + ' 无数据"></i>';
+          const r = h.up / h.total;
+          const cls = r >= 0.995 ? 'ok' : (r >= 0.9 ? 'warn' : 'bad');
+          return '<i class="' + cls + '" style="--i:' + j + '" title="' + label + ' 可用率 ' + (r * 100).toFixed(1) + '% · ' + h.total + ' 次"></i>';
+        }).join('');
+        return '<div class="heat-row"><div class="heat-name" title="' + esc(c.channel + ' / ' + c.model) + '">' + esc(c.channel) + ' · ' + esc(c.model) + '</div><div class="heat-cells">' + cells + '</div></div>';
+      }).join('');
+      $('heat').innerHTML = '<div class="heat-head"><h2>24 小时可用率</h2>' + legend + '</div>' + body;
+    }
+
+    function renderTrend() {
+      if (!S) return;
+      const rows = sortedCards()
+        .filter((c) => (c.series || []).some((h) => Number.isFinite(h.ttft)))
+        .slice(0, 8);
+      if (!rows.length) {
+        $('trend').innerHTML = '<div class="trend-head"><h2>24 小时首包趋势</h2></div>' +
+          '<div class="trend-body"><div class="trend-empty">数据积累中：至少两个小时的探测后出现趋势线</div></div>';
+        return;
+      }
+      const vals = rows.flatMap((c) => (c.series || []).map((h) => h.ttft)).filter((v) => Number.isFinite(v));
+      const max = Math.max(1, Math.max.apply(null, vals) * 1.12);
+      const lines = rows.map((c, idx) => {
+        const color = TREND_COLORS[idx % TREND_COLORS.length];
+        const pts = (c.series || []).map((h, i) => Number.isFinite(h.ttft)
+          ? (i / 23 * 100).toFixed(2) + ',' + (96 - (h.ttft / max) * 88).toFixed(2)
+          : null).filter(Boolean).join(' ');
+        if (!pts) return '';
+        return '<polyline class="trend-line" style="--i:' + idx + '" pathLength="100" points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="1.4" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>';
+      }).join('');
+      const legend = rows.map((c, idx) =>
+        '<span><i style="background:' + TREND_COLORS[idx % TREND_COLORS.length] + '"></i>' + esc(c.model) + '</span>'
+      ).join('');
+      $('trend').innerHTML = '<div class="trend-head"><h2>24 小时首包趋势</h2><div class="trend-legend">' + legend + '</div></div>' +
+        '<div class="trend-body"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">' +
+          '<line class="grid-line" x1="0" y1="24" x2="100" y2="24" vector-effect="non-scaling-stroke"/>' +
+          '<line class="grid-line" x1="0" y1="52" x2="100" y2="52" vector-effect="non-scaling-stroke"/>' +
+          '<line class="grid-line" x1="0" y1="80" x2="100" y2="80" vector-effect="non-scaling-stroke"/>' +
+          lines +
+        '</svg><span class="trend-max">' + Math.round(max) + 'ms</span></div>';
+    }
+
+    function renderAll() {
+      renderKpis();
+      renderCards();
+      renderTrend();
+      renderIncidents();
+      renderEvents();
+      renderHeat();
+      updateClock();
+    }
+
+    function updateClock() {
+      const now = new Date();
+      $('clock').textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+      if (!receivedAt) return;
+      const delay = Math.max(0, Math.round((Date.now() - receivedAt) / 1000));
+      const el = $('delay');
+      el.textContent = delay + 's';
+      el.style.color = delay > 60 ? '#fbbf24' : '';
+    }
+
+    async function load() {
+      try {
+        const res = await fetch(API('/api/monitor/overview'), { cache: 'no-store' });
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j.error || ('HTTP ' + res.status));
+        }
+        S = await res.json();
+        receivedAt = Date.now();
+        $('liveText').textContent = '实时';
+        renderAll();
+      } catch (err) {
+        $('liveText').textContent = '连接异常';
+        $('liveText').style.color = '#f87171';
+        if (!S) {
+          $('cards').innerHTML = '<div class="empty" style="grid-column:1/-1;"><b>读不到监控数据</b><span>' + esc(err.message || err) + '</span></div>';
+        }
+      }
+    }
+
+    function updateCard(d) {
+      if (!S || !d || !d.targetId) return;
+      const c = (S.cards || []).find((x) => x.id === d.targetId);
+      if (!c) return;
+      Object.assign(c, {
+        state: d.state,
+        stateLabel: d.state === 'up' ? '正常' : d.state === 'degraded' ? '降级' : d.state === 'down' ? '故障' : d.state === 'recovering' ? '恢复中' : '未探测',
+        score: d.score,
+        lastProbeAt: d.lastProbeAt,
+        lastErrorKind: d.lastErrorKind,
+        lastErrorMsg: d.lastErrorMsg,
+        lastTtft: d.lastTtft,
+        consecutiveFail: d.consecutiveFail,
+        availability: d.availability == null ? c.availability : d.availability,
+        ttftAvg: d.ttftAvg
+      });
+      const el0 = document.querySelector('.ch-card[data-id="' + CSS.escape(d.targetId) + '"]');
+      if (el0) el0.classList.add('flash');
+      // 状态变化后重算顶部计数，并重绘当前页（卡片内分数/颜色要跟着变）
+      S.summary.up = (S.cards || []).filter((x) => x.state === 'up').length;
+      S.summary.degraded = (S.cards || []).filter((x) => x.state === 'degraded').length;
+      S.summary.down = (S.cards || []).filter((x) => x.state === 'down').length;
+      S.summary.recovering = (S.cards || []).filter((x) => x.state === 'recovering').length;
+      S.summary.unknown = (S.cards || []).filter((x) => x.state === 'unknown').length;
+      renderKpis();
+      renderCards();
+      renderTrend();
+      renderEvents();
+      renderIncidents();
+      const el = document.querySelector('.ch-card[data-id="' + CSS.escape(d.targetId) + '"]');
+      if (el) {
+        el.classList.add('flash');
+        setTimeout(() => el.classList.remove('flash'), 900);
+      }
+    }
+
+    function connect() {
+      try {
+        eventSource = new EventSource(API('/api/monitor/stream'));
+        eventSource.addEventListener('overview', (e) => {
+          try {
+            S = JSON.parse(e.data);
+            receivedAt = Date.now();
+            $('liveText').textContent = '实时';
+            $('liveText').style.color = '';
+            renderAll();
+          } catch { /* 单帧解析失败忽略 */ }
+        });
+        eventSource.addEventListener('state', (e) => {
+          try { updateCard(JSON.parse(e.data)); } catch { /* 忽略 */ }
+        });
+        eventSource.addEventListener('probe', (e) => {
+          try {
+            const d = JSON.parse(e.data);
+            const el = document.querySelector('.ch-card[data-id="' + CSS.escape(d.targetId) + '"]');
+            if (el) { el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 600); }
+          } catch { /* 忽略 */ }
+        });
+        eventSource.addEventListener('incident', () => {
+          page = 0;
+          load();
+        });
+        eventSource.onerror = () => {
+          $('liveText').textContent = '重连中';
+          $('liveText').style.color = '#fbbf24';
+        };
+      } catch {
+        /* EventSource 不可用时靠轮询 */
+      }
+    }
+
+    function setPaused(v) {
+      paused = v;
+      document.body.classList.toggle('motion-paused', v);
+      const btn = $('motionToggle');
+      if (btn) btn.textContent = v ? '继续动效' : '暂停动效';
+    }
+    $('motionToggle').addEventListener('click', () => setPaused(!paused));
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+      if (e.key === 'f') {
+        if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+        else document.exitFullscreen().catch(() => {});
+      }
+      if (e.key === 'p') setPaused(!paused);
+    });
+
+    load();
+    connect();
+    window.addEventListener('resize', () => { page = 0; renderCards(); renderTrend(); });
+    setInterval(load, 30000);
+    setInterval(updateClock, 1000);
+    setInterval(() => {
+      if (paused || !S) return;
+      if (pageCount() > 1) {
+        page = (page + 1) % pageCount();
+        renderCards();
+      }
+    }, 15000);
+  </script>
+</body>
+</html>

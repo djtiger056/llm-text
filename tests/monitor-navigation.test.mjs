@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 function backLink(page, { search = '', referrer = '' } = {}) {
-  const html = readFileSync(new URL(`../public/${page}.html`, import.meta.url), 'utf8');
+  const root = new URL('../public/', import.meta.url);
+  const html = readFileSync(new URL(`${page}.html`, root), 'utf8');
+  const app = readFileSync(new URL(`${page}-app.js`, root), 'utf8');
   const link = { href: html.match(/id="backLink" href="([^"]+)"/)[1] };
   const location = new URL(`https://example.test:3211/${page}.html${search}`);
   const document = { referrer };
   const script = page === 'monitor'
-    ? html.slice(html.indexOf('(function fixBackLink()'), html.indexOf('})();', html.indexOf('(function fixBackLink()')) + 5)
-    : html.slice(html.indexOf("if ($('backLink')) {"), html.indexOf('const STATE_ORDER'));
+    ? app.slice(app.indexOf('(function fixBackLink()'), app.indexOf('})();', app.indexOf('(function fixBackLink()')) + 5)
+    : app.slice(app.indexOf('const backLink ='), app.indexOf('const esc ='));
   vm.runInNewContext(script, { URL, URLSearchParams, location, document, q: new URLSearchParams(search), $: () => link });
   return link.href;
 }

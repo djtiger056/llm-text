@@ -1,0 +1,229 @@
+@charset "UTF-8";
+/* workbench.css —— 统一仪器面板适配层
+   仅对 shell.js 注入后的页面生效（body.ui-shell）；
+   ?legacy=1 或不注入 shell 时本文件的所有规则都不会命中。 */
+
+/* 旧 emoji 顶部导航已由 ui-sidebar 取代，全部隐藏 */
+body.ui-shell .topnav { display: none !important; }
+
+/* 后端缺失横幅：挪到固定顶栏之下，不再压住导航 */
+body.ui-shell .conn-banner { top: var(--ui-topbar); z-index: 110; }
+
+/* ---------- 容器适配 ---------- */
+/* 聊天页：无 .container，.app 占满视口，需手动避让左侧导航与顶栏 */
+body.ui-shell[data-page="chat"] .app {
+  max-width: none;
+  margin-left: var(--ui-sidebar);
+  padding-top: calc(var(--ui-topbar) + 16px);
+}
+
+/* ---------- 克制的统一视觉 ---------- */
+/* 卡片：同一圆角与边框密度（调色板已由 tokens.css 重映射） */
+body.ui-shell .glass-card,
+body.ui-shell .result-card,
+body.ui-shell .metric-card {
+  border-color: var(--ui-border);
+  border-radius: var(--ui-radius);
+}
+body.ui-shell[data-page="chat"] .card {
+  border-color: var(--ui-border);
+  border-radius: var(--ui-radius-lg);
+}
+
+/* 表单控件：统一小圆角 */
+body.ui-shell .form-group input,
+body.ui-shell .form-group textarea,
+body.ui-shell .form-group select,
+body.ui-shell .sc-input,
+body.ui-shell .sc-select,
+body.ui-shell .form-input,
+body.ui-shell .form-textarea,
+body.ui-shell .form-select,
+body.ui-shell .input-affix {
+  border-radius: var(--ui-radius-sm);
+}
+
+/* 表格：表头统一弱分隔线（保留各页高密度行距） */
+body.ui-shell table th {
+  border-bottom-color: var(--ui-border);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* 窄屏：聊天页收回侧栏留白 */
+@media (max-width: 760px) {
+  body.ui-shell[data-page="chat"] .app {
+    margin-left: 0;
+    padding-top: calc(var(--ui-topbar) + 12px);
+  }
+}
+
+/* ---------- 统一主操作与输入控件（替换旧的靛蓝渐变与近黑输入框） ---------- */
+body.ui-shell .btn-primary,
+body.ui-shell .btn.btn-primary {
+  background: var(--ui-accent);
+  color: #04161a;
+  box-shadow: none;
+}
+body.ui-shell .btn-primary:hover,
+body.ui-shell .btn.btn-primary:hover {
+  background: var(--ui-accent-strong);
+  box-shadow: 0 4px 16px rgba(50, 197, 210, .22);
+  transform: none;
+}
+body.ui-shell .btn-secondary {
+  border: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  color: var(--ui-text-secondary);
+}
+body.ui-shell .btn-secondary:hover {
+  border-color: var(--ui-border-strong);
+  background: var(--ui-surface-hover);
+  color: var(--ui-text);
+}
+body.ui-shell .form-group input,
+body.ui-shell .form-group textarea,
+body.ui-shell .form-group select,
+body.ui-shell .sc-input,
+body.ui-shell .sc-select,
+body.ui-shell .hist-toolbar input {
+  border: 1px solid var(--ui-border-strong);
+  background: var(--ui-bg);
+  color: var(--ui-text);
+}
+body.ui-shell .form-group input:focus,
+body.ui-shell .form-group textarea:focus,
+body.ui-shell .form-group select:focus,
+body.ui-shell .sc-input:focus,
+body.ui-shell .sc-select:focus {
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 2px var(--ui-accent-soft);
+  outline: none;
+}
+body.ui-shell .input-affix {
+  border-color: var(--ui-border-strong);
+  background: var(--ui-bg);
+}
+body.ui-shell .input-affix:focus-within {
+  border-color: var(--ui-accent);
+  box-shadow: 0 0 0 2px var(--ui-accent-soft);
+}
+
+/* ---------- 工作台栅格：诊断页（左配置 / 右结果）与体验页（主视觉 + 侧栏） ---------- */
+body.ui-shell .ui-wb {
+  display: grid;
+  gap: 12px;
+  align-items: start;
+}
+body.ui-shell .ui-wb-split {
+  grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
+}
+body.ui-shell .ui-wb-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+body.ui-shell .ui-wb-side {
+  position: sticky;
+  top: calc(var(--ui-topbar) + 12px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  max-height: calc(100vh - var(--ui-topbar) - 24px);
+  overflow: auto;
+  padding-right: 2px;
+}
+body.ui-shell .ui-wb-side::-webkit-scrollbar { width: 6px; }
+body.ui-shell .ui-wb-side::-webkit-scrollbar-thumb { background: var(--ui-border-strong); border-radius: 3px; }
+
+/* 工作台区块标题：比页面标题弱一级 */
+body.ui-shell .ui-wb-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  color: var(--ui-text-muted);
+  text-transform: uppercase;
+}
+
+/* 摘要条：结果区顶部的关键指标 */
+body.ui-shell .ui-summary {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 0;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  background: var(--ui-surface);
+  overflow: hidden;
+}
+body.ui-shell .ui-summary-item {
+  flex: 1 1 120px;
+  min-width: 0;
+  padding: 10px 14px;
+  border-left: 1px solid var(--ui-border);
+}
+body.ui-shell .ui-summary-item:first-child { border-left: 0; }
+body.ui-shell .ui-summary-key {
+  display: block;
+  font-size: 10.5px;
+  letter-spacing: .06em;
+  color: var(--ui-text-muted);
+  margin-bottom: 3px;
+}
+body.ui-shell .ui-summary-val {
+  font: 600 16px/1.25 var(--ui-font-mono);
+  color: var(--ui-text);
+  font-variant-numeric: tabular-nums;
+}
+body.ui-shell .ui-summary-val.ok { color: var(--ui-ok); }
+body.ui-shell .ui-summary-val.warn { color: var(--ui-warn); }
+body.ui-shell .ui-summary-val.bad { color: var(--ui-bad); }
+
+/* 折叠区：高级参数默认收起，减少首屏密度 */
+body.ui-shell .ui-fold {
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  background: var(--ui-surface);
+}
+body.ui-shell .ui-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  color: var(--ui-text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+body.ui-shell .ui-fold > summary::-webkit-details-marker { display: none; }
+body.ui-shell .ui-fold > summary::before {
+  content: "▸";
+  font-size: 10px;
+  color: var(--ui-text-muted);
+  transition: transform .15s ease;
+}
+body.ui-shell .ui-fold[open] > summary::before { transform: rotate(90deg); }
+body.ui-shell .ui-fold-body { padding: 0 12px 12px; }
+
+@media (max-width: 1100px) {
+  body.ui-shell .ui-wb-split { grid-template-columns: minmax(0, 1fr); }
+  body.ui-shell .ui-wb-side {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+}
+
+/* 窄屏：体验类页面的主区优先，配置排到后面。
+   诊断类（速度/压测/验真/工具/评估）保持配置在前，因为要先填参数再出结果。 */
+@media (max-width: 1100px) {
+  body.ui-shell[data-page="tts"] .ui-wb-split > .ui-wb-main,
+  body.ui-shell[data-page="pipeline"] .ui-wb-split > .ui-wb-main,
+  body.ui-shell[data-page="voice"] .ui-wb-split > .ui-wb-main { order: -1; }
+}
