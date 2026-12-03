@@ -607,6 +607,10 @@
     }
   </style>
 <link rel="stylesheet" href="/ui/workbench.css" data-ui-style="workbench.css">
+<!-- Load shell styles before first paint; dynamic CSS caused oversized filled SVG flashes. -->
+<link rel="stylesheet" href="/ui/tokens.css" data-ui-style="tokens.css">
+<link rel="stylesheet" href="/ui/components.css" data-ui-style="components.css">
+<link rel="stylesheet" href="/ui/shell.css" data-ui-style="shell.css">
 </head>
 <body>
   <div class="conn-banner" id="connBanner" style="display:none">

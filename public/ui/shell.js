@@ -23,7 +23,7 @@
       { id: 'monitor', href: '/monitor.html', label: '渠道监控', icon: 'channel', title: '渠道资产与事件', eyebrow: 'OBSERVE / CHANNELS' }
     ] },
     { group: '诊断', items: [
-      { id: 'index', href: '/', label: '速度测试', icon: 'speed', title: '模型速度测试', eyebrow: 'DIAGNOSE / LATENCY' },
+      { id: 'index', href: '/index.html', label: '速度测试', icon: 'speed', title: '模型速度测试', eyebrow: 'DIAGNOSE / LATENCY' },
       { id: 'concurrency', href: '/concurrency.html', label: '并发压测', icon: 'concurrency', title: '并发压测工作台', eyebrow: 'DIAGNOSE / LOAD' },
       { id: 'tools', href: '/tools.html', label: '工具调用', icon: 'tools', title: '工具调用诊断', eyebrow: 'DIAGNOSE / TOOLS' },
       { id: 'verify', href: '/verify.html', label: '模型验真', icon: 'verify', title: '模型验真工作台', eyebrow: 'DIAGNOSE / IDENTITY' },

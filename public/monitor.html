@@ -7,6 +7,10 @@
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/monitor.css">
   <link rel="stylesheet" href="/monitor-new.css">
+<!-- Load shell styles before first paint; dynamic CSS caused oversized filled SVG flashes. -->
+<link rel="stylesheet" href="/ui/tokens.css" data-ui-style="tokens.css">
+<link rel="stylesheet" href="/ui/components.css" data-ui-style="components.css">
+<link rel="stylesheet" href="/ui/shell.css" data-ui-style="shell.css">
 </head>
 <body class="admin mon" data-page="monitor">
 <div class="mon-wrap">
