@@ -5,7 +5,545 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>LLM Speed Test - 语言能力评估</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/pages/eval.css" data-ui-style="page-eval">
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    :root {
+      --bg-primary: #0a0e1a;
+      --bg-secondary: #111820;
+      --glass-bg: rgba(255, 255, 255, 0.04);
+      --glass-border: rgba(255, 255, 255, 0.08);
+      --glass-hover: rgba(255, 255, 255, 0.07);
+      --accent: #32c5d2;
+      --accent-glow: rgba(50, 197, 210, 0.3);
+      --accent-light: #78e2e9;
+      --success: #34d399;
+      --warning: #fbbf24;
+      --danger: #f87171;
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --radius: 16px;
+      --radius-sm: 10px;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      min-height: 100vh;
+    }
+
+    .bg-effects { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
+    .bg-effects::before {
+      content: '';
+      position: absolute;
+      top: -30%; left: -10%;
+      width: 640px; height: 640px;
+      background: radial-gradient(circle, rgba(50, 197, 210, 0.12) 0%, transparent 70%);
+    }
+    .bg-effects::after {
+      content: '';
+      position: absolute;
+      bottom: -20%; right: -10%;
+      width: 520px; height: 520px;
+      background: radial-gradient(circle, rgba(52, 211, 153, 0.08) 0%, transparent 70%);
+    }
+
+    .container {
+      position: relative;
+      z-index: 1;
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 14px 18px 60px;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 18px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .header h1 {
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: -0.3px;
+      background: linear-gradient(135deg, #fff, #a8f0f4);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+    .header p { font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+
+    .topnav { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .topnav a {
+      font-size: 12px;
+      color: var(--text-secondary);
+      text-decoration: none;
+      padding: 7px 11px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      transition: all .18s;
+      white-space: nowrap;
+    }
+    .topnav a:hover { background: var(--glass-hover); color: var(--text-primary); }
+    .topnav a.active {
+      background: rgba(50, 197, 210, 0.16);
+      border-color: rgba(50, 197, 210, 0.35);
+      color: var(--accent-light);
+    }
+
+    .tabs {
+      display: flex;
+      gap: 4px;
+      padding: 4px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--glass-border);
+      border-radius: 12px;
+      margin-bottom: 16px;
+      overflow-x: auto;
+    }
+    .tabs button {
+      flex: 1;
+      min-width: 108px;
+      padding: 9px 12px;
+      border: 0;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 13px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: all .18s;
+      white-space: nowrap;
+    }
+    .tabs button:hover { color: var(--text-primary); background: var(--glass-hover); }
+    .tabs button.active {
+      background: rgba(50, 197, 210, 0.2);
+      color: var(--accent-light);
+      box-shadow: inset 0 0 0 1px rgba(50, 197, 210, 0.3);
+    }
+
+    .glass-card {
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 14px;
+      backdrop-filter: blur(12px);
+    }
+    .glass-card h2 {
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .glass-card h2 .sub { font-size: 11px; color: var(--text-muted); font-weight: 400; }
+
+    .grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 14px; }
+    @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    label.field { display: block; font-size: 11px; color: var(--text-muted); margin-bottom: 5px; }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%;
+      background: rgba(0, 0, 0, 0.25);
+      border: 1px solid var(--glass-border);
+      border-radius: 9px;
+      color: var(--text-primary);
+      font-size: 12.5px;
+      padding: 9px 11px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color .16s;
+    }
+    input:focus, select:focus, textarea:focus { border-color: rgba(50, 197, 210, 0.6); }
+    input::placeholder, textarea::placeholder { color: #475569; }
+    textarea { resize: vertical; min-height: 96px; line-height: 1.6; }
+    select option { background: #111820; }
+
+    input[type="checkbox"] {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 15px;
+      height: 15px;
+      padding: 0;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.05);
+      cursor: pointer;
+      position: relative;
+      flex-shrink: 0;
+    }
+    input[type="checkbox"]:hover { border-color: rgba(50, 197, 210, 0.55); }
+    input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+    input[type="checkbox"]:checked::after {
+      content: '';
+      position: absolute;
+      left: 4px;
+      top: 1px;
+      width: 4px;
+      height: 8px;
+      border: solid #fff;
+      border-width: 0 2px 2px 0;
+      transform: rotate(42deg);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--glass-border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-family: inherit;
+      cursor: pointer;
+      transition: all .16s;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: var(--glass-hover); border-color: rgba(255, 255, 255, 0.18); }
+    .btn.primary {
+      background: linear-gradient(135deg, #32c5d2, #1fa3b0);
+      border-color: transparent;
+      box-shadow: 0 4px 18px rgba(50, 197, 210, 0.28);
+      font-weight: 500;
+    }
+    .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn.danger { color: var(--danger); border-color: rgba(248, 113, 113, 0.25); }
+    .btn.ghost { background: transparent; }
+    .btn.small { padding: 5px 9px; font-size: 11.5px; border-radius: 7px; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    .hint { font-size: 11.5px; color: var(--text-muted); line-height: 1.7; margin-top: 8px; }
+    .hint code {
+      font-family: var(--font-mono);
+      background: rgba(0, 0, 0, 0.3);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text-secondary);
+    }
+
+    .model-row {
+      display: grid;
+      grid-template-columns: 0.85fr 1.6fr 1fr 1fr 30px;
+      gap: 7px;
+      align-items: end;
+      margin-bottom: 8px;
+    }
+    @media (max-width: 820px) {
+      .model-row { grid-template-columns: 1fr 1fr; }
+      .model-row .rm { grid-column: 2; justify-self: end; }
+    }
+    .model-row .rm {
+      width: 30px; height: 34px;
+      border-radius: 8px;
+      padding: 0;
+      color: var(--text-muted);
+      background: transparent;
+      border: 1px solid var(--glass-border);
+    }
+    .model-row .rm:hover { color: var(--danger); border-color: rgba(248, 113, 113, 0.35); }
+
+    .scenario-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--glass-border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+      transition: all .16s;
+    }
+    .chip:hover { border-color: rgba(50, 197, 210, 0.35); color: var(--text-primary); }
+    .chip.on {
+      background: rgba(50, 197, 210, 0.16);
+      border-color: rgba(50, 197, 210, 0.5);
+      color: var(--accent-light);
+    }
+
+    .form-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
+    @media (max-width: 640px) { .form-row { grid-template-columns: 1fr 1fr; } }
+
+    .run-bar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      justify-content: space-between;
+    }
+    .run-bar .estimate { font-size: 12.5px; color: var(--text-secondary); }
+    .run-bar .estimate b { color: var(--accent-light); font-family: var(--font-mono); }
+
+    .progress-wrap {
+      height: 7px;
+      background: rgba(255, 255, 255, 0.06);
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 10px;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0;
+      background: linear-gradient(90deg, #32c5d2, #a8f0f4);
+      border-radius: 999px;
+      transition: width .35s ease;
+    }
+    .run-log {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.75;
+      color: var(--text-secondary);
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      background: rgba(0, 0, 0, 0.2);
+      border-radius: 9px;
+      padding: 10px 12px;
+      margin-top: 10px;
+    }
+
+    .model-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 380px));
+      justify-content: start;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .model-card {
+      background: var(--glass-bg);
+      border: 1px solid var(--glass-border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .mc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mc-head b { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mc-model { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mc-total { display: flex; align-items: baseline; gap: 6px; }
+    .mc-total .num { font-size: 34px; font-weight: 600; letter-spacing: -1px; line-height: 1; }
+    .mc-total .ci { font-size: 11.5px; color: var(--text-muted); font-family: var(--font-mono); }
+    .mc-meta { font-size: 11.5px; color: var(--text-muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .radar { display: block; margin: 2px auto 0; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .badge.good { color: #6ee7b7; background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.3); }
+    .badge.ok { color: #a8f0f4; background: rgba(50, 197, 210, 0.14); border-color: rgba(50, 197, 210, 0.3); }
+    .badge.warn { color: #fcd34d; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.3); }
+    .badge.bad { color: #fca5a5; background: rgba(239, 68, 68, 0.14); border-color: rgba(239, 68, 68, 0.3); }
+    .badge.muted { color: var(--text-muted); background: rgba(148, 163, 184, 0.1); border-color: rgba(148, 163, 184, 0.2); }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid rgba(255, 255, 255, 0.06); vertical-align: middle; }
+    th { font-size: 11px; color: var(--text-muted); font-weight: 500; text-transform: none; white-space: nowrap; }
+    tr.clickable { cursor: pointer; }
+    tr.clickable:hover td { background: rgba(255, 255, 255, 0.03); }
+    td.num, th.num { text-align: right; font-family: var(--font-mono); }
+
+    .bar-cell { display: flex; align-items: center; gap: 8px; min-width: 120px; }
+    .bar-track { flex: 1; height: 5px; background: rgba(255, 255, 255, 0.07); border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #32c5d2, #a8f0f4); }
+    .bar-fill.low { background: linear-gradient(90deg, #ef4444, #f87171); }
+    .bar-fill.mid { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+    .bar-num { font-family: var(--font-mono); font-size: 11.5px; width: 38px; text-align: right; color: var(--text-secondary); }
+
+    .compare-line {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--glass-border);
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+    .compare-line b { color: var(--text-primary); }
+    .compare-line .muted { color: var(--text-muted); font-size: 11.5px; }
+
+    .empty {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+      padding: 42px 16px;
+      line-height: 1.8;
+    }
+
+    .human-shell { max-width: 860px; margin: 0 auto; }
+
+    .ab-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+    @media (max-width: 860px) { .ab-grid { grid-template-columns: 1fr; } }
+    .ab-panel {
+      border: 1px solid var(--glass-border);
+      border-radius: 12px;
+      padding: 10px;
+      background: rgba(0, 0, 0, 0.15);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ab-panel .ab-head { display: flex; align-items: center; justify-content: space-between; }
+    .ab-panel .ab-head b { font-size: 13px; color: var(--accent-light); }
+    .ab-panel .chat-box { max-height: 34vh; padding: 10px; }
+    .ab-panel .msg .bubble { font-size: 12.5px; }
+
+    .pair-note { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-muted); margin-top: 6px; }
+    .pair-note b { color: var(--text-secondary); font-family: var(--font-mono); }
+    @media (max-width: 860px) { .pw-layout { grid-template-columns: 1fr !important; } }
+    .chat-box {
+      background: rgba(0, 0, 0, 0.18);
+      border: 1px solid var(--glass-border);
+      border-radius: 12px;
+      padding: 14px;
+      max-height: 46vh;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg { display: flex; }
+    .msg.user { justify-content: flex-end; }
+    .msg .bubble {
+      max-width: 78%;
+      padding: 8px 12px;
+      border-radius: 12px;
+      font-size: 13px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user .bubble { background: rgba(50, 197, 210, 0.22); border: 1px solid rgba(50, 197, 210, 0.25); border-bottom-right-radius: 4px; }
+    .msg.assistant .bubble { background: rgba(255, 255, 255, 0.06); border: 1px solid var(--glass-border); border-bottom-left-radius: 4px; }
+    .msg.probe .bubble { border-style: dashed; opacity: 0.8; }
+
+    .rate-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+      flex-wrap: wrap;
+    }
+    .rate-row .name { width: 96px; font-size: 12.5px; color: var(--text-secondary); flex-shrink: 0; }
+    .rate-row .desc { flex: 1; min-width: 160px; font-size: 11px; color: var(--text-muted); }
+    .rate-scale { display: flex; gap: 5px; }
+    .rate-scale button {
+      width: 34px; height: 32px;
+      border-radius: 8px;
+      border: 1px solid var(--glass-border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-secondary);
+      font-size: 12.5px;
+      cursor: pointer;
+      font-family: var(--font-mono);
+      transition: all .14s;
+    }
+    .rate-scale button:hover { border-color: rgba(50, 197, 210, 0.45); color: var(--text-primary); }
+    .rate-scale button.on {
+      background: rgba(50, 197, 210, 0.28);
+      border-color: rgba(50, 197, 210, 0.65);
+      color: #d9f8fa;
+      font-weight: 600;
+    }
+
+    .flag-row { display: flex; gap: 14px; flex-wrap: wrap; margin: 12px 0; }
+    .flag-row label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
+    .flag-row input { width: auto; accent-color: var(--accent); }
+
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.72);
+      backdrop-filter: blur(4px);
+      z-index: 50;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 40px 16px;
+      overflow: auto;
+    }
+    .modal {
+      width: min(880px, 100%);
+      background: #0f1524;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 16px;
+      padding: 18px;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
+    }
+    .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+    .modal-head h3 { font-size: 15px; font-weight: 600; }
+    .modal-head .sub { font-size: 11.5px; color: var(--text-muted); margin-top: 3px; }
+
+    .kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin: 10px 0; }
+    .kv div { background: rgba(255, 255, 255, 0.03); border: 1px solid var(--glass-border); border-radius: 9px; padding: 8px 10px; }
+    .kv .k { font-size: 10.5px; color: var(--text-muted); display: block; margin-bottom: 3px; }
+    .kv .v { font-size: 13px; font-family: var(--font-mono); }
+
+    .note-box {
+      font-size: 12px;
+      line-height: 1.7;
+      color: var(--text-secondary);
+      background: rgba(50, 197, 210, 0.08);
+      border: 1px solid rgba(50, 197, 210, 0.18);
+      border-radius: 9px;
+      padding: 10px 12px;
+      margin-top: 8px;
+    }
+    .note-box.warn { background: rgba(245, 158, 11, 0.08); border-color: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+    .note-box.bad { background: rgba(239, 68, 68, 0.08); border-color: rgba(239, 68, 68, 0.22); color: #fca5a5; }
+
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+    .toolbar .grow { flex: 1; }
+    .toolbar select, .toolbar input:not([type="checkbox"]) { width: auto; min-width: 130px; }
+
+    .toast-host { position: fixed; top: 20px; right: 20px; z-index: 100; display: flex; flex-direction: column; gap: 8px; }
+    .toast-item {
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      background: rgba(17, 24, 39, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+      max-width: 360px;
+    }
+    .toast-item.err { border-color: rgba(248, 113, 113, 0.45); color: #fca5a5; }
+    .toast-item.ok { border-color: rgba(52, 211, 153, 0.4); color: #6ee7b7; }
+
+    .spin {
+      width: 12px; height: 12px;
+      border: 2px solid rgba(255, 255, 255, 0.25);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin .7s linear infinite;
+      display: inline-block;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
 <link rel="stylesheet" href="/ui/workbench.css" data-ui-style="workbench.css">
 </head>
 <body>
@@ -13,6 +551,22 @@
 <div class="toast-host" id="toastHost"></div>
 
 <div class="container">
+  <div class="topbar">
+    <div class="header">
+      <h1>LLM Speed Test</h1>
+      <p>语言能力评估 · 活人感 · 自动指标 + 人工盲评双渠道</p>
+    </div>
+    <nav class="topnav">
+      <a href="/">⚡ 速度测试</a>
+      <a href="/chat.html">💬 聊天测试</a>
+      <a href="/tools.html">🧰 工具调用</a>
+      <a href="/verify.html">🔍 模型验真</a>
+      <a href="/concurrency.html">🚦 并发压测</a>
+      <a href="/eval.html" class="active">🧪 语言评估</a>
+      <a href="/monitor.html">📡 渠道监控</a>
+    </nav>
+  </div>
+
   <div class="tabs" id="tabs">
     <button data-tab="run" class="active">评测配置</button>
     <button data-tab="result">结果报告</button>
@@ -22,114 +576,100 @@
 
   <!-- ============ 配置 ============ -->
   <section id="tab-run">
-    <div class="ui-wb eval-run-grid">
-      <div class="eval-col">
-        <div class="glass-card">
-          <h2>被测模型 <span class="sub" id="modelCount"></span></h2>
-          <div id="modelRows"></div>
-          <div class="toolbar" style="margin-top:6px">
-            <button class="btn small" id="addModel">+ 添加模型</button>
-            <select id="channelPick" style="min-width:180px;max-width:260px">
-              <option value="">从已保存渠道载入…</option>
-            </select>
-          </div>
-          <p class="hint">同一个 Key 下填不同模型名即可横向对比。Key 只存在浏览器与本次请求里，服务端只记录尾 4 位。</p>
+    <div class="grid-2">
+      <div class="glass-card">
+        <h2>被测模型 <span class="sub" id="modelCount"></span></h2>
+        <div id="modelRows"></div>
+        <div class="toolbar" style="margin-top:6px">
+          <button class="btn small" id="addModel">+ 添加模型</button>
+          <select id="channelPick" style="min-width:180px;max-width:260px">
+            <option value="">从已保存渠道载入…</option>
+          </select>
         </div>
-
-        <div class="glass-card">
-          <h2>评测设置 <span class="sub">题目集与采样</span></h2>
-          <label class="field">人设</label>
-          <select id="personaSel"></select>
-          <div id="personaInfo" class="hint" style="margin-top:6px"></div>
-
-          <label class="field" style="margin-top:12px">场景（可多选）</label>
-          <div class="scenario-grid" id="scenarioChips"></div>
-
-          <div class="form-row">
-            <div>
-              <label class="field">每场景对话数</label>
-              <select id="perScenario">
-                <option value="1">1</option>
-                <option value="2" selected>2</option>
-                <option value="3">3</option>
-              </select>
-            </div>
-            <div>
-              <label class="field">每段轮数</label>
-              <select id="turns">
-                <option value="6">6</option>
-                <option value="8">8</option>
-                <option value="10" selected>10</option>
-              </select>
-            </div>
-            <div>
-              <label class="field">权重方案</label>
-              <select id="profile"></select>
-            </div>
-          </div>
-
-          <details class="ui-fold">
-            <summary>高级采样参数（温度 / max_tokens / 用户模拟）</summary>
-            <div class="ui-fold-body">
-              <div class="form-row" style="margin-top:8px">
-                <div>
-                  <label class="field">温度</label>
-                  <input type="number" id="temperature" value="0.8" step="0.1" min="0" max="2">
-                </div>
-                <div>
-                  <label class="field">max_tokens</label>
-                  <input type="number" id="maxTokens" value="400" step="50" min="120" max="2000">
-                </div>
-                <div>
-                  <label class="field">用户模拟</label>
-                  <select id="userMode">
-                    <option value="scripted">脚本（可比）</option>
-                    <option value="llm">LLM 改写（更活）</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-          </details>
-
-          <p class="hint" id="scenarioHint"></p>
-        </div>
+        <p class="hint">同一个 Key 下填不同模型名即可横向对比。Key 只存在浏览器与本次请求里，服务端只记录尾 4 位。</p>
       </div>
 
-      <div class="eval-col">
-        <div class="glass-card">
-          <h2>裁判模型 <span class="sub">可留空，只跑客观指标</span></h2>
-          <div id="judgeRows"></div>
-          <button class="btn small" id="addJudge" style="margin-top:6px">+ 添加裁判</button>
-          <p class="hint">建议用与<strong>被测模型不同厂商</strong>的模型做裁判，避免自我偏好；多裁判时逐维取中位数。裁判只读对话，不看自动指标。</p>
-          <details class="ui-fold">
-            <summary>LLM 用户模拟器设置（选「LLM 改写」时生效）</summary>
-            <div class="ui-fold-body">
-              <div class="form-row" style="margin-top:8px">
-                <div><label class="field">API 地址</label><input type="text" id="simUrl" placeholder="https://…/v1"></div>
-                <div><label class="field">Key</label><input type="password" id="simKey" placeholder="sk-…"></div>
-                <div><label class="field">模型</label><input type="text" id="simModel" placeholder="qwen-plus"></div>
-              </div>
-            </div>
-          </details>
-        </div>
+      <div class="glass-card">
+        <h2>评测设置</h2>
+        <label class="field">人设</label>
+        <select id="personaSel"></select>
+        <div id="personaInfo" class="hint" style="margin-top:6px"></div>
 
-        <div class="glass-card">
-          <h2>真人基线 <span class="badge muted" id="baselineBadge">未导入</span></h2>
-          <p class="hint" style="margin-top:0;margin-bottom:8px">
-            粘贴 20 行以上<strong>真人聊天发言</strong>（一行一句，可带「A:」前缀）。有基线时，轮长分布、语气词密度、多样性才按「和真人差多远」评分；
-            没有基线时这些指标退化为启发式区间，报告会标 <code>no-baseline</code>。
-          </p>
-          <textarea id="baselineText" placeholder="今天下班好晚&#10;累死了&#10;你吃了吗&#10;……"></textarea>
-          <div class="toolbar" style="margin-top:8px">
-            <button class="btn small primary" id="saveBaseline">生成基线</button>
-            <button class="btn small" id="clearBaseline">清除</button>
-            <span class="hint" id="baselineInfo" style="margin:0"></span>
+        <label class="field" style="margin-top:12px">场景（可多选）</label>
+        <div class="scenario-grid" id="scenarioChips"></div>
+
+        <div class="form-row">
+          <div>
+            <label class="field">每场景对话数</label>
+            <select id="perScenario">
+              <option value="1">1</option>
+              <option value="2" selected>2</option>
+              <option value="3">3</option>
+            </select>
+          </div>
+          <div>
+            <label class="field">每段轮数</label>
+            <select id="turns">
+              <option value="6">6</option>
+              <option value="8">8</option>
+              <option value="10" selected>10</option>
+            </select>
+          </div>
+          <div>
+            <label class="field">权重方案</label>
+            <select id="profile"></select>
+          </div>
+          <div>
+            <label class="field">温度</label>
+            <input type="number" id="temperature" value="0.8" step="0.1" min="0" max="2">
+          </div>
+          <div>
+            <label class="field">max_tokens</label>
+            <input type="number" id="maxTokens" value="400" step="50" min="120" max="2000">
+          </div>
+          <div>
+            <label class="field">用户模拟</label>
+            <select id="userMode">
+              <option value="scripted">脚本（可比）</option>
+              <option value="llm">LLM 改写（更活）</option>
+            </select>
           </div>
         </div>
+
+        <p class="hint" id="scenarioHint"></p>
       </div>
     </div>
 
-    <div class="glass-card run-bar" style="margin-top:14px">
+    <div class="glass-card">
+      <h2>裁判模型 <span class="sub">可留空，只跑客观指标</span></h2>
+      <div id="judgeRows"></div>
+      <button class="btn small" id="addJudge" style="margin-top:6px">+ 添加裁判</button>
+      <p class="hint">建议用与<strong>被测模型不同厂商</strong>的模型做裁判，避免自我偏好；多裁判时逐维取中位数。裁判只读对话，不看自动指标。</p>
+      <details style="margin-top:10px">
+        <summary style="font-size:12px;color:var(--text-secondary);cursor:pointer">LLM 用户模拟器设置（选「LLM 改写」时生效）</summary>
+        <div class="form-row" style="margin-top:8px">
+          <div><label class="field">API 地址</label><input type="text" id="simUrl" placeholder="https://…/v1"></div>
+          <div><label class="field">Key</label><input type="password" id="simKey" placeholder="sk-…"></div>
+          <div><label class="field">模型</label><input type="text" id="simModel" placeholder="qwen-plus"></div>
+        </div>
+      </details>
+    </div>
+
+    <div class="glass-card">
+      <h2>真人基线 <span class="badge muted" id="baselineBadge">未导入</span></h2>
+      <p class="hint" style="margin-top:0;margin-bottom:8px">
+        粘贴 20 行以上<strong>真人聊天发言</strong>（一行一句，可带「A:」前缀）。有基线时，轮长分布、语气词密度、多样性才按「和真人差多远」评分；
+        没有基线时这些指标退化为启发式区间，报告会标 <code>no-baseline</code>。
+      </p>
+      <textarea id="baselineText" placeholder="今天下班好晚&#10;累死了&#10;你吃了吗&#10;……"></textarea>
+      <div class="toolbar" style="margin-top:8px">
+        <button class="btn small primary" id="saveBaseline">生成基线</button>
+        <button class="btn small" id="clearBaseline">清除</button>
+        <span class="hint" id="baselineInfo" style="margin:0"></span>
+      </div>
+    </div>
+
+    <div class="glass-card run-bar">
       <div class="estimate">预计 <b id="estimate">0</b> 次生成请求 · 每段约 10-20 秒</div>
       <div style="display:flex;gap:8px">
         <button class="btn" id="stopRun" disabled>中止</button>
@@ -150,19 +690,9 @@
   <!-- ============ 结果 ============ -->
   <section id="tab-result" hidden>
     <div class="glass-card" id="resultEmpty">
-      <div class="empty">还没有评测结果。<br>先在「评测配置」里跑一次，或从「校准与历史」打开已有记录。<br>
-        <button class="btn primary" type="button" data-goto-tab="run">去评测配置</button>
-      </div>
+      <div class="empty">还没有评测结果。<br>先在「评测配置」里跑一次，或从「校准与历史」打开已有记录。</div>
     </div>
     <div id="resultBody" hidden>
-      <div class="ui-summary" id="evalSummary">
-        <div class="ui-summary-item"><span class="ui-summary-key">被测模型</span><span class="ui-summary-val" id="sumModels">0</span></div>
-        <div class="ui-summary-item"><span class="ui-summary-key">最高总分</span><span class="ui-summary-val" id="sumBest">—</span></div>
-        <div class="ui-summary-item"><span class="ui-summary-key">平均覆盖</span><span class="ui-summary-val" id="sumCoverage">—</span></div>
-        <div class="ui-summary-item"><span class="ui-summary-key">对话段数</span><span class="ui-summary-val" id="sumDialogues">0</span></div>
-        <div class="ui-summary-item"><span class="ui-summary-key">失败段</span><span class="ui-summary-val" id="sumFail">0</span></div>
-      </div>
-
       <div class="model-grid" id="modelCards"></div>
       <div class="glass-card">
         <h2>维度对比 <span class="sub" id="weightNote"></span></h2>

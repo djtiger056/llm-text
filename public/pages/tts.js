@@ -7,7 +7,8 @@
     const qsa = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
     /* ==================== 模型定义 ==================== */
-    /* family 决定端点路径与参数适用性，必须与 server.js 的 TTS_FAMILY_PATH 对应 */
+    /* family 决定端点路径与参数适用性，必须与 server.js 的 TTS_FAMILY_PATH /
+       normalizeBreezeEndpoint 对应 */
     const MODELS = [
       { id: 'qwen-audio-3.1-tts-flash', family: 'qwen-audio-tts', group: 'Qwen-Audio-TTS', label: 'qwen-audio-3.1-tts-flash', note: '低延迟 · 方言/多语种', defaultVoice: 'longanhuan_v3.1' },
       { id: 'qwen-audio-3.1-tts-plus', family: 'qwen-audio-tts', group: 'Qwen-Audio-TTS', label: 'qwen-audio-3.1-tts-plus', note: '最新旗舰 · 音质优先', defaultVoice: 'longanlingxin_v3.1', hint: '旗舰音色 · 仅 4 个 · 按字符计费' },
@@ -18,14 +19,32 @@
       { id: 'cosyvoice-v3-flash', family: 'cosyvoice', group: 'CosyVoice', label: 'cosyvoice-v3-flash', note: '系统音色丰富', defaultVoice: 'longanyang' },
       { id: 'cosyvoice-v3-plus', family: 'cosyvoice', group: 'CosyVoice', label: 'cosyvoice-v3-plus', note: '', defaultVoice: 'longanyang' },
       { id: 'cosyvoice-v2', family: 'cosyvoice', group: 'CosyVoice', label: 'cosyvoice-v2', note: '', defaultVoice: '' },
-      { id: 'qwen3-tts-flash', family: 'qwen-tts', group: 'Qwen-TTS', label: 'qwen3-tts-flash', note: '48 音色 · 多语种', defaultVoice: 'Cherry' }
+      { id: 'qwen3-tts-flash', family: 'qwen-tts', group: 'Qwen-TTS', label: 'qwen3-tts-flash', note: '48 音色 · 多语种', defaultVoice: 'Cherry' },
+      { id: 'breeze-tts-2', family: 'breeze', group: 'Breeze Blue', label: 'breeze-tts-2', note: '中/英 · 24kHz', defaultVoice: '', defaultUrl: 'https://api.breeze.blue', hint: 'xi-api-key · 流式 PCM' },
+      { id: 'breeze-tts-2-multilingual', family: 'breeze', group: 'Breeze Blue', label: 'breeze-tts-2-multilingual', note: '52 语言', defaultVoice: '', defaultUrl: 'https://api.breeze.blue' }
     ];
 
     const FAMILY_HINT = {
       'qwen-audio-tts': 'Qwen-Audio-TTS 家族 · 参数最全',
       'cosyvoice': 'CosyVoice 家族',
-      'qwen-tts': 'Qwen-TTS 家族 · 参数较少'
+      'qwen-tts': 'Qwen-TTS 家族 · 参数较少',
+      'breeze': 'Breeze Blue · 流式二进制 PCM'
     };
+
+    /** Breeze 原生固定 24kHz 单声道，没有 sample_rate 参数 */
+    const BREEZE_SAMPLE_RATE = 24000;
+    const BREEZE_LANGS = [
+      ['', '自动（不指定）'], ['zh', 'zh 中文'], ['en', 'en 英语'], ['ja', 'ja 日语'],
+      ['ko', 'ko 韩语'], ['fr', 'fr 法语'], ['de', 'de 德语'], ['es', 'es 西班牙语'],
+      ['it', 'it 意大利语'], ['pt', 'pt 葡萄牙语'], ['ru', 'ru 俄语'], ['ar', 'ar 阿拉伯语'],
+      ['hi', 'hi 印地语'], ['th', 'th 泰语'], ['vi', 'vi 越南语'], ['id', 'id 印尼语'],
+      ['ms', 'ms 马来语'], ['tr', 'tr 土耳其语'], ['nl', 'nl 荷兰语'], ['pl', 'pl 波兰语'],
+      ['uk', 'uk 乌克兰语'], ['cs', 'cs 捷克语'], ['sv', 'sv 瑞典语'], ['da', 'da 丹麦语'],
+      ['fi', 'fi 芬兰语'], ['no', 'no 挪威语'], ['el', 'el 希腊语'], ['he', 'he 希伯来语'],
+      ['bn', 'bn 孟加拉语'], ['ta', 'ta 泰米尔语'], ['te', 'te 泰卢固语'], ['ur', 'ur 乌尔都语'],
+      ['fa', 'fa 波斯语'], ['sw', 'sw 斯瓦希里语'], ['ro', 'ro 罗马尼亚语'], ['hu', 'hu 匈牙利语'],
+      ['bg', 'bg 保加利亚语'], ['sk', 'sk 斯洛伐克语'], ['sl', 'sl 斯洛文尼亚语'], ['hr', 'hr 克罗地亚语']
+    ];
 
     /* 情感 / 富语言标签（Qwen-Audio-TTS 3.1 & 3.0 支持）
        官方控制类标签共 24 个，这里挑最高频的 12 个做成按钮，其余可手输 */
@@ -33,8 +52,13 @@
     const SOUND_TAGS = ['laughing', 'giggles', 'sighing', 'gasp', 'cough', 'clears throat', 'snorts'];
 
     const LS_CONFIG = 'llm-tts-config-v1';
+    /* API Key 按提供方分桶：百炼的 sk- Key 与 Breeze 的 xi-api-key 互不通用，
+       混在一起用必然 401，而报错信息完全指不出「拿错了哪家的 Key」 */
+    const LS_KEYS = 'llm-tts-keys-v1';
+    const PROVIDER_LABEL = { aliyun: '百炼', breeze: 'Breeze' };
     const LS_HISTORY = 'llm-tts-history-v1';
-    const LS_CLONED = 'llm-tts-cloned-v1';
+    const LS_CLONED = 'llm-tts-cloned-v1';       // 旧版单桶缓存（仅百炼）
+    const LS_VOICES = 'llm-tts-voices-v2';       // 按 family 分桶：百炼复刻音色与 Breeze 音色不能混
     const DEFAULT_URL = 'https://dashscope.aliyuncs.com';
     const DEFAULT_TEXT = '[excited]你好呀！我是由通义千问驱动的语音合成模型。[laughing]今天想听点什么？';
 
@@ -139,12 +163,14 @@
 
     function renderVoiceGroups() {
       const groups = voiceGroups();
+      const isBreeze = state.family === 'breeze';
       const box = $('voiceGroups');
       const parts = [];
-      // 复刻音色组：拉取成功后常驻（账号级音色，与当前模型无关）
+      // 账号级音色组：拉取成功后常驻（不随内置音色库变化）
       if (state.cloned.length) {
         parts.push('<button type="button" class="vgroup cloned' + (state.groupFilter === CLONED_GROUP ? ' on' : '') +
-          '" data-g="' + CLONED_GROUP + '" title="本账号在百炼已复刻的音色">🎭 复刻 (' + state.cloned.length + ')</button>');
+          '" data-g="' + CLONED_GROUP + '" title="' + (isBreeze ? '本账号在 Breeze 可用的音色' : '本账号在百炼已复刻的音色') + '">' +
+          (isBreeze ? '🎙 账号音色 (' : '🎭 复刻 (') + state.cloned.length + ')</button>');
       }
       if (groups.length) {
         parts.push('<button type="button" class="vgroup' + (state.groupFilter === '' ? ' on' : '') + '" data-g="">全部</button>');
@@ -181,36 +207,43 @@
 
     function renderVoiceList() {
       const groups = voiceGroups();
+      const isBreeze = state.family === 'breeze';
       const box = $('voiceList');
       const kw = state.search.trim().toLowerCase();
       const html = [];
       let total = 0;
 
-      // 复刻音色被清空时（如重新拉取返回 0 条），自动退出复刻分组
+      // 账号音色被清空时（如重新拉取返回 0 条），自动退出该分组
       if (!state.cloned.length && state.groupFilter === CLONED_GROUP) state.groupFilter = '';
 
-      // 复刻音色：未被过滤或正选中「复刻」分组时显示
+      // 账号音色：未被过滤或正选中分组时显示
       if (state.cloned.length && (!state.groupFilter || state.groupFilter === CLONED_GROUP)) {
         state.cloned
-          .filter((v) => !kw || (v.voiceId + ' ' + (v.status || '')).toLowerCase().indexOf(kw) >= 0)
+          .filter((v) => !kw || [v.voiceId, v.name, v.status, v.language, v.accent, v.description]
+            .filter(Boolean).join(' ').toLowerCase().indexOf(kw) >= 0)
           .forEach((v) => {
             total += 1;
-            const st = CLONED_STATUS[v.status] || { label: v.status || '未知', cls: '' };
-            const tm = inferClonedTarget(v);
+            const st = isBreeze ? null : (CLONED_STATUS[v.status] || { label: v.status || '未知', cls: '' });
+            const tm = isBreeze ? '' : inferClonedTarget(v);
             const mismatch = !!tm && tm !== state.modelId;
             const unusable = v.status === 'UNDEPLOYED' || v.status === 'DEPLOYING' || mismatch;
             const on = v.voiceId === state.voice ? ' on' : '';
-            const tip = v.voiceId
-              + (v.gmtCreate ? ' · 创建于 ' + v.gmtCreate : '')
-              + ' · ' + st.label
-              + (mismatch ? ' · 属于 ' + tm + '，请先切换模型' : '');
-            const meta = mismatch
-              ? '归属 ' + shortModelName(tm)
-              : ((v.gmtCreate || '').slice(0, 10) || '复刻音色');
+            const tip = isBreeze
+              ? [v.voiceId, v.name, v.language, v.accent, v.description].filter(Boolean).join(' · ')
+              : (v.voiceId
+                + (v.gmtCreate ? ' · 创建于 ' + v.gmtCreate : '')
+                + ' · ' + st.label
+                + (mismatch ? ' · 属于 ' + tm + '，请先切换模型' : ''));
+            const meta = isBreeze
+              ? ([v.language, v.accent, v.description].filter(Boolean).join(' · ').slice(0, 42) || 'Breeze 音色')
+              : (mismatch ? '归属 ' + shortModelName(tm) : ((v.gmtCreate || '').slice(0, 10) || '复刻音色'));
+            const nameText = isBreeze
+              ? (v.name || shortId(v.voiceId))
+              : (shortId(v.voiceId) + ' <span class="vc-st ' + st.cls + '">' + esc(st.label) + '</span>');
             html.push(
               '<button type="button" class="voice-chip' + on + (unusable ? ' off' : '') + (mismatch ? ' incompat' : '') + '"' + (unusable ? ' disabled' : '') +
               ' data-id="' + esc(v.voiceId) + '" data-cloned="1" title="' + esc(tip) + '">' +
-              '<span class="vc-name">' + esc(shortId(v.voiceId)) + ' <span class="vc-st ' + st.cls + '">' + esc(st.label) + '</span></span>' +
+              '<span class="vc-name">' + nameText + '</span>' +
               '<span class="vc-meta">' + esc(meta) + '</span>' +
               '</button>'
             );
@@ -241,7 +274,9 @@
       }
 
       if (!groups.length && !state.cloned.length) {
-        box.innerHTML = '<div class="voice-empty">该模型没有内置系统音色<br>点上方「⟳ 拉取复刻音色」，或在下方「声音复刻」创建 / 直接填 voice 参数</div>';
+        box.innerHTML = isBreeze
+          ? '<div class="voice-empty">Breeze 的音色属于账号级资源（voc_ 开头）<br>填好 API Key 后点上方「⟳ 拉取音色」，或直接手输 voice ID</div>'
+          : '<div class="voice-empty">该模型没有内置系统音色<br>点上方「⟳ 拉取音色」，或在下方「声音复刻」创建 / 直接填 voice 参数</div>';
         $('voiceCount').textContent = '';
         return;
       }
@@ -250,8 +285,27 @@
       $('voiceCount').textContent = '(' + total + ')';
     }
 
-    /* ==================== 复刻音色（从百炼拉取） ==================== */
+    /* ==================== 账号音色（按 family 分桶） ==================== */
+    /* 百炼的复刻音色和 Breeze 的账号音色是两套 ID 体系，混在一个桶里切换家族后
+       会出现「点了不能用」的音色，所以按 family 分开存。 */
+    function readVoiceBuckets() {
+      try {
+        const v = JSON.parse(localStorage.getItem(LS_VOICES) || 'null');
+        return v && typeof v === 'object' ? v : {};
+      } catch (e) { return {}; }
+    }
+
     function loadCloned() {
+      state.cloned = [];
+      state.clonedAt = 0;
+      const bucket = readVoiceBuckets()[state.family];
+      if (bucket && Array.isArray(bucket.voices)) {
+        state.cloned = bucket.voices.filter((v) => v && v.voiceId);
+        state.clonedAt = bucket.at || 0;
+        return;
+      }
+      // 兼容旧版单桶缓存：里面只可能是百炼的复刻音色
+      if (state.family === 'breeze') return;
       try {
         const saved = JSON.parse(localStorage.getItem(LS_CLONED) || 'null');
         if (saved && Array.isArray(saved.voices)) {
@@ -262,13 +316,18 @@
     }
 
     function saveCloned() {
-      try { localStorage.setItem(LS_CLONED, JSON.stringify({ at: state.clonedAt, voices: state.cloned })); } catch (e) { /* 忽略 */ }
+      try {
+        const all = readVoiceBuckets();
+        all[state.family] = { at: state.clonedAt, voices: state.cloned };
+        localStorage.setItem(LS_VOICES, JSON.stringify(all));
+      } catch (e) { /* 忽略 */ }
     }
 
     async function fetchClonedVoices() {
       const apiKey = $('apiKey').value.trim();
-      if (!apiKey) { showError('请先填写 API Key，再拉取复刻音色'); $('apiKey').focus(); return; }
+      if (!apiKey) { showError('请先填写 API Key，再拉取音色列表'); $('apiKey').focus(); return; }
 
+      const isBreeze = state.family === 'breeze';
       const btn = $('fetchClonedBtn');
       btn.disabled = true;
       btn.textContent = '⟳ 拉取中…';
@@ -299,13 +358,17 @@
         renderVoiceGroups();
         renderVoiceList();
         toast(state.cloned.length
-          ? '已拉取 ' + state.cloned.length + ' 个复刻音色，点击可用音色即可选用'
-          : '账号下还没有复刻音色 —— 可点下方「声音复刻 · 创建音色」直接创建', 3000);
+          ? (isBreeze
+            ? '已拉取 ' + state.cloned.length + ' 个 Breeze 音色，点一个即可选用'
+            : '已拉取 ' + state.cloned.length + ' 个复刻音色，点击可用音色即可选用')
+          : (isBreeze
+            ? '该账号下没有可用音色 —— 可到 Breeze 控制台创建'
+            : '账号下还没有复刻音色 —— 可点下方「声音复刻 · 创建音色」直接创建'), 3000);
       } catch (e) {
-        showError('拉取复刻音色失败：' + e.message);
+        showError('拉取音色失败：' + e.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = '⟳ 拉取复刻音色';
+        btn.textContent = '⟳ 拉取音色';
       }
     }
 
@@ -495,9 +558,12 @@
         );
         $('cloneUseBtn').addEventListener('click', () => {
           if (json.targetModel !== state.modelId) {
+            const prev = currentModel();
             state.modelId = json.targetModel;
             $('modelSelect').value = json.targetModel;
             state.family = currentModel().family;
+            // 复刻音色只会是百炼的，切回去时 Key 也要跟着回百炼那桶
+            switchKeyForProvider(prev);
             state.groupFilter = CLONED_GROUP;
             applyFamilyFields();
             renderVoiceGroups();
@@ -545,7 +611,80 @@
       if (!silent) saveConfig();
     }
 
+    /* ==================== API Key 分桶（按提供方） ==================== */
+    /**
+     * 模型归属哪个提供方。family 是权威来源，模型名前缀只作兜底
+     * （与 server.js 的 isBreeze 判定口径保持一致）。
+     */
+    function ttsProvider(model) {
+      if (!model) return 'aliyun';
+      return (model.family === 'breeze' || /^breeze-/i.test(model.id || '')) ? 'breeze' : 'aliyun';
+    }
+
+    function loadKeyBuckets() {
+      try {
+        const o = JSON.parse(localStorage.getItem(LS_KEYS) || 'null');
+        return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+      } catch (e) { return {}; }
+    }
+
+    function saveKeyBuckets(b) {
+      try { localStorage.setItem(LS_KEYS, JSON.stringify(b)); } catch (e) { /* 隐私模式下忽略 */ }
+    }
+
+    /** label 上的小字与 placeholder 跟随当前提供方，让人一眼知道这个框填的是哪家的 Key */
+    function syncKeyProviderHint() {
+      const p = ttsProvider(currentModel());
+      const tip = $('keyProvTip');
+      if (tip) tip.textContent = PROVIDER_LABEL[p] || '';
+      const el = $('apiKey');
+      if (el) el.placeholder = p === 'breeze' ? 'Breeze 的 Key' : 'sk-...';
+    }
+
+    /**
+     * 换模型时按提供方切换 API Key。
+     * 沿用上一家的 Key 只会拿到 401，而 error 报文是「Invalid API Key」，
+     * 完全指不出真正原因（这坑已经踩过一次）。
+     * 规则：当前值先存进旧提供方的桶，再取新提供方的桶；没有就清空并提示。
+     */
+    function switchKeyForProvider(prevModel) {
+      const el = $('apiKey');
+      const prevP = ttsProvider(prevModel);
+      const nextP = ttsProvider(currentModel());
+      const cur = el.value.trim();
+
+      const buckets = loadKeyBuckets();
+      if (cur) buckets[prevP] = cur;
+      saveKeyBuckets(buckets);
+
+      if (prevP === nextP) { syncKeyProviderHint(); return; }
+
+      const next = buckets[nextP] || '';
+      el.value = next;
+      syncKeyProviderHint();
+
+      if (next) {
+        toast('已换成 ' + PROVIDER_LABEL[nextP] + ' 的 API Key', 2400);
+      } else {
+        toast('已切到 ' + PROVIDER_LABEL[nextP] + '，请填写它的 API Key —— 两家的 Key 不通用', 4200);
+      }
+    }
+
     /* ==================== 参数适用性（按模型家族显示/隐藏）==================== */
+    /**
+     * 切家族时联动接口地址：停在百炼域名上用 Breeze 模型必然 404。
+     * 只在用户没手工改过（值仍等于上一个家族的默认地址）时才替换，
+     * 免得把自建中转地址冲掉。
+     */
+    function switchUrlForFamily(prevModel) {
+      const el = $('apiUrl');
+      const cur = el.value.trim();
+      const prevDefault = (prevModel && prevModel.defaultUrl) || DEFAULT_URL;
+      if (!cur || cur === prevDefault) {
+        el.value = currentModel().defaultUrl || DEFAULT_URL;
+      }
+    }
+
     function applyFamilyFields() {
       qsa('[data-fam]').forEach((el) => {
         const fams = el.dataset.fam.split(/\s+/);
@@ -553,7 +692,12 @@
       });
       const m = currentModel();
       $('familyHint').textContent = m.hint || FAMILY_HINT[state.family] || '';
-      $('paramFamHint').textContent = state.family === 'qwen-tts' ? '该模型仅支持语种参数' : '';
+      $('paramFamHint').textContent = state.family === 'qwen-tts'
+        ? '该模型仅支持语种参数'
+        : (state.family === 'breeze' ? 'Breeze 固定 24kHz 单声道' : '');
+      // 声音复刻是百炼专有的创建流程，Breeze 的音色在它自己的控制台管理
+      const cloneCard = $('cloneCard');
+      if (cloneCard) cloneCard.classList.toggle('hidden', state.family === 'breeze');
       syncBitRate();
       syncSwitchUI();   // 家族变化会影响「边播」可用性，开关态需跟着刷新
     }
@@ -570,9 +714,13 @@
     }
 
     function syncSwitchUI() {
-      [['streamSwitch', 'streamOn'], ['livePlaySwitch', 'livePlayOn'], ['ssmlSwitch', 'pEnableSsml'], ['tsSwitch', 'pWordTs'], ['aigcSwitch', 'pAigcTag']].forEach(([sw, cb]) => {
-        const on = $(cb).checked;
-        $(sw).classList.toggle('on', on);
+      [
+        ['streamSwitch', 'streamOn'], ['livePlaySwitch', 'livePlayOn'],
+        ['ssmlSwitch', 'pEnableSsml'], ['tsSwitch', 'pWordTs'], ['aigcSwitch', 'pAigcTag'],
+        ['boostSwitch', 'pSpeakerBoost']
+      ].forEach(([sw, cb]) => {
+        if (!$(sw) || !$(cb)) return;
+        $(sw).classList.toggle('on', $(cb).checked);
       });
       // 字级时间戳仅流式可用
       const canTs = $('streamOn').checked;
@@ -595,6 +743,24 @@
 
       if (state.family === 'qwen-tts') {
         input.language_type = $('pLanguageType').value;
+        return input;
+      }
+
+      // Breeze：扁平 body，参数语义与百炼不同，走独立表单
+      if (state.family === 'breeze') {
+        input.format = wantLivePlay() ? 'pcm' : ($('pFmtBreeze').value || 'pcm');
+        input.sample_rate = BREEZE_SAMPLE_RATE;   // 上游固定 24k，仅用于播放器与 WAV 头
+        const lang = $('pLangCode').value;
+        if (lang) input.language_code = lang;
+        const instr = $('pInstrBreeze').value.trim();
+        if (instr) input.instruction = instr;
+        const gs = Number($('pGuidance').value);
+        if (isFinite(gs) && gs > 1) input.guidance_scale = gs;
+        const sp = Number($('pSpeedBreeze').value);
+        if (isFinite(sp) && sp !== 1) input.rate = sp;
+        const vol = Number($('pVolBreeze').value);
+        if (isFinite(vol) && vol !== 1) input.volume = vol;
+        if ($('pSpeakerBoost').checked) input.use_speaker_boost = true;
         return input;
       }
 
@@ -665,10 +831,25 @@
       };
     }
 
-    /** 前端预览实际下发到上游的 body（与 server.js buildTtsBody 一致） */
+    /** 前端预览实际下发到上游的 body（与 server.js 的构造逻辑保持一致） */
     function upstreamBodyPreview() {
       let req;
       try { req = buildRequest(); } catch (e) { return '（参数有误：' + e.message + '）'; }
+
+      if (req.family === 'breeze') {
+        const b = { text: req.input.text };
+        if (req.model) b.model_id = req.model;
+        if (req.input.language_code) b.language_code = req.input.language_code;
+        if (req.input.instruction) b.instructions = req.input.instruction;
+        const vs = {};
+        if (req.input.guidance_scale) vs.guidance_scale = req.input.guidance_scale;
+        if (req.input.rate != null && req.input.rate !== 1) vs.speed = req.input.rate;
+        if (req.input.volume != null && req.input.volume !== 1) vs.volume = req.input.volume;
+        if (req.input.use_speaker_boost) vs.use_speaker_boost = true;
+        if (Object.keys(vs).length) b.voice_settings = vs;
+        return JSON.stringify(b, null, 2);
+      }
+
       let body;
       if (req.paramPlacement === 'parameters') {
         const { text, voice, ...rest } = req.input;
@@ -683,12 +864,22 @@
     function updateReqPreview() {
       $('reqPreview').textContent = upstreamBodyPreview();
       const m = currentModel();
-      let path = '/api/v1/services/audio/tts/SpeechSynthesizer';
-      if (m.family === 'qwen-tts' || m.family === 'minimax') path = '/api/v1/services/aigc/multimodal-generation/generation';
       const base = ($('apiUrl').value.trim() || DEFAULT_URL).replace(/\/+$/, '');
-      let full = base + path;
-      if (/\/services\//i.test(base)) full = base;
-      else if (/\/api\/v1$/i.test(base)) full = base + path.replace(/^\/api\/v1/, '');
+      let full;
+
+      if (m.family === 'breeze') {
+        const fmt = ($('pFmtBreeze') && $('pFmtBreeze').value) || 'pcm';
+        const voice = $('voiceInput').value.trim() || '{voice_id}';
+        const head = /\/v1$/i.test(base) ? base.replace(/\/v1$/i, '') : base;
+        full = head + '/v1/text-to-speech/' + encodeURIComponent(voice) +
+          ($('streamOn').checked ? '/stream' : '') + '?output_format=' + fmt;
+      } else {
+        let path = '/api/v1/services/audio/tts/SpeechSynthesizer';
+        if (m.family === 'qwen-tts' || m.family === 'minimax') path = '/api/v1/services/aigc/multimodal-generation/generation';
+        full = base + path;
+        if (/\/services\//i.test(base)) full = base;
+        else if (/\/api\/v1$/i.test(base)) full = base + path.replace(/^\/api\/v1/, '');
+      }
       // 域名已在输入框里，这里只显示路径，避免长 URL 挤成一条看不清的小字
       $('endpointPreview').textContent = full.replace(/^https?:\/\/[^/]+/i, '') || full;
       $('endpointPreview').title = '完整端点：' + full;
@@ -722,12 +913,28 @@
         aigcPropagator: $('pAigcPropagator').value,
         aigcPropagateId: $('pAigcPropagateId').value,
         hotFix: $('pHotFix').value,
-        timeout: $('pTimeout').value
+        timeout: $('pTimeout').value,
+        // Breeze 专用
+        fmtBreeze: $('pFmtBreeze') ? $('pFmtBreeze').value : 'pcm',
+        langCode: $('pLangCode') ? $('pLangCode').value : '',
+        instrBreeze: $('pInstrBreeze') ? $('pInstrBreeze').value : '',
+        guidance: $('pGuidance') ? $('pGuidance').value : '1',
+        speedBreeze: $('pSpeedBreeze') ? $('pSpeedBreeze').value : '1',
+        volBreeze: $('pVolBreeze') ? $('pVolBreeze').value : '1',
+        speakerBoost: $('pSpeakerBoost') ? $('pSpeakerBoost').checked : false
       };
     }
 
     function saveConfig() {
-      try { localStorage.setItem(LS_CONFIG, JSON.stringify(collectConfig())); } catch (e) { /* 隐私模式下忽略 */ }
+      try {
+        // Key 同步写进当前提供方的桶，切模型时各家的 Key 才能各自恢复
+        const buckets = loadKeyBuckets();
+        const p = ttsProvider(currentModel());
+        const v = $('apiKey').value.trim();
+        if (v) buckets[p] = v; else delete buckets[p];
+        saveKeyBuckets(buckets);
+        localStorage.setItem(LS_CONFIG, JSON.stringify(collectConfig()));
+      } catch (e) { /* 隐私模式下忽略 */ }
     }
 
     function applyConfig(c) {
@@ -735,10 +942,24 @@
       // 否则默认音色不会回填到 voice 输入框
       c = c || {};
       if (c.apiUrl) $('apiUrl').value = c.apiUrl;
-      if (c.apiKey) $('apiKey').value = c.apiKey;
       if (c.modelId && MODELS.some((m) => m.id === c.modelId)) state.modelId = c.modelId;
       $('modelSelect').value = state.modelId;
       state.family = currentModel().family;
+
+      // API Key 按提供方回填。旧配置只有一个扁平 apiKey，不知道属于哪家 ——
+      // 用「保存时的模型」反推归属补进桶里（只补空缺，不覆盖桶里更新的值），
+      // 然后输入框只取当前这家。这样切模型时不会把百炼的 Key 带去打 Breeze。
+      // ⚠️ 历史配置可能已经是错配状态（模型切到 Breeze 了、Key 还是百炼的，
+      // 正是这个 bug 造成的后果），百炼 Key 固定 sk- 前缀，可据此纠正归属。
+      const keyBuckets = loadKeyBuckets();
+      const savedModel = MODELS.filter((m) => m.id === c.modelId)[0];
+      const savedProvider = /^sk-/i.test(c.apiKey || '')
+        ? 'aliyun'
+        : ttsProvider(savedModel || currentModel());
+      if (c.apiKey && !keyBuckets[savedProvider]) keyBuckets[savedProvider] = c.apiKey;
+      saveKeyBuckets(keyBuckets);
+      $('apiKey').value = keyBuckets[ttsProvider(currentModel())] || '';
+      syncKeyProviderHint();
       $('ttsText').value = c.text != null ? c.text : '';
       if (c.format) $('pFormat').value = c.format;
       if (c.sampleRate) $('pSampleRate').value = c.sampleRate;
@@ -760,12 +981,23 @@
       if (c.aigcPropagateId != null) $('pAigcPropagateId').value = c.aigcPropagateId;
       if (c.hotFix != null) $('pHotFix').value = c.hotFix;
       if (c.timeout != null) $('pTimeout').value = c.timeout;
+      // Breeze 专用
+      if (c.fmtBreeze && $('pFmtBreeze')) $('pFmtBreeze').value = c.fmtBreeze;
+      if (c.langCode != null && $('pLangCode')) $('pLangCode').value = c.langCode;
+      if (c.instrBreeze != null && $('pInstrBreeze')) $('pInstrBreeze').value = c.instrBreeze;
+      if (c.guidance != null && $('pGuidance')) $('pGuidance').value = c.guidance;
+      if (c.speedBreeze != null && $('pSpeedBreeze')) $('pSpeedBreeze').value = c.speedBreeze;
+      if (c.volBreeze != null && $('pVolBreeze')) $('pVolBreeze').value = c.volBreeze;
+      if (typeof c.speakerBoost === 'boolean' && $('pSpeakerBoost')) $('pSpeakerBoost').checked = c.speakerBoost;
+
+      // 账号音色按 family 分桶，模型确定后才能取到对应那桶
+      loadCloned();
 
       // 音色：优先用保存值，其次模型默认值
       const groups = lib[state.modelId] || [];
       const ids = [];
       groups.forEach((g) => g.voices.forEach((v) => ids.push(v.id)));
-      state.cloned.forEach((v) => ids.push(v.voiceId));   // 复刻音色同样可作为保存值恢复
+      state.cloned.forEach((v) => ids.push(v.voiceId));   // 账号音色同样可作为保存值恢复
       const wanted = c.voice || currentModel().defaultVoice;
       state.voice = (wanted && ids.indexOf(wanted) >= 0) ? wanted : (ids[0] || wanted || '');
       $('voiceInput').value = state.voice;
@@ -1081,6 +1313,11 @@
 
     /** 格式提示：让「边播实际用了什么格式」一眼可见，不做静默改写 */
     function syncFmtHint() {
+      if (state.family === 'breeze') {
+        // Breeze 的 output_format 只有 pcm/mp3/wav；开边播时服务端会改用 pcm 下发
+        $('paramFamHint').textContent = wantLivePlay() ? '边播固定 pcm 下发 · 24kHz' : 'Breeze 固定 24kHz 单声道';
+        return;
+      }
       const el = $('fmtHint');
       if (!el) return;
       if (state.family === 'qwen-tts') {
@@ -1311,12 +1548,18 @@
       });
 
       $('modelSelect').addEventListener('change', () => {
+        const prev = currentModel();
         state.modelId = $('modelSelect').value;
         state.family = currentModel().family;
         state.groupFilter = '';
+        switchUrlForFamily(prev);
+        switchKeyForProvider(prev);   // Key 也必须跟着换，否则拿上一家的 Key 去打新端点必然 401
+        // 账号音色按 family 分桶，切家族要重新取一遍
+        loadCloned();
         const groups = lib[state.modelId] || [];
         const ids = [];
         groups.forEach((g) => g.voices.forEach((v) => ids.push(v.id)));
+        state.cloned.forEach((v) => { if (v && v.voiceId) ids.push(v.voiceId); });
         state.voice = currentModel().defaultVoice || ids[0] || '';
         $('voiceInput').value = state.voice;
         if (cloneTargets().some((m) => m.id === state.modelId)) $('cloneTarget').value = state.modelId;
@@ -1401,8 +1644,17 @@
       });
 
       // 参数控件
-      [['pVolume', 'pVolumeVal', (v) => v], ['pRate', 'pRateVal', (v) => Number(v).toFixed(2)], ['pPitch', 'pPitchVal', (v) => Number(v).toFixed(2)]]
+      [
+        ['pVolume', 'pVolumeVal', (v) => v],
+        ['pRate', 'pRateVal', (v) => Number(v).toFixed(2)],
+        ['pPitch', 'pPitchVal', (v) => Number(v).toFixed(2)],
+        // Breeze
+        ['pGuidance', 'pGuidanceVal', (v) => Number(v).toFixed(1)],
+        ['pSpeedBreeze', 'pSpeedBreezeVal', (v) => Number(v).toFixed(2)],
+        ['pVolBreeze', 'pVolBreezeVal', (v) => Number(v).toFixed(2)]
+      ]
         .forEach(([id, out, fmt]) => {
+          if (!$(id)) return;
           $(id).addEventListener('input', () => {
             $(out).textContent = fmt($(id).value);
             updateReqPreview();
@@ -1410,12 +1662,15 @@
           $(id).addEventListener('change', saveConfig);
         });
 
-      ['pFormat', 'pSampleRate', 'pLangHints', 'pLanguageType', 'pPlacement', 'pBitRate', 'pSeed', 'pInstruction', 'pTimeout', 'pAigcPropagator', 'pAigcPropagateId', 'pHotFix']
+      ['pFormat', 'pSampleRate', 'pLangHints', 'pLanguageType', 'pPlacement', 'pBitRate', 'pSeed', 'pInstruction', 'pTimeout', 'pAigcPropagator', 'pAigcPropagateId', 'pHotFix',
+        'pFmtBreeze', 'pLangCode', 'pInstrBreeze', 'pSpeakerBoost']
         .forEach((id) => {
+          if (!$(id)) return;
           $(id).addEventListener('change', () => { updateReqPreview(); saveConfig(); });
           $(id).addEventListener('input', updateReqPreview);
         });
       $('pFormat').addEventListener('change', () => { syncBitRate(); syncFmtHint(); });
+      if ($('pFmtBreeze')) $('pFmtBreeze').addEventListener('change', updateReqPreview);
 
       // 开关
       // 注意：.switch 是 <label> 包裹 <input>，点击 label 会由浏览器默认行为切换 input
@@ -1555,6 +1810,9 @@
       $('pVolumeVal').textContent = $('pVolume').value;
       $('pRateVal').textContent = Number($('pRate').value).toFixed(2);
       $('pPitchVal').textContent = Number($('pPitch').value).toFixed(2);
+      if ($('pGuidanceVal')) $('pGuidanceVal').textContent = Number($('pGuidance').value).toFixed(1);
+      if ($('pSpeedBreezeVal')) $('pSpeedBreezeVal').textContent = Number($('pSpeedBreeze').value).toFixed(2);
+      if ($('pVolBreezeVal')) $('pVolBreezeVal').textContent = Number($('pVolBreeze').value).toFixed(2);
     }
 
     /* ==================== 初始化 ==================== */
@@ -1578,6 +1836,10 @@
       } else if (feats.indexOf('tts-clone') < 0) {
         banner.style.display = '';
         banner.innerHTML = '⚠️ 服务端还没有 <code>/api/tts/clone</code> 接口（声音复刻创建）。请重启服务：<b>Ctrl+C 后重新执行 npm start</b>';
+      } else if (feats.indexOf('tts-breeze') >= 0 && !$('pFmtBreeze')) {
+        // 服务端已支持 Breeze，页面里却没有对应控件：HTML 与脚本版本错位
+        banner.style.display = '';
+        banner.innerHTML = '⚠️ 页面是旧版本（缺少 Breeze 参数控件）：请按 <b>Ctrl+F5</b> 强制刷新';
       }
     }
 

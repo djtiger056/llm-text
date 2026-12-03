@@ -164,7 +164,7 @@
       var active = r.id === activeId;
       var meta = kind === 'llm'
         ? (r.model || '') + (r.thinking && r.thinking.enabled ? ' · 思考' : '')
-        : ((r.kind === 'openai' ? 'OpenAI' : (r.family || '')) + ' · ' + (r.model || ''));
+        : ((r.kind === 'openai' ? 'OpenAI' : (r.kind === 'breeze' ? 'Breeze' : (r.family || ''))) + ' · ' + (r.model || ''));
       return '<div class="pool-item' + (active ? ' active' : '') + '" data-id="' + esc(r.id) + '">' +
         '<div class="pool-main"><b>' + esc(r.name || r.model || '未命名') + '</b><span>' + esc(meta) + '</span></div>' +
         '<button class="pool-del" data-del="' + esc(r.id) + '" title="删除">×</button>' +
@@ -234,20 +234,38 @@
 
   function detectFamily(model) {
     var m = String(model || '').toLowerCase();
+    if (/^breeze-/.test(m)) return 'breeze';
     if (/^cosyvoice/.test(m)) return 'cosyvoice';
     if (/^qwen3?-tts/.test(m)) return 'qwen-tts';
     if (/^qwen-audio/.test(m)) return 'qwen-audio-tts';
     return 'qwen-audio-tts';
   }
 
+  /**
+   * 协议与家族的一致性由模型名兜底。
+   * 只改模型框、联动事件没触发时（鼠标选 datalist / 回填旧通道 / 输入法组合态），
+   * kind 会停在 aliyun，请求打到 dashscope，Breeze 的 Key 直接 401。
+   */
+  function resolveTtsKind() {
+    var kind = $('ttsKind').value;
+    var model = $('ttsModel').value.trim();
+    var fam = $('ttsFamily').value || detectFamily(model);
+    if (kind !== 'openai' && /^breeze-/i.test(model)) {
+      kind = 'breeze';
+      fam = 'breeze';
+    }
+    return { kind: kind, family: fam };
+  }
+
   function collectTts() {
+    var rk = resolveTtsKind();
     return {
       id: state.activeTts || '',
       name: $('ttsName').value.trim() || $('ttsModel').value.trim() || '未命名 TTS',
-      kind: $('ttsKind').value,
+      kind: rk.kind,
       url: $('ttsUrl').value.trim(),
       apiKey: $('ttsKey').value.trim(),
-      family: $('ttsFamily').value,
+      family: rk.family,
       model: $('ttsModel').value.trim(),
       voice: $('ttsVoice').value.trim(),
       format: $('ttsFormat').value,
@@ -257,17 +275,24 @@
       volume: num($('ttsVolume').value, 50),
       instruction: $('ttsInstruction').value.trim(),
       paramPlacement: $('ttsPlacement').value,
-      languageType: ''
+      languageType: '',
+      languageCode: '',
+      guidanceScale: 1
     };
   }
 
   function applyTts(rec) {
     rec = rec || {};
+    // 资源池里可能残留「breeze 模型 + 百炼协议」的旧组合，回填时按模型名纠正
+    var recModel = String(rec.model || '');
+    var recIsBreeze = /^breeze-/i.test(recModel);
     $('ttsName').value = rec.name || '';
-    $('ttsKind').value = rec.kind === 'openai' ? 'openai' : 'aliyun';
+    $('ttsKind').value = rec.kind === 'openai'
+      ? 'openai'
+      : (rec.kind === 'breeze' || rec.family === 'breeze' || recIsBreeze ? 'breeze' : 'aliyun');
     $('ttsUrl').value = rec.url || '';
     $('ttsKey').value = rec.apiKey || '';
-    $('ttsFamily').value = rec.family || detectFamily(rec.model);
+    $('ttsFamily').value = recIsBreeze ? 'breeze' : (rec.family || detectFamily(rec.model));
     $('ttsModel').value = rec.model || '';
     $('ttsVoice').value = rec.voice || '';
     $('ttsFormat').value = rec.format || 'pcm';
@@ -285,13 +310,40 @@
   }
 
   function syncTtsKind() {
-    var openai = $('ttsKind').value === 'openai';
-    $('ttsFamily').disabled = openai;
-    $('ttsPlacement').disabled = openai;
+    var kind = $('ttsKind').value;
+    var openai = kind === 'openai';
+    var breeze = kind === 'breeze';
+
+    // Breeze 的家族固定，参数位置也没意义（body 是扁平的）
+    $('ttsFamily').disabled = openai || breeze;
+    $('ttsPlacement').disabled = openai || breeze;
+    if (breeze) $('ttsFamily').value = 'breeze';
+
+    // format 只支持 pcm / mp3 / wav，采样率固定 24000（上游没有该参数）
     $('ttsFormat').querySelectorAll('option').forEach(function (o) {
-      if (o.value === 'opus') o.disabled = openai;
+      if (o.value === 'opus') o.disabled = openai || breeze;
     });
-    if (openai && ['opus'].indexOf($('ttsFormat').value) >= 0) $('ttsFormat').value = 'pcm';
+    if ((openai || breeze) && $('ttsFormat').value === 'opus') $('ttsFormat').value = 'pcm';
+    $('ttsSampleRate').disabled = breeze;
+    if (breeze) $('ttsSampleRate').value = '24000';
+
+    // 语速/音调/音量对 Breeze 的语义不同：语速映射 speed（同值域），
+    // 音量按 0–100 → 0.01–2.0 换算，音调不支持
+    $('ttsPitch').disabled = breeze;
+    if (breeze) $('ttsPitch').value = 1;
+
+    // 地址与音色占位符跟着协议走。只替换两家各自的默认域名，
+    // 自建中转地址（不命中 dashscope / breeze 域名）原样保留。
+    var urlEl = $('ttsUrl');
+    var cur = urlEl.value.trim();
+    if (breeze) {
+      if (!cur || /dashscope(-intl)?\.aliyuncs\.com$|\.maas\.aliyuncs\.com$/i.test(cur)) {
+        urlEl.value = 'https://api.breeze.blue';
+      }
+    } else if (!cur || cur === 'https://api.breeze.blue') {
+      urlEl.value = 'https://dashscope.aliyuncs.com';
+    }
+    $('ttsVoice').placeholder = breeze ? 'voc_xxxxxxxx' : 'longanhuan_v3.1';
   }
 
   function refreshVoices() {
@@ -306,7 +358,9 @@
       });
     });
     $('voiceOptions').innerHTML = html.join('');
-    $('voiceHint').textContent = total ? ('内置 ' + total + ' 个') : '（可手输）';
+    $('voiceHint').textContent = total
+      ? ('内置 ' + total + ' 个')
+      : (detectFamily(model) === 'breeze' ? '（voc_ 开头，可在语音合成页拉取）' : '（可手输）');
   }
 
   function newLlm() {
@@ -394,23 +448,27 @@
   function importTts() {
     var c = safeGet('llm-tts-config-v1', null);
     if (!c || !c.modelId) return toast('语音合成页还没有保存过配置', true);
+    var fam = detectFamily(c.modelId);
+    var breeze = fam === 'breeze';
     state.tts.unshift({
       id: uid(),
       name: c.modelId + (c.voice ? ' · ' + c.voice : ''),
-      kind: 'aliyun',
-      url: c.apiUrl || 'https://dashscope.aliyuncs.com',
+      kind: breeze ? 'breeze' : 'aliyun',
+      url: c.apiUrl || (breeze ? 'https://api.breeze.blue' : 'https://dashscope.aliyuncs.com'),
       apiKey: c.apiKey || '',
-      family: detectFamily(c.modelId),
+      family: fam,
       model: c.modelId,
       voice: c.voice || '',
-      format: 'pcm', // 联调台默认走 PCM 流式，才能测真实首音（合成页的原设置多为 mp3）
-      sampleRate: num(c.sampleRate, 24000),
-      rate: num(c.rate, 1),
-      pitch: num(c.pitch, 1),
-      volume: num(c.volume, 50),
-      instruction: c.instruction || '',
+      format: breeze && c.fmtBreeze ? c.fmtBreeze : 'pcm', // 联调台默认走 PCM 流式，才能测真实首音
+      sampleRate: breeze ? 24000 : num(c.sampleRate, 24000),
+      rate: breeze ? num(c.speedBreeze, 1) : num(c.rate, 1),
+      pitch: breeze ? 1 : num(c.pitch, 1),
+      volume: breeze ? Math.round(num(c.volBreeze, 1) * 50) : num(c.volume, 50),
+      instruction: breeze ? (c.instrBreeze || '') : (c.instruction || ''),
       paramPlacement: c.placement === 'parameters' ? 'parameters' : 'input',
       languageType: c.languageType || '',
+      languageCode: breeze ? (c.langCode || '') : '',
+      guidanceScale: breeze ? num(c.guidance, 1) : 1,
       createdAt: Date.now()
     });
     persistTts();
@@ -637,6 +695,8 @@
         volume: tts.volume,
         instruction: tts.instruction,
         paramPlacement: tts.paramPlacement,
+        languageCode: '',
+        guidanceScale: 1,
         timeoutSec: 30
       },
       split: collectSplit(),
@@ -1342,10 +1402,19 @@
       $(id).addEventListener('change', updateThinkPreview);
     });
 
-    $('ttsModel').addEventListener('input', function () {
-      $('ttsFamily').value = detectFamily($('ttsModel').value);
+    /* input 与 change 双绑：鼠标从 datalist 选项确认、输入法组合态收尾时，
+       部分浏览器只派发 change。只绑 input 会漏掉「模型换了但协议没换」的情况。 */
+    var onTtsModelChange = function () {
+      var fam = detectFamily($('ttsModel').value);
+      $('ttsFamily').value = fam;
+      if (fam === 'breeze' && $('ttsKind').value !== 'breeze') {
+        $('ttsKind').value = 'breeze';
+        syncTtsKind();
+      }
       refreshVoices();
-    });
+    };
+    $('ttsModel').addEventListener('input', onTtsModelChange);
+    $('ttsModel').addEventListener('change', onTtsModelChange);
     $('ttsKind').addEventListener('change', syncTtsKind);
 
     $('prompt').addEventListener('input', saveLast);
@@ -1403,15 +1472,29 @@
 
   /* ==================== 启动 ==================== */
 
+  /** 页面里是否存在 Breeze 协议选项 —— 没有就说明 HTML 还是改动前的旧版本 */
+  function hasBreezeTtsOption() {
+    var sel = $('ttsKind');
+    if (!sel) return false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === 'breeze') return true;
+    }
+    return false;
+  }
+
   function checkServer() {
     fetch('/api/health', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         var list = j && j.features;
+        var bar = $('connBanner');
         if (Array.isArray(list) && list.indexOf('pipeline') < 0) {
-          var bar = $('connBanner');
           bar.style.display = '';
           bar.textContent = '⚠️ 服务端还没加载联调接口（旧版进程）：请重启 `npm start` 后再刷新本页';
+        } else if (Array.isArray(list) && list.indexOf('tts-breeze') >= 0 && !hasBreezeTtsOption()) {
+          // 服务端已支持 Breeze，页面里却没有该选项：HTML 与脚本版本错位
+          bar.style.display = '';
+          bar.textContent = '⚠️ 页面是旧版本（缺少 Breeze 协议选项）：请按 Ctrl+F5 强制刷新';
         }
       })
       .catch(function () {

@@ -20,7 +20,7 @@
 - **速度测试**：对任意 OpenAI 兼容 API 发起流式请求，采集首包延迟、总耗时、Tokens/s 等指标；**自动识别「假流式」**（网关缓冲后整段返回）、思考内容被吞、超出常识上限等情况，虚高的速度只给保守下限并标注原因
 - **多次测试**：支持连续测试 N 次，便于统计平均值、稳定性
 - **在线聊天**：流式代理聊天（SSE 透传），前端实时渲染回复；推理模型自动折叠展示思考过程
-- **语音合成测试**：接入阿里云百炼 TTS（Qwen-Audio-TTS / CosyVoice / Qwen-TTS，含 2026-10 发布的 `qwen-audio-3.1-tts-plus` 旗舰音色），17 项可调参数全部放开，音色库按模型联动，波形可视化 + 首包延迟测量；支持**创建 / 拉取复刻音色**（上传 3–60s 参考音频即可复刻，含审核状态与跨模型隔离），操作条吸底悬浮、滚动时随时可点「开始合成」
+- **语音合成测试**：接入阿里云百炼 TTS（Qwen-Audio-TTS / CosyVoice / Qwen-TTS，含 2026-10 发布的 `qwen-audio-3.1-tts-plus` 旗舰音色）与 **Breeze Blue**（`breeze-tts-2` / `-multilingual`，情感指令 + 24kHz 流式 PCM），参数按家族自动切换，音色库按模型联动，波形可视化 + 首包延迟测量；支持**创建 / 拉取账号音色**（百炼可上传 3–60s 参考音频复刻，含审核状态与跨模型隔离），操作条吸底悬浮、滚动时随时可点「开始合成」
 - **多模型对比**：可配置不同的 API 地址、Key、模型进行横向对比
 - **渠道服务端持久化**：渠道列表（地址 / Key / 模型 / 思考设置）保存在**服务器**（`logs/channels.json`，API Key 以 AES-256-GCM 加密落盘），页面打开自动拉回、保存 / 删除自动同步，**换浏览器或清缓存不再丢渠道**；浏览器 localStorage 退化为缓存。API 配置、聊天记录与 TTS 参数仍保存在浏览器 localStorage，刷新页面后自动恢复
 - **URL 智能补全**：填 base URL（如 `https://api.xxx.com`、`.../v1` 或阿里云的 `.../compatible-mode/v1`）会自动补全为对应服务商 OpenAI 兼容的 `/chat/completions`（阿里云百炼自动补 `/compatible-mode/v1/chat/completions`，只填域名即可）；TTS 页填百炼域名会自动补全对应模型家族的端点路径
@@ -88,7 +88,7 @@ npm run dev
 - **API Key**：模型服务商提供的密钥
 - **模型名称**：如 `gpt-4o`、`qwen-max` 等
 
-语音合成页需填写百炼的 **API Key**（接口地址默认 `https://dashscope.aliyuncs.com`，一般不用改）。用「⟳ 拉取复刻音色」查账号下已复刻的音色时也一样只需 Key 与地址；若默认域名报错，可改用业务空间专属域名（`{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）。
+语音合成页选百炼模型时填百炼的 **API Key**（接口地址默认 `https://dashscope.aliyuncs.com`）；选 Breeze 模型时改填 Breeze 的 Key（地址自动切到 `https://api.breeze.blue`，认证走 `xi-api-key`）。用「⟳ 拉取音色」查本账号可用音色时也一样只需 Key 与地址；若百炼默认域名报错，可改用业务空间专属域名（`{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）。
 
 ## 渠道配置（免重复填写）
 
@@ -463,23 +463,25 @@ npm run dev
 - 单轮评不出活人感：真正的退化（人设漂移、复读、忘前文）发生在第 8 轮之后，别把 `turns` 调到 6 以下做结论。
 - 「LLM 改写」用户模拟会保留脚本中的人名/数字/约定，但仍是另一层噪声；跨模型比较默认用脚本模式。
 
-## 语音合成测试（阿里云百炼 TTS）
+## 语音合成测试（百炼 TTS + Breeze Blue）
 
-语音合成页（`/tts.html`）把百炼 TTS 的可调参数全部放开，方便逐项试听对比。
+语音合成页（`/tts.html`）把可调参数全部放开，方便逐项试听对比。已接入两家服务商：
+**阿里云百炼**（Qwen-Audio-TTS / CosyVoice / Qwen-TTS）与 **Breeze Blue**（`breeze-tts-2`）。
 
 ### 支持的模型
 
-百炼把 TTS 拆成几个模型家族，**端点与参数体系并不一致**，页面会按所选模型自动切换端点与参数集：
+两家的端点与参数体系并不一致，页面会按所选模型自动切换端点、参数集与请求体结构：
 
 | 家族 | 模型 | 端点 | 参数丰富度 |
 | --- | --- | --- | --- |
 | **Qwen-Audio-TTS** | `qwen-audio-3.1-tts-plus`（旗舰音色 · 音质优先）、`qwen-audio-3.1-tts-flash`（低延迟）、`qwen-audio-3.0-tts-plus`、`qwen-audio-3.0-tts-flash` | `{base}/api/v1/services/audio/tts/SpeechSynthesizer` | 全参数 |
 | **CosyVoice** | `cosyvoice-v3.5-plus/flash`、`cosyvoice-v3-plus/flash`、`cosyvoice-v2` | 同上 | 全参数 |
 | **Qwen-TTS** | `qwen3-tts-flash` | `{base}/api/v1/services/aigc/multimodal-generation/generation` | 仅语种 |
+| **Breeze Blue** | `breeze-tts-2`（中/英）、`breeze-tts-2-multilingual`（52 语言） | `{base}/v1/text-to-speech/{voice_id}/stream`（流式）<br>`{base}/v1/text-to-speech/{voice_id}`（整段） | 情感指令 + 音色参数 |
 
-> 接口地址只需填域名（如 `https://dashscope.aliyuncs.com`），路径按模型自动补全；
+> 接口地址只需填域名（如 `https://dashscope.aliyuncs.com` 或 `https://api.breeze.blue`），路径按模型自动补全；
 > 若使用百炼的**业务空间专属域名**（`<WorkspaceId>.cn-beijing.maas.aliyuncs.com`），可用性更好，同样只填域名即可。
-> 填到 `/api/v1` 或填完整端点也能正确识别。
+> 填到 `/api/v1` 或填完整端点也能正确识别。切模型时会自动把默认地址换成对应服务商（手工改过的地址不会被覆盖）。
 
 ### 可调参数
 
@@ -510,6 +512,30 @@ Qwen-TTS 家族只支持 `text` / `voice` / `language_type` 三项，页面会�
 > **参数位置**：新版文档把上述参数放在请求体的 `input` 内（默认）。若对接的是旧版 SDK 习惯的
 > `parameters` 位置，可在「高级选项 → 参数位置」切换，服务端会把 `text` / `voice` 留在 `input`、
 > 其余字段搬进 `parameters`。
+
+### Breeze Blue
+
+Breeze 用的是 ElevenLabs 风格的 API：`xi-api-key` 认证、`voice_id` 写在路径里、流式响应是
+**chunked 原始音频字节**（不是 SSE）。服务端为此单独走一条二进制流分支，但前端收到的仍是统一的
+`audio` 分片事件，边收边播、首包延迟、波形与下载的行为和百炼完全一致。
+
+| 参数 | 说明 | 取值 / 默认 |
+| --- | --- | --- |
+| `text` | 待合成文本，可内嵌 `(sighs)` 这类音频事件标签 | 必填，单次 ≤1000 字符 |
+| `model_id` | 模型 | `breeze-tts-2`（中/英）/ `breeze-tts-2-multilingual`（52 语言） |
+| `language_code` | ISO 639-1 两字母语种；省略时由模型自行判断 | 如 `zh` / `en` |
+| `instructions` | 表演指令，需与文本同语言；可写长篇情绪 / 语气 / 角色描述 | 如 "Say it softly and emotionally." |
+| `voice_settings.guidance_scale` | 指令遵循强度 | `1.0`，范围 1–10 |
+| `voice_settings.speed` | 语速（不改音高） | `1.0`，范围 0.5–2.0 |
+| `voice_settings.volume` | 音量线性倍数（非响度归一化） | `1.0`，范围 0.01–2.0 |
+| `voice_settings.use_speaker_boost` | 相似度增强；写了 instructions 且 guidance_scale > 1 时会被忽略 | 默认随 instructions 自动判定 |
+| `output_format` | 音频编码（Query 参数，页面叫「音频格式」） | 流式 `pcm`（默认）/ `mp3` / `wav` |
+
+> 采样率固定 **24kHz 单声道**，没有 `sample_rate` 参数；只有 PCM 能逐片播放，
+> 选 mp3 / wav 时前端会退回整段播放（上游分片不保证帧边界）。
+
+音色是**账号级资源**（`voc_` 开头），页面不内置静态库：填好 Key 后点「⟳ 拉取音色」调
+`GET /v1/voices` 拉取（百炼的复刻音色与 Breeze 音色按家族分桶缓存，互不串台），也可以直接手输 voice_id。
 
 ### 音色
 

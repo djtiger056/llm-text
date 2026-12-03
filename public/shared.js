@@ -14,6 +14,20 @@
 (function (global) {
   'use strict';
 
+  /* =========================================================
+   * 页面版本守卫
+   *
+   * 浏览器「后退 / 前进」会从 bfcache 直接恢复**离开时那一刻的整页快照**
+   * （DOM 与脚本状态都原样带回，不走网络）。刚加的模型、协议选项、参数控件
+   * 会跟着"消失"，用户看到的就是「配置自己没了 / 协议选项不见了」。
+   *
+   * bfcache 恢复没有网络请求，所以任何缓存头都管不到它 —— 只能主动重载：
+   * persisted 为 true 才重载，正常加载为 false，不会形成循环。
+   * ========================================================= */
+  window.addEventListener('pageshow', function (e) {
+    if (e.persisted) window.location.reload();
+  });
+
   var CHANNEL_KEY = 'llm-channels-v1';
   var LAST_KEY = 'llm-last-channel-v1';
   /* 与「渠道监控」互通用的本机键：同步过的渠道、自动同步开关、监控 token */
@@ -369,40 +383,363 @@
       return { id: '', name: autoName({ url: url }), matched: false };
     }
 
-/* ---------- 渠道气泡 ---------- */
+/* ---------- 渠道选择器：单行入口 + 弹层（搜索 / 按服务商分组） ----------
+ *
+ * 早先是把所有渠道平铺成气泡：渠道一多就占掉小半屏，而且没有分类，
+ * 找某个模型只能横向滚着看。现在改成「一行入口 + 弹层」：
+ *   · 平时只占一行，显示当前渠道名与模型
+ *   · 点开弹出可搜索的列表，按地址 host 归到服务商分组，当前渠道所在组置顶
+ *   · 保存 / 覆盖 / 删除 / 服务器同步 / 监控同步全部收进弹层，不再挤版面
+ * 列表容器故意用 chanList（不是 chanBubbles），避开旧的横向拖拽绑定。
+ */
+    var chanQuery = '';
+    var chanCollapsed = {};
+    /* 分组维度：host=按服务商（渠道的本质属性），model=按模型家族（找模型时更快）。
+       记住上次选择，不用每次重挑。 */
+    var CHAN_MODE_KEY = 'llm-chan-group-mode-v1';
+    var chanGroupMode = 'host';
+    try { chanGroupMode = localStorage.getItem(CHAN_MODE_KEY) || 'host'; } catch (e) { /* 隐私模式 */ }
+
+    /** 从渠道地址里取 hostname（容错：用户可能不写协议头） */
+    function channelHost(c) {
+      var raw = String((c && c.url) || '').trim();
+      if (!raw) return '';
+      try {
+        return new URL(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw).hostname.toLowerCase();
+      } catch (e) { return ''; }
+    }
+
+    /** 归组：认得的服务商给中文名，认不出的直接拿 host 当组名 */
+    function channelGroupOf(c) {
+      var host = channelHost(c);
+      if (!host) return '未标注地址';
+      var rules = [
+        [/(^|\.)aliyuncs\.com$/, '阿里云百炼'],
+        [/(^|\.)openai\.com$/, 'OpenAI'],
+        [/(^|\.)anthropic\.com$/, 'Anthropic'],
+        [/(^|\.)yunwu\.ai$/, 'yunwu.ai'],
+        [/(^|\.)openrouter\.ai$/, 'OpenRouter'],
+        [/(^|\.)siliconflow\.(cn|com)$/, '硅基流动'],
+        [/(^|\.)bigmodel\.cn$/, '智谱 AI'],
+        [/(^|\.)moonshot\.cn$/, 'Moonshot'],
+        [/(^|\.)deepseek\.com$/, 'DeepSeek'],
+        [/(^|\.)volces\.com$/, '火山方舟'],
+        [/(^|\.)minimaxi?\.(com|chat)$/, 'MiniMax'],
+        [/(^|\.)baidubce\.com$/, '百度智能云'],
+        [/(^|\.)hunyuan\.tencentcloudapi\.com$/, '腾讯混元']
+      ];
+      for (var i = 0; i < rules.length; i++) {
+        if (rules[i][0].test(host)) return rules[i][1];
+      }
+      return host;
+    }
+
+    /* 模型家族的固定顺序：按「热度和直觉」排，未知的落到「其他」 */
+    var MODEL_FAMILIES = [
+      ['Claude', /claude|anthropic/i],
+      ['GPT', /(^|[^a-z])gpt-|(^|[^a-z])o[134]([^0-9]|$)|chatgpt/i],
+      ['Gemini', /gemini/i],
+      ['Qwen', /qwen|qwq|qvq|tongyi/i],
+      ['DeepSeek', /deepseek/i],
+      ['GLM', /glm|chatglm|zhipu/i],
+      ['Kimi', /kimi|moonshot/i],
+      ['Grok', /grok/i],
+      ['Llama', /llama|mixtral|mistral/i],
+      ['豆包', /doubao|seed-|ep-\d/i],
+      ['混元', /hunyuan/i],
+      ['文心', /ernie/i],
+      ['MiniMax', /minimax|abab/i]
+    ];
+
+    function modelFamilyOf(c) {
+      var m = String((c && c.model) || '');
+      if (!m) return '未标模型';
+      for (var i = 0; i < MODEL_FAMILIES.length; i++) {
+        if (MODEL_FAMILIES[i][1].test(m)) return MODEL_FAMILIES[i][0];
+      }
+      return '其他';
+    }
+
+    function modelFamilyRank(name) {
+      for (var i = 0; i < MODEL_FAMILIES.length; i++) {
+        if (MODEL_FAMILIES[i][0] === name) return i;
+      }
+      return name === '未标模型' ? 900 : (name === '其他' ? 901 : 500);
+    }
+
+    /** 最近使用的相对时间：渠道多了以后靠它一眼看出哪些是常用站 */
+    function relTimeOf(ts) {
+      if (!ts) return '';
+      var d = Date.now() - ts;
+      if (d < 0) return '';
+      if (d < 60e3) return '刚刚';
+      if (d < 3600e3) return Math.floor(d / 60e3) + ' 分钟前';
+      if (d < 86400e3) return Math.floor(d / 3600e3) + ' 小时前';
+      if (d < 7 * 86400e3) return Math.floor(d / 86400e3) + ' 天前';
+      var dt = new Date(ts);
+      return (dt.getMonth() + 1) + '-' + dt.getDate();
+    }
+
     function renderChannelBar(page) {
       var slot = $('channelBarSlot');
       if (!slot) return;
       slot.innerHTML =
-        '<div class="chan-bar">' +
-        '  <div class="chan-head">' +
-        '    <span class="sc-label" style="margin:0">渠道（点气泡复用）</span>' +
-        '    <button class="sc-btn" id="channelSave" title="把当前表单保存为一个渠道">+ 保存当前</button>' +
-        '  </div>' +
-        '  <div class="chan-bubbles" id="chanBubbles"></div>' +
-        '  <div class="chan-row chan-edit">' +
-        '    <input class="sc-input" id="channelName" placeholder="渠道名称（留空则自动取 API 地址）">' +
-        '    <button class="sc-btn" id="channelOverwrite" title="用当前表单覆盖选中的气泡" disabled>覆盖选中</button>' +
-        '  </div>' +
-        '  <p class="sc-hint" id="channelHint">点气泡即可把该渠道的配置（含思考设置）载入表单；「×」删除。测试通过后可从底部一键存为新渠道。</p>' +
-        '</div>' +
-        '<div class="mon-sync" id="srvSync">' +
-        '  <span class="mon-sync-label">服务器</span>' +
-        '  <button class="mon-btn" id="srvPull" title="从服务器拉取渠道并合并到本页（换浏览器 / 清缓存后恢复）">从服务器拉取</button>' +
-        '  <button class="mon-btn" id="srvPush" title="把本页全部渠道上传并覆盖服务器上的渠道">上传覆盖服务器</button>' +
-        '  <span class="mon-sync-state" id="srvSyncState"></span>' +
-        '</div>' +
-        '<div class="mon-sync" id="monSync">' +
-        '  <span class="mon-sync-label">渠道监控</span>' +
-        '  <button class="mon-btn" id="monPushAll" title="把本页所有渠道（地址 / Key / 模型）加到渠道监控">全部上监控</button>' +
-        '  <button class="mon-btn" id="monPull" title="从监控里挑选渠道导入本页（支持全选 / 反选）">从监控导入…</button>' +
-        '  <label class="mon-auto" title="每次保存渠道时自动同步到监控"><input type="checkbox" id="monAuto"> 保存时自动上监控</label>' +
-        '  <span class="mon-sync-state" id="monSyncState"></span>' +
+        '<div class="chx-strip">' +
+        '  <span class="chx-label">渠道</span>' +
+        '  <button type="button" class="chx-trigger" id="chanTrigger" aria-haspopup="dialog" aria-expanded="false" title="展开渠道列表（可搜索 / 分组）">' +
+        '    <span class="chx-dot"></span>' +
+        '    <span class="chx-cur" id="chanCur"><i>还没有保存的渠道</i></span>' +
+        '    <span class="chx-arrow">▾</span>' +
+        '  </button>' +
+        '  <button type="button" class="sc-btn chx-save" id="channelSave" title="把当前表单保存为一个渠道">+ 保存当前</button>' +
         '</div>';
+
+      /* 弹层必须挂在 body 上：渠道栏所在的 .glass-card 常带 backdrop-filter / transform，
+         这些属性会给 position:fixed 创建新的包含块，弹层会被压在卡片里、底部溢出被裁。 */
+      var old = $('chanSheet');
+      if (old && old.parentNode) old.parentNode.removeChild(old);
+      var holder = document.createElement('div');
+      holder.innerHTML =
+        '<div class="chx-sheet" id="chanSheet" hidden>' +
+        '  <div class="chx-mask" data-chx="close"></div>' +
+        '  <div class="chx-box" role="dialog" aria-modal="true" aria-label="选择渠道">' +
+        '    <div class="chx-head">' +
+        '      <b>选择渠道</b><span class="chx-count" id="chanCount"></span>' +
+        '      <span class="chx-sp"></span>' +
+        '      <span class="chx-modes" role="group" aria-label="分组方式">' +
+        '        <button type="button" class="chx-mode" data-chx="mode" data-mode="host">服务商</button>' +
+        '        <button type="button" class="chx-mode" data-chx="mode" data-mode="model">模型</button>' +
+        '      </span>' +
+        '      <input class="chx-search" id="chanSearch" type="search" placeholder="搜索渠道 / 模型 / 地址" autocomplete="off" spellcheck="false">' +
+        '      <button type="button" class="chx-x" data-chx="close" aria-label="关闭">×</button>' +
+        '    </div>' +
+        '    <div class="chx-list" id="chanList" role="listbox" aria-label="渠道列表"></div>' +
+        '    <div class="chx-foot">' +
+        '      <div class="chx-name-row">' +
+        '        <input class="sc-input" id="channelName" placeholder="渠道名称（留空则自动取 API 地址）">' +
+        '        <button class="sc-btn" id="channelOverwrite" title="用当前表单覆盖同名的渠道" disabled>覆盖选中</button>' +
+        '      </div>' +
+        '      <p class="sc-hint" id="channelHint">点一行即载入该渠道（含思考设置）；行尾「×」删除。↑↓ 选择 · Enter 载入 · Esc 关闭。</p>' +
+        '      <div class="mon-sync" id="srvSync">' +
+        '        <span class="mon-sync-label">服务器</span>' +
+        '        <button class="mon-btn" id="srvPull" title="从服务器拉取渠道并合并到本页（换浏览器 / 清缓存后恢复）">从服务器拉取</button>' +
+        '        <button class="mon-btn" id="srvPush" title="把本页全部渠道上传并覆盖服务器上的渠道">上传覆盖服务器</button>' +
+        '        <span class="mon-sync-state" id="srvSyncState"></span>' +
+        '      </div>' +
+        '      <div class="mon-sync" id="monSync">' +
+        '        <span class="mon-sync-label">渠道监控</span>' +
+        '        <button class="mon-btn" id="monPushAll" title="把本页所有渠道（地址 / Key / 模型）加到渠道监控">全部上监控</button>' +
+        '        <button class="mon-btn" id="monPull" title="从监控里挑选渠道导入本页（支持全选 / 反选）">从监控导入…</button>' +
+        '        <label class="mon-auto" title="每次保存渠道时自动同步到监控"><input type="checkbox" id="monAuto"> 保存时自动上监控</label>' +
+        '        <span class="mon-sync-state" id="monSyncState"></span>' +
+        '      </div>' +
+        '    </div>' +
+        '  </div>' +
+        '</div>';
+      var sheetEl = holder.querySelector('#chanSheet');
+      if (sheetEl) document.body.appendChild(sheetEl);
+
       injectMonitorStyle();
-      setupChannelStrip();
+      injectChannelSheetStyle();
+      bindChannelSheet(page);
       setupServerSync();
       setupMonitorSync(page);
+    }
+
+    /* ---------- 渠道弹层样式（注入一次，四个页面共用） ---------- */
+    var chanStyleDone = false;
+    function injectChannelSheetStyle() {
+      if (chanStyleDone || $('chanSheetStyle')) return;
+      chanStyleDone = true;
+      var style = document.createElement('style');
+      style.id = 'chanSheetStyle';
+      style.textContent = [
+        /* 单行入口 */
+        '.chx-strip{display:flex;align-items:center;gap:8px;min-width:0;padding:2px 0 7px;}',
+        '.chx-label{font-size:.7rem;color:var(--text-muted,#94a3b8);letter-spacing:.04em;flex-shrink:0;}',
+        '.chx-trigger{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:8px;padding:7px 11px;border-radius:10px;border:1px solid var(--glass-border,rgba(255,255,255,.1));background:rgba(255,255,255,.04);color:var(--text-primary,#f1f5f9);font:inherit;font-size:.8rem;cursor:pointer;text-align:left;transition:border-color .16s,background .16s;}',
+        '.chx-trigger:hover{border-color:var(--accent,#32c5d2);background:rgba(50,197,210,.1);}',
+        '.chx-trigger:focus-visible{outline:2px solid var(--accent,#32c5d2);outline-offset:1px;}',
+        '.chx-dot{width:7px;height:7px;border-radius:50%;background:var(--text-muted,#94a3b8);flex-shrink:0;}',
+        '.chx-trigger.has-cur .chx-dot{background:var(--success,#34d399);box-shadow:0 0 8px rgba(52,211,153,.55);}',
+        '.chx-cur{flex:1 1 auto;min-width:0;display:flex;align-items:baseline;gap:8px;overflow:hidden;}',
+        '.chx-cur b{font-weight:600;color:var(--text-primary,#f1f5f9);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.chx-cur span{color:var(--text-muted,#94a3b8);font-size:.72rem;font-family:var(--font-mono,Consolas,monospace);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.chx-cur i{color:var(--text-muted,#94a3b8);font-style:normal;}',
+        '.chx-arrow{color:var(--text-muted,#94a3b8);font-size:.7rem;flex-shrink:0;}',
+        '.chx-save{flex-shrink:0;}',
+        /* 弹层 */
+        '.chx-sheet{position:fixed;inset:0;z-index:300;display:flex;align-items:flex-start;justify-content:center;padding:8vh 16px 16px;}',
+        '.chx-sheet[hidden]{display:none;}',
+        '.chx-mask{position:absolute;inset:0;background:rgba(3,7,10,.66);}',
+        '.chx-box{position:relative;width:min(800px,100%);max-height:calc(100vh - 8vh - 16px);display:flex;flex-direction:column;border-radius:14px;border:1px solid var(--line2,var(--glass-border,rgba(255,255,255,.14)));background:var(--bg-secondary,#111820);box-shadow:0 24px 70px rgba(0,0,0,.55);overflow:hidden;}',
+        '.chx-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid var(--glass-border,rgba(255,255,255,.1));flex-shrink:0;}',
+        '.chx-head b{font-size:.86rem;color:var(--text-primary,#f1f5f9);}',
+        '.chx-count{font-size:.7rem;color:var(--text-muted,#94a3b8);font-family:var(--font-mono,Consolas,monospace);}',
+        '.chx-sp{flex:1;}',
+        /* 分组维度切换 */
+        '.chx-modes{display:inline-flex;padding:2px;gap:2px;border-radius:8px;border:1px solid var(--glass-border,rgba(255,255,255,.1));background:rgba(255,255,255,.03);flex-shrink:0;}',
+        '.chx-mode{padding:3px 9px;border:0;border-radius:6px;background:transparent;color:var(--text-muted,#94a3b8);font:inherit;font-size:.72rem;cursor:pointer;white-space:nowrap;}',
+        '.chx-mode:hover{color:var(--text-secondary,#cbd5e1);}',
+        '.chx-mode.is-on{background:rgba(50,197,210,.16);color:var(--accent-light,var(--accent,#78e2e9));font-weight:600;}',
+        /* 按服务商分组时，行内的服务商列与组名重复，直接收掉 */
+        '.chx-sheet[data-mode="host"] .chx-url{display:none;}',
+        '.chx-sheet[data-mode="model"] .chx-when{display:none;}',
+        '.chx-search{width:250px;max-width:46vw;padding:6px 10px;border-radius:8px;border:1px solid var(--glass-border,rgba(255,255,255,.1));background:rgba(255,255,255,.04);color:var(--text-primary,#f1f5f9);font:inherit;font-size:.76rem;outline:none;}',
+        '.chx-search:focus{border-color:var(--accent,#32c5d2);}',
+        '.chx-x{width:26px;height:26px;border:0;border-radius:7px;background:transparent;color:var(--text-muted,#94a3b8);font-size:1.1rem;cursor:pointer;line-height:1;flex-shrink:0;}',
+        '.chx-x:hover{background:rgba(255,255,255,.08);color:var(--text-primary,#f1f5f9);}',
+        /* 列表 */
+        '.chx-list{flex:1 1 auto;min-height:120px;overflow-y:auto;padding:6px 8px 10px;}',
+        '.chx-group{margin-top:2px;}',
+        '.chx-group-head{display:flex;align-items:center;gap:6px;width:100%;padding:7px 8px 4px;border:0;background:transparent;color:var(--text-muted,#94a3b8);font:inherit;font-size:.7rem;font-weight:600;letter-spacing:.05em;cursor:pointer;text-align:left;border-radius:7px;}',
+        '.chx-group-head:hover{color:var(--text-secondary,#cbd5e1);background:rgba(255,255,255,.03);}',
+        '.chx-caret{display:inline-block;font-size:.6rem;transition:transform .15s;}',
+        '.chx-group.is-collapsed .chx-caret{transform:rotate(-90deg);}',
+        '.chx-group.is-collapsed .chx-rows{display:none;}',
+        '.chx-group-n{min-width:15px;padding:0 5px;border-radius:5px;background:rgba(255,255,255,.06);font-family:var(--font-mono,Consolas,monospace);font-size:.64rem;font-weight:400;line-height:15px;text-align:center;opacity:.85;}',
+        '.chx-row{display:flex;align-items:center;gap:6px;border-radius:9px;padding:1px 2px;}',
+        '.chx-row:hover{background:rgba(255,255,255,.04);}',
+        '.chx-row.is-active{background:rgba(50,197,210,.1);box-shadow:inset 0 0 0 1px rgba(50,197,210,.35);}',
+        '.chx-row.is-focus{outline:2px solid var(--accent,#32c5d2);outline-offset:-2px;}',
+        '.chx-pick{flex:1 1 auto;min-width:0;display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr) minmax(0,1.05fr);align-items:center;gap:10px;padding:7px 9px;border:0;background:transparent;color:var(--text-secondary,#cbd5e1);font:inherit;font-size:.78rem;text-align:left;cursor:pointer;}',
+        '.chx-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-primary,#f1f5f9);}',
+        '.chx-row.is-active .chx-name{color:var(--accent-light,var(--accent,#78e2e9));font-weight:600;}',
+        '.chx-model{font-family:var(--font-mono,Consolas,monospace);font-size:.72rem;color:var(--text-secondary,#cbd5e1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.chx-url{font-family:var(--font-mono,Consolas,monospace);font-size:.68rem;color:var(--text-muted,#94a3b8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right;}',
+        '.chx-when{font-family:var(--font-mono,Consolas,monospace);font-size:.68rem;color:var(--text-muted,#94a3b8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right;}',
+        '.chx-flag{width:7px;height:7px;border-radius:50%;background:rgba(148,163,184,.3);flex-shrink:0;}',
+        '.chx-flag.is-on{background:#34d399;box-shadow:0 0 6px rgba(52,211,153,.6);}',
+        '.chx-act{width:24px;height:24px;border:0;border-radius:6px;background:transparent;color:var(--text-muted,#94a3b8);font-size:.95rem;cursor:pointer;line-height:1;opacity:0;flex-shrink:0;}',
+        '.chx-row:hover .chx-act,.chx-row.is-focus .chx-act{opacity:1;}',
+        '.chx-act:hover{background:rgba(248,113,113,.16);color:var(--danger,#f87171);}',
+        '.chx-empty{padding:36px 16px;text-align:center;color:var(--text-muted,#94a3b8);font-size:.8rem;line-height:1.75;}',
+        '.chx-empty span{font-size:.72rem;opacity:.75;}',
+        /* 弹层底部：命名 / 同步 */
+        '.chx-foot{padding:10px 14px 12px;border-top:1px solid var(--glass-border,rgba(255,255,255,.1));display:flex;flex-direction:column;gap:7px;background:rgba(255,255,255,.015);flex-shrink:0;}',
+        '.chx-name-row{display:flex;gap:8px;align-items:center;}',
+        '.chx-name-row .sc-input{flex:1 1 auto;min-width:0;}',
+        '.chx-foot .sc-hint{margin:0;font-size:.7rem;}',
+        '.chx-foot .mon-sync{margin-top:0;}',
+        /* 窄屏：整屏抽屉 */
+        '@media (max-width:640px){',
+        '.chx-sheet{padding:0;}',
+        '.chx-box{width:100%;height:100%;max-height:100vh;border-radius:0;border:0;}',
+        /* 窄屏列数不够：第三列（域名 / 时间）直接收掉，避免挤成换行 */
+        '.chx-sheet[data-mode] .chx-pick{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);}',
+        '.chx-sheet[data-mode] .chx-url,.chx-sheet[data-mode] .chx-when{display:none;}',
+        '.chx-search{width:120px;}',
+        '.chx-head b{display:none;}',
+        /* 同步按钮不许压缩，宁可换行 */
+        '.chx-foot .mon-btn{flex-shrink:0;}',
+        /* 触摸目标别太小，长提示在窄屏收掉 */
+        '.chx-sheet[data-mode] .chx-pick{padding:9px;}',
+        '.chx-foot .sc-hint{display:none;}',
+        '.chx-strip .chx-label{display:none;}',
+        '}'
+      ].join('');
+      document.head.appendChild(style);
+    }
+
+    /* ---------- 弹层交互 ---------- */
+    function bindChannelSheet(page) {
+      var sheet = $('chanSheet');
+      var trigger = $('chanTrigger');
+      if (!sheet || !trigger || sheet.dataset.bound === '1') return;
+      sheet.dataset.bound = '1';
+
+      function openSheet() {
+        // 当前渠道所在组始终展开：一打开就该看见自己在用哪个，不能藏在折叠里
+        var cur = findChannel(getLastId());
+        if (cur) {
+          var curGroup = chanGroupMode === 'model' ? modelFamilyOf(cur) : channelGroupOf(cur);
+          delete chanCollapsed[curGroup];
+        }
+        sheet.hidden = false;
+        trigger.setAttribute('aria-expanded', 'true');
+        renderChannelBubbles();
+        var s = $('chanSearch');
+        if (s) {
+          s.value = chanQuery;
+          try { s.focus(); s.select(); } catch (e) { /* 忽略 */ }
+        }
+      }
+      function closeSheet() {
+        sheet.hidden = true;
+        trigger.setAttribute('aria-expanded', 'false');
+        // 关掉就复位搜索：下次打开看到的应是完整列表，而不是上次的过滤结果
+        chanQuery = '';
+        var s = $('chanSearch');
+        if (s) s.value = '';
+      }
+      // 供外部（保存后刷新、程序化打开）调用
+      sheet.__close = closeSheet;
+
+      trigger.addEventListener('click', function () { if (sheet.hidden) openSheet(); else closeSheet(); });
+
+      sheet.addEventListener('click', function (e) {
+        var actEl = e.target && e.target.closest ? e.target.closest('[data-chx]') : null;
+        if (actEl) {
+          var act = actEl.getAttribute('data-chx');
+          if (act === 'close') { closeSheet(); return; }
+          if (act === 'pick') {
+            applyChannel(actEl.getAttribute('data-id'), currentPage);
+            closeSheet();
+            return;
+          }
+          if (act === 'del') { deleteChannel(actEl.getAttribute('data-id')); return; }
+          if (act === 'group') {
+            var g = actEl.getAttribute('data-group');
+            chanCollapsed[g] = !chanCollapsed[g];
+            renderChannelBubbles();
+            return;
+          }
+          if (act === 'mode') {
+            var mode = actEl.getAttribute('data-mode');
+            if (mode && mode !== chanGroupMode) {
+              chanGroupMode = mode;
+              try { localStorage.setItem(CHAN_MODE_KEY, mode); } catch (e2) { /* 忽略 */ }
+              chanCollapsed = {};
+              renderChannelBubbles();
+            }
+            return;
+          }
+          return;
+        }
+        // 点行内空白处也算选中
+        var row = e.target && e.target.closest ? e.target.closest('.chx-row') : null;
+        if (row && row.getAttribute('data-id')) {
+          applyChannel(row.getAttribute('data-id'), currentPage);
+          closeSheet();
+        }
+      });
+
+      var search = $('chanSearch');
+      if (search) {
+        search.addEventListener('input', function () { chanQuery = search.value; renderChannelBubbles(); });
+      }
+
+      // 键盘：↑↓ 在行间移动，Enter 载入，Esc 关闭
+      sheet.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { e.stopPropagation(); closeSheet(); trigger.focus(); return; }
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+        var rows = [].slice.call(sheet.querySelectorAll('.chx-row'));
+        if (!rows.length) return;
+        var idx = rows.findIndex(function (r) { return r.classList.contains('is-focus'); });
+        if (e.key === 'Enter') {
+          var pick = idx >= 0 ? rows[idx] : rows[0];
+          var pid = pick && pick.getAttribute('data-id');
+          if (pid) { e.preventDefault(); applyChannel(pid, currentPage); closeSheet(); }
+          return;
+        }
+        e.preventDefault();
+        idx = e.key === 'ArrowDown'
+          ? (idx < 0 ? 0 : Math.min(idx + 1, rows.length - 1))
+          : (idx < 0 ? rows.length - 1 : Math.max(idx - 1, 0));
+        rows.forEach(function (r) { r.classList.remove('is-focus'); });
+        rows[idx].classList.add('is-focus');
+        rows[idx].scrollIntoView({ block: 'nearest' });
+      });
     }
 
     /* ---------- 与渠道监控互通 ---------- */
@@ -1189,207 +1526,130 @@
       renderMonitorState();
     }
 
-    /* ---------- 渠道条：按住拖动 / 滚轮横向滚动 ---------- */
-    var stripBound = null;   // 已绑定事件的渠道条 DOM
-    var stripRefresh = null; // 渲染后重新计算是否可滚
-
-    function setupChannelStrip() {
-      var box = $('chanBubbles');
-      if (!box || stripBound === box) return;
-      stripBound = box;
-
-      var drag = null;
-      var suppressClick = false;
-
-      function maxScrollX() { return Math.max(0, box.scrollWidth - box.clientWidth); }
-      function maxScrollY() { return Math.max(0, box.scrollHeight - box.clientHeight); }
-      function canScroll() { return maxScrollX() > 2 || maxScrollY() > 2; }
-
-      function updateStrip() {
-        var on = maxScrollX() > 2 || maxScrollY() > 2;
-        box.classList.toggle('is-scrollable', on);
-        box.classList.toggle('is-dragging', !!(drag && drag.moved));
-      }
-
-      stripRefresh = function () {
-        // 气泡刚插入时尺寸还没稳定，下一帧再量
-        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(updateStrip);
-        else updateStrip();
-      };
-
-      box.addEventListener('scroll', updateStrip, { passive: true });
-
-      if (typeof ResizeObserver === 'function') {
-        new ResizeObserver(updateStrip).observe(box);
-      } else {
-        window.addEventListener('resize', updateStrip);
-      }
-
-      // 横向布局时：上下滚轮 -> 横向滚动；纵向布局交给系统原生滚动
-      box.addEventListener('wheel', function (e) {
-        var maxX = maxScrollX();
-        if (e.ctrlKey || maxX <= 2) return; // Ctrl+滚轮留给缩放
-        var delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        if (!delta) return;
-        if ((delta < 0 && box.scrollLeft <= 0) || (delta > 0 && box.scrollLeft >= maxX - 1)) return;
-        e.preventDefault();
-        box.scrollLeft = Math.max(0, Math.min(maxX, box.scrollLeft + delta));
-        updateStrip();
-      }, { passive: false });
-
-      // 鼠标 / 触控笔按住拖动；触摸保留系统惯性滚动
-      box.addEventListener('pointerdown', function (e) {
-        if (!canScroll()) return;
-        if (e.pointerType !== 'mouse' && e.pointerType !== 'pen') return;
-        if (e.pointerType === 'mouse' && e.button !== 0) return;
-        drag = {
-          id: e.pointerId,
-          startX: e.clientX,
-          startY: e.clientY,
-          startLeft: box.scrollLeft,
-          startTop: box.scrollTop,
-          moved: false
-        };
-      });
-
-      window.addEventListener('pointermove', function (e) {
-        if (!drag || e.pointerId !== drag.id) return;
-        // 鼠标/笔已经松开（可能在窗口外松手，没收到 pointerup）：结束拖动
-        if (e.pointerType !== 'touch' && !e.buttons) { endDrag(e); return; }
-        var dx = e.clientX - drag.startX;
-        var dy = e.clientY - drag.startY;
-        if (!drag.moved && Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
-        if (!drag.moved) {
-          drag.moved = true;
-          try { box.setPointerCapture(drag.id); } catch (err) { /* 忽略 */ }
-        }
-        e.preventDefault();
-        box.scrollLeft = drag.startLeft - dx;
-        box.scrollTop = drag.startTop - dy;
-        updateStrip();
-      });
-
-      function endDrag(e) {
-        var active = drag;
-        if (!active || (e && e.pointerId !== active.id)) return;
-        drag = null;
-        if (active.moved) {
-          suppressClick = true;
-          setTimeout(function () { suppressClick = false; }, 0);
-        }
-        try { box.releasePointerCapture(active.id); } catch (err) { /* 忽略 */ }
-        updateStrip();
-      }
-
-      window.addEventListener('pointerup', endDrag);
-      window.addEventListener('pointercancel', endDrag);
-      window.addEventListener('blur', function () { if (drag) endDrag(null); });
-      box.addEventListener('lostpointercapture', endDrag);
-
-      // 拖动结束后紧跟的 click 吞掉，避免误触载入渠道
-      box.addEventListener('click', function (e) {
-        if (!suppressClick) return;
-        suppressClick = false;
-        e.preventDefault();
-        e.stopPropagation();
-      }, true);
-
-      box.addEventListener('dragstart', function (e) { e.preventDefault(); });
-
-      stripRefresh();
-    }
-
     /** 当前页面标识（index / chat），供气泡点击回调使用 */
     var currentPage = null;
 
-    /** 渲染渠道气泡列表 */
+    /** 渲染渠道列表（弹层内）：搜索过滤 → 按服务商分组 → 组内最近更新优先 */
     function renderChannelBubbles() {
-      var box = $('chanBubbles');
+      var box = $('chanList') || $('chanBubbles');
       if (!box) return;
+
       var list = readChannels();
-      // 重绘前记住滚动位置：点击渠道会触发重绘，否则条会突然跳回最左边
-      var keepLeft = box.scrollLeft;
-      var keepTop = box.scrollTop;
-      // 清空旧气泡：优先用 replaceChildren（真实浏览器），回退 innerHTML。
-      // 注意：不能写 `box.children = []` —— children 是只读访问器，
-      // 严格模式下赋值会抛 TypeError，直接中断整个 init()。
-      if (typeof box.replaceChildren === 'function') box.replaceChildren();
-      else box.innerHTML = '';
+      var activeId = getLastId();
+      var active = null;
+      for (var i = 0; i < list.length; i++) { if (list[i].id === activeId) { active = list[i]; break; } }
+
+      // 单行入口回显当前渠道
+      var curEl = $('chanCur');
+      var trigger = $('chanTrigger');
+      if (curEl) {
+        curEl.innerHTML = active
+          ? '<b>' + escHtml(active.name) + '</b><span>' + escHtml(active.model || '') + '</span>'
+          : '<i>还没有保存的渠道</i>';
+      }
+      if (trigger) trigger.classList.toggle('has-cur', !!active);
+      var cntEl = $('chanCount');
+      if (cntEl) cntEl.textContent = list.length ? list.length + ' 个' : '';
+
+      // 同步分组维度的 UI 状态（CSS 靠 data-mode 决定列数）
+      var sheetEl = $('chanSheet');
+      if (sheetEl) {
+        sheetEl.dataset.mode = chanGroupMode;
+        var modeBtns = sheetEl.querySelectorAll('.chx-mode');
+        for (var mi = 0; mi < modeBtns.length; mi++) {
+          modeBtns[mi].classList.toggle('is-on', modeBtns[mi].getAttribute('data-mode') === chanGroupMode);
+        }
+      }
 
       if (!list.length) {
-        var empty = document.createElement('span');
-        empty.className = 'chan-empty';
-        empty.textContent = '还没有保存的渠道 —— 填好配置后点「+ 保存当前」';
-        box.appendChild(empty);
-        box.scrollLeft = 0;
-        box.scrollTop = 0;
-        if (stripRefresh) stripRefresh();
+        box.innerHTML = '<div class="chx-empty">还没有保存的渠道<br><span>填好配置后点「+ 保存当前」，之后这里可以一键切换</span></div>';
         return;
       }
 
-      var activeId = getLastId();
-      var syncedMap = monitorSyncedMap();
-      list.forEach(function (c) {
-        var bubble = document.createElement('button');
-        bubble.className = 'chan-bubble' + (c.id === activeId ? ' active' : '');
-        if (syncedMap[c.id]) bubble.classList.add('is-synced');
-        bubble.title = c.url + '\n模型：' + (c.model || '-') +
-          '\n思考：' + ((c.thinking && c.thinking.enabled) ? '开' : '关') +
-          (syncedMap[c.id] ? '\n已同步到渠道监控' : '\n未同步到渠道监控');
-        bubble.setAttribute('data-id', c.id);
+      // 搜索：名称 / 模型 / 地址 任一命中
+      var kw = String(chanQuery || '').trim().toLowerCase();
+      var filtered = !kw ? list : list.filter(function (c) {
+        return (String(c.name || '') + ' ' + String(c.model || '') + ' ' + String(c.url || ''))
+          .toLowerCase().indexOf(kw) >= 0;
+      });
+      if (!filtered.length) {
+        box.innerHTML = '<div class="chx-empty">没有匹配「' + escHtml(String(chanQuery).trim()) + '」的渠道<br><span>换个关键词，或清空搜索框</span></div>';
+        return;
+      }
 
-        var label = document.createElement('span');
-        label.className = 'chan-name';
-        label.textContent = c.name; // textContent 天然防注入
-        bubble.appendChild(label);
-
-        var tag = document.createElement('span');
-        tag.className = 'chan-model';
-        tag.textContent = c.model || '';
-        bubble.appendChild(tag);
-
-        // 删除角标（阻止冒泡，避免点删除时误触载入）
-        var del = document.createElement('span');
-        del.className = 'chan-del';
-        del.textContent = '×';
-        del.title = '删除该渠道';
-        del.addEventListener('click', function (e) {
-          e.stopPropagation();
-          deleteChannel(c.id);
+      // 分组
+      var grouper = chanGroupMode === 'model' ? modelFamilyOf : channelGroupOf;
+      var order = [];
+      var groups = {};
+      filtered.forEach(function (c) {
+        var g = grouper(c);
+        if (!groups[g]) { groups[g] = []; order.push(g); }
+        groups[g].push(c);
+      });
+      // 组内：最近用过的在前，其次最近更新（updatedAt 缺失时退回 createdAt）
+      order.forEach(function (g) {
+        groups[g].sort(function (a, b) {
+          return ((b.lastUsedAt || 0) - (a.lastUsedAt || 0)) ||
+            ((b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
         });
-        bubble.appendChild(del);
-
-        bubble.addEventListener('click', function () {
-          applyChannel(c.id, currentPage);
-        });
-
-        box.appendChild(bubble);
+      });
+      // 排序：搜索时按命中数；否则当前渠道所在组置顶，其余按维度规则
+      order.sort(function (a, b) {
+        if (!kw) {
+          var aCur = groups[a].some(function (c) { return c.id === activeId; });
+          var bCur = groups[b].some(function (c) { return c.id === activeId; });
+          if (aCur !== bCur) return aCur ? -1 : 1;
+        }
+        if (kw) return groups[b].length - groups[a].length;
+        if (chanGroupMode === 'model') {
+          var ra = modelFamilyRank(a);
+          var rb = modelFamilyRank(b);
+          if (ra !== rb) return ra - rb;
+        }
+        return a.localeCompare(b, 'zh');
       });
 
-      box.scrollLeft = keepLeft;
-      box.scrollTop = keepTop;
-      if (stripRefresh) stripRefresh();
+      var html = '';
+      var syncedMap = monitorSyncedMap();   // 提到循环外：否则每行都读一次 localStorage
+      order.forEach(function (g) {
+        var rows = groups[g];
+        // 搜索时强制展开（否则命中的行被折叠藏起来）；平时按用户点击记忆
+        var collapsed = !kw && chanCollapsed[g] === true;
+        html += '<div class="chx-group' + (collapsed ? ' is-collapsed' : '') + '">';
+        html += '<button type="button" class="chx-group-head" data-chx="group" data-group="' + escHtml(g) + '">' +
+          '<span class="chx-caret">▾</span>' + escHtml(g) +
+          '<span class="chx-group-n">' + rows.length + '</span></button>';
+        html += '<div class="chx-rows">';
+        rows.forEach(function (c) {
+          var isCur = c.id === activeId;
+          var synced = !!syncedMap[c.id];
+          var title = c.url + '\n模型：' + (c.model || '-') +
+            '\n思考：' + ((c.thinking && c.thinking.enabled) ? '开' : '关') +
+            (synced ? '\n已同步到渠道监控' : '\n未同步到渠道监控');
+          html += '<div class="chx-row' + (isCur ? ' is-active' : '') + '" data-id="' + escHtml(c.id) + '" role="option" aria-selected="' + (isCur ? 'true' : 'false') + '">' +
+            '<button type="button" class="chx-pick" data-chx="pick" data-id="' + escHtml(c.id) + '" title="' + escHtml(title) + '">' +
+              '<span class="chx-name">' + escHtml(c.name) + '</span>' +
+              '<span class="chx-model">' + escHtml(c.model || '') + '</span>' +
+              '<span class="chx-url">' + escHtml(channelHost(c) || c.url) + '</span>' +
+              '<span class="chx-when" title="最近一次使用 / 更新的时间">' + escHtml(relTimeOf(c.lastUsedAt || c.updatedAt || c.createdAt)) + '</span>' +
+            '</button>' +
+            '<span class="chx-flag' + (synced ? ' is-on' : '') + '" title="' + (synced ? '已同步到渠道监控' : '未同步到渠道监控') + '"></span>' +
+            '<button type="button" class="chx-act" data-chx="del" data-id="' + escHtml(c.id) + '" title="删除该渠道">×</button>' +
+          '</div>';
+        });
+        html += '</div></div>';
+      });
+      box.innerHTML = html;
     }
 
-    /** 把当前选中气泡带回可视区（保存/程序化切换后用） */
+    /** 把当前渠道滚到可视区（保存 / 程序化切换后用；弹层未展开时无副作用） */
     function revealActiveChannel() {
-      var box = $('chanBubbles');
+      var box = $('chanList') || $('chanBubbles');
       if (!box) return;
-      var active = box.querySelector('.chan-bubble.active');
+      var active = box.querySelector('.chx-row.is-active, .chan-bubble.active');
       if (!active) return;
-      var ar = active.getBoundingClientRect();
-      var br = box.getBoundingClientRect();
-      var padX = 12;
-      var padY = 2;
-      var dx = 0;
-      var dy = 0;
-      if (ar.left < br.left + padX) dx = ar.left - (br.left + padX);
-      else if (ar.right > br.right - padX) dx = ar.right - (br.right - padX);
-      if (ar.top < br.top + padY) dy = ar.top - (br.top + padY);
-      else if (ar.bottom > br.bottom - padY) dy = ar.bottom - (br.bottom - padY);
-      box.scrollLeft += dx;
-      box.scrollTop += dy;
-      if (stripRefresh) stripRefresh();
+      if (box.offsetParent === null) return;   // 弹层关着，不用滚
+      try { active.scrollIntoView({ block: 'nearest' }); } catch (e) { /* 老浏览器忽略 */ }
     }
 
     function findChannel(id) {
@@ -1417,6 +1677,19 @@
         toast('渠道不存在或已删除', 'err');
         return null;
       }
+      /* 记一次「最近使用」：列表按它排序，常用渠道会自然冒到组首，
+         渠道多了以后不用每次翻。写失败不影响载入。 */
+      try {
+        var list = readChannels();
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].id === id) {
+            list[i].lastUsedAt = Date.now();
+            c = list[i];
+            break;
+          }
+        }
+        writeChannels(list);
+      } catch (e) { /* 忽略 */ }
       applyConfig(page, c);
       setLastId(id);
       renderChannelBubbles();
@@ -1624,12 +1897,345 @@
   }
 
   /* ---------- 初始化 ---------- */
+  /* =========================================================
+   * 模型列表拉取
+   *
+   * 填好地址与 Key 后，点模型输入框右侧的 ⟳ 就能拉上游 /models 并挑一个，
+   * 不用再手打模型名（中转站的模型名常常记不住、也容易拼错）。
+   *
+   *   · 端点推导放在服务端（与真实请求共用 normalizeEndpoint），
+   *     只填域名 / 填 /v1 / 填完整 chat 端点都能命中
+   *   · 结果按 origin 缓存：再打开先秒出缓存，同时后台刷新
+   *   · 默认只列「像对话模型」的，embedding / TTS / 绘图等勾选后才显示
+   * ========================================================= */
+  var MODEL_CACHE_KEY = 'llm-models-cache-v1';
+  /* 明显的非对话模型：默认不显示，但可勾选放出（gpt-4o-audio 这类仍算对话，不排除） */
+  var NON_CHAT_RE = /(embedding|embed-|rerank|bge-|gte-|moderation|whisper|tts|transcribe|speech-|dall-e|gpt-image|stable-diffusion|sdxl|flux-|midjourney|veo-|sora|kling|runway|ocr-|-ocr)/i;
+
+  var mdlState = { models: [], endpoint: '', error: '', loading: false, query: '', chatOnly: true, fromCache: false, origin: '', at: 0 };
+
+  function modelOrigin(rawUrl) {
+    var raw = String(rawUrl || '').trim();
+    if (!raw) return '';
+    try { return new URL(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw).origin; } catch (e) { return ''; }
+  }
+
+  function readModelCache(origin) {
+    if (!origin) return null;
+    var all = readJson(MODEL_CACHE_KEY, null);
+    var hit = all && all[origin];
+    return (hit && Array.isArray(hit.models) && hit.models.length) ? hit : null;
+  }
+
+  function writeModelCache(origin, endpoint, models) {
+    if (!origin || !models || !models.length) return;
+    var all = readJson(MODEL_CACHE_KEY, null) || {};
+    all[origin] = { at: Date.now(), endpoint: endpoint || '', models: models };
+    // 只留最近 30 个来源，避免 localStorage 越攒越大
+    var keys = Object.keys(all);
+    if (keys.length > 30) {
+      keys.sort(function (a, b) { return (all[b].at || 0) - (all[a].at || 0); })
+        .slice(30).forEach(function (k) { delete all[k]; });
+    }
+    writeJson(MODEL_CACHE_KEY, all);
+  }
+
+  function injectModelPickerStyle() {
+    if ($('mdlStyle')) return;
+    var style = document.createElement('style');
+    style.id = 'mdlStyle';
+    style.textContent = [
+      /* 输入框右侧的拉取按钮 */
+      '.mdl-wrap{position:relative;display:block;min-width:0;}',
+      '.mdl-wrap > input{width:100%;box-sizing:border-box;padding-right:34px;}',
+      '.mdl-fetch{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:23px;height:23px;padding:0;display:flex;align-items:center;justify-content:center;border:1px solid var(--glass-border,rgba(255,255,255,.12));border-radius:7px;background:rgba(255,255,255,.05);color:var(--text-muted,#94a3b8);font-size:.78rem;line-height:1;cursor:pointer;transition:color .16s,border-color .16s,background .16s;}',
+      '.mdl-fetch:hover{border-color:var(--accent,#32c5d2);color:var(--accent-light,var(--accent,#78e2e9));background:rgba(50,197,210,.14);}',
+      '.mdl-fetch:focus-visible{outline:2px solid var(--accent,#32c5d2);outline-offset:1px;}',
+      '.mdl-fetch.is-busy{pointer-events:none;opacity:.65;}',
+      '.mdl-fetch.is-busy svg{animation:mdlSpin .8s linear infinite;}',
+      '@keyframes mdlSpin{to{transform:rotate(360deg)}}',
+      /* 弹层 */
+      '.mdl-sheet{position:fixed;inset:0;z-index:310;display:flex;align-items:flex-start;justify-content:center;padding:9vh 16px 16px;}',
+      '.mdl-sheet[hidden]{display:none;}',
+      '.mdl-mask{position:absolute;inset:0;background:rgba(3,7,10,.66);}',
+      '.mdl-box{position:relative;width:min(640px,100%);max-height:calc(100vh - 9vh - 16px);display:flex;flex-direction:column;border-radius:14px;border:1px solid var(--line2,var(--glass-border,rgba(255,255,255,.14)));background:var(--bg-secondary,#111820);box-shadow:0 24px 70px rgba(0,0,0,.55);overflow:hidden;}',
+      '.mdl-head{display:flex;align-items:center;gap:9px;padding:12px 14px;border-bottom:1px solid var(--glass-border,rgba(255,255,255,.1));flex-shrink:0;}',
+      '.mdl-head b{font-size:.86rem;color:var(--text-primary,#f1f5f9);white-space:nowrap;}',
+      '.mdl-ep{font-family:var(--font-mono,Consolas,monospace);font-size:.66rem;color:var(--text-muted,#94a3b8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:34%;}',
+      '.mdl-sp{flex:1;}',
+      '.mdl-search{width:190px;max-width:40vw;padding:6px 10px;border-radius:8px;border:1px solid var(--glass-border,rgba(255,255,255,.1));background:rgba(255,255,255,.04);color:var(--text-primary,#f1f5f9);font:inherit;font-size:.76rem;outline:none;}',
+      '.mdl-search:focus{border-color:var(--accent,#32c5d2);}',
+      '.mdl-icon{width:26px;height:26px;flex-shrink:0;border:0;border-radius:7px;background:transparent;color:var(--text-muted,#94a3b8);font-size:.95rem;line-height:1;cursor:pointer;}',
+      '.mdl-icon:hover{background:rgba(255,255,255,.08);color:var(--text-primary,#f1f5f9);}',
+      '.mdl-list{flex:1 1 auto;min-height:140px;overflow-y:auto;padding:6px;}',
+      '.mdl-row{display:block;width:100%;padding:7px 10px;border:0;border-radius:7px;background:transparent;color:var(--text-secondary,#cbd5e1);font:inherit;font-size:.78rem;font-family:var(--font-mono,Consolas,monospace);text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.mdl-row:hover{background:rgba(255,255,255,.05);color:var(--text-primary,#f1f5f9);}',
+      '.mdl-row.is-cur{background:rgba(50,197,210,.12);box-shadow:inset 0 0 0 1px rgba(50,197,210,.35);color:var(--accent-light,var(--accent,#78e2e9));}',
+      '.mdl-row.is-focus{outline:2px solid var(--accent,#32c5d2);outline-offset:-2px;}',
+      '.mdl-err{margin:2px 4px 8px;padding:8px 10px;border-radius:8px;border:1px solid rgba(248,113,113,.35);background:rgba(248,113,113,.1);color:#fca5a5;font-size:.72rem;line-height:1.6;word-break:break-word;}',
+      '.mdl-msg{padding:34px 18px;text-align:center;color:var(--text-muted,#94a3b8);font-size:.8rem;line-height:1.8;}',
+      '.mdl-msg b{display:block;color:var(--text-secondary,#cbd5e1);font-weight:600;margin-bottom:4px;}',
+      '.mdl-msg code{font-family:var(--font-mono,Consolas,monospace);font-size:.72rem;color:var(--accent-light,var(--accent,#78e2e9));}',
+      '.mdl-foot{display:flex;align-items:center;gap:10px;padding:9px 14px;border-top:1px solid var(--glass-border,rgba(255,255,255,.1));font-size:.7rem;color:var(--text-muted,#94a3b8);flex-shrink:0;}',
+      '.mdl-foot label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;}',
+      '.mdl-foot input{width:13px;height:13px;accent-color:var(--accent,#32c5d2);cursor:pointer;}',
+      '@media (max-width:640px){',
+      '.mdl-sheet{padding:0;}',
+      '.mdl-box{width:100%;height:100%;max-height:100vh;border-radius:0;border:0;}',
+      '.mdl-head b,.mdl-ep{display:none;}',
+      '.mdl-search{width:100%;max-width:none;}',
+      '}'
+    ].join('');
+    document.head.appendChild(style);
+  }
+
+  function buildModelSheet() {
+    var old = $('mdlSheet');
+    if (old) return old;
+    injectModelPickerStyle();
+    var holder = document.createElement('div');
+    holder.innerHTML =
+      '<div class="mdl-sheet" id="mdlSheet" hidden>' +
+      '  <div class="mdl-mask" data-mdl="close"></div>' +
+      '  <div class="mdl-box" role="dialog" aria-modal="true" aria-label="选择模型">' +
+      '    <div class="mdl-head">' +
+      '      <b>选择模型</b><span class="mdl-ep" id="mdlEp"></span>' +
+      '      <span class="mdl-sp"></span>' +
+      '      <input class="mdl-search" id="mdlSearch" type="search" placeholder="搜索模型名" autocomplete="off" spellcheck="false">' +
+      '      <button type="button" class="mdl-icon" data-mdl="refresh" title="重新拉取" aria-label="重新拉取">⟳</button>' +
+      '      <button type="button" class="mdl-icon" data-mdl="close" title="关闭" aria-label="关闭">×</button>' +
+      '    </div>' +
+      '    <div class="mdl-list" id="mdlList"></div>' +
+      '    <div class="mdl-foot">' +
+      '      <label><input type="checkbox" id="mdlChatOnly" checked>只看对话模型</label>' +
+      '      <span id="mdlCount"></span>' +
+      '      <span class="mdl-sp"></span>' +
+      '      <span id="mdlState"></span>' +
+      '    </div>' +
+      '  </div>' +
+      '</div>';
+    var sheet = holder.querySelector('#mdlSheet');
+    document.body.appendChild(sheet);
+    return sheet;
+  }
+
+  function renderModelList() {
+    var box = $('mdlList');
+    if (!box) return;
+    var stateEl = $('mdlState');
+    var countEl = $('mdlCount');
+
+    if (mdlState.loading && !mdlState.models.length) {
+      box.innerHTML = '<div class="mdl-msg">正在拉取模型列表…</div>';
+      if (stateEl) stateEl.textContent = '';
+      if (countEl) countEl.textContent = '';
+      return;
+    }
+    if (mdlState.error && !mdlState.models.length) {
+      box.innerHTML = '<div class="mdl-msg"><b>拉取失败</b>' + escHtml(mdlState.error) + '</div>';
+      if (stateEl) stateEl.textContent = '';
+      if (countEl) countEl.textContent = '';
+      return;
+    }
+
+    var list = mdlState.models;
+    if (mdlState.chatOnly) {
+      list = list.filter(function (m) { return !NON_CHAT_RE.test(m); });
+    }
+    var kw = String(mdlState.query || '').trim().toLowerCase();
+    if (kw) {
+      list = list.filter(function (m) { return m.toLowerCase().indexOf(kw) >= 0; });
+    }
+
+    if (!list.length) {
+      box.innerHTML = '<div class="mdl-msg">没有匹配的模型' +
+        (mdlState.chatOnly ? '<br>试试取消「只看对话模型」' : '') + '</div>';
+    } else {
+      var input = $('modelName') || $('model');
+      var cur = input ? String(input.value || '').trim() : '';
+      var html = '';
+      /* 刷新失败但手里还有旧列表时，把原因摆在列表上方 ——
+         只在底部写一行小字，用户会以为"拉到的就是这些"，看不出其实是缓存。 */
+      if (mdlState.error) {
+        html += '<div class="mdl-err">刷新失败：' + escHtml(mdlState.error) + '</div>';
+      }
+      for (var i = 0; i < list.length; i++) {
+        var id = list[i];
+        html += '<button type="button" class="mdl-row' + (id === cur ? ' is-cur' : '') + '" data-mdl="pick" data-model="' + escHtml(id) + '" title="' + escHtml(id) + '">' + escHtml(id) + '</button>';
+      }
+      box.innerHTML = html;
+    }
+
+    if (countEl) countEl.textContent = list.length + ' / ' + mdlState.models.length + ' 个';
+    if (stateEl) {
+      if (mdlState.loading) stateEl.textContent = '刷新中…';
+      else if (mdlState.error) stateEl.textContent = '显示的是上次结果';
+      else stateEl.textContent = '更新于 ' + relTimeOf(mdlState.at || Date.now());
+    }
+  }
+
+  function fetchModelList(force) {
+    var cfg = readConfig(currentPage);
+    var url = String(cfg.url || '').trim();
+    var apiKey = String(cfg.apiKey || '').trim();
+    if (!url) { toast('请先填写 API 地址，再拉取模型', 'err'); return; }
+    if (!apiKey) { toast('请先填写 API Key，再拉取模型', 'err'); return; }
+
+    var origin = modelOrigin(url);
+    /* 换了地址就清掉上一个站的列表：
+       否则新地址拉失败时，用户会拿着 A 站的模型名去请求 B 站。 */
+    if (origin !== mdlState.origin) {
+      mdlState.models = [];
+      mdlState.endpoint = '';
+      mdlState.error = '';
+      mdlState.origin = origin;
+    }
+
+    if (!force) {
+      var cached = readModelCache(origin);
+      if (cached) {
+        mdlState.models = cached.models;
+        mdlState.endpoint = cached.endpoint || '';
+        mdlState.at = cached.at;
+        mdlState.error = '';
+        mdlState.fromCache = true;
+        renderModelList();
+      }
+    }
+
+    mdlState.loading = true;
+    var btn = $('mdlFetchBtn') || document.querySelector('.mdl-fetch');
+    if (btn) btn.classList.add('is-busy');
+    renderModelList();
+
+    fetch('/api/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: url, apiKey: apiKey })
+    })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务端返回无法解析' }; }); })
+      .then(function (j) {
+        mdlState.loading = false;
+        if (btn) btn.classList.remove('is-busy');
+        if (!j || !j.ok) {
+          mdlState.error = (j && j.error) || '拉取失败';
+          // 有缓存就留着当兜底，只在底部提示刷新失败
+          renderModelList();
+          if (!mdlState.models.length) toast(mdlState.error, 'err');
+          return;
+        }
+        mdlState.models = j.models || [];
+        mdlState.endpoint = j.endpoint || '';
+        mdlState.at = Date.now();
+        mdlState.error = '';
+        mdlState.fromCache = false;
+        writeModelCache(modelOrigin(url), j.endpoint, mdlState.models);
+        var ep = $('mdlEp');
+        if (ep) { ep.textContent = String(j.endpoint || '').replace(/^https?:\/\//i, ''); ep.title = j.endpoint || ''; }
+        renderModelList();
+      })
+      .catch(function (err) {
+        mdlState.loading = false;
+        if (btn) btn.classList.remove('is-busy');
+        mdlState.error = '请求失败：' + ((err && err.message) || '网络错误');
+        renderModelList();
+      });
+  }
+
+  function openModelPicker() {
+    var sheet = buildModelSheet();
+    mdlState.query = '';
+    var search = $('mdlSearch');
+    if (search) search.value = '';
+    var input = $('modelName') || $('model');
+    mdlState.error = '';
+    sheet.hidden = false;
+    fetchModelList(false);
+    if (search) { try { search.focus(); } catch (e) { /* 忽略 */ } }
+
+    if (sheet.dataset.bound !== '1') {
+      sheet.dataset.bound = '1';
+      sheet.addEventListener('click', function (e) {
+        var el = e.target && e.target.closest ? e.target.closest('[data-mdl]') : null;
+        if (!el) return;
+        var act = el.getAttribute('data-mdl');
+        if (act === 'close') { sheet.hidden = true; return; }
+        if (act === 'refresh') { fetchModelList(true); return; }
+        if (act === 'pick') {
+          var id = el.getAttribute('data-model');
+          var target = $('modelName') || $('model');
+          if (target && id) {
+            target.value = id;
+            // 让页面自己的保存 / 联动逻辑跑起来
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            target.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          sheet.hidden = true;
+        }
+      });
+      var cb = $('mdlChatOnly');
+      if (cb) cb.addEventListener('change', function () { mdlState.chatOnly = cb.checked; renderModelList(); });
+      var se = $('mdlSearch');
+      if (se) se.addEventListener('input', function () { mdlState.query = se.value; renderModelList(); });
+      sheet.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { e.stopPropagation(); sheet.hidden = true; return; }
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+        var rows = [].slice.call(sheet.querySelectorAll('.mdl-row'));
+        if (!rows.length) return;
+        var idx = rows.findIndex(function (r) { return r.classList.contains('is-focus'); });
+        if (e.key === 'Enter') {
+          var pick = idx >= 0 ? rows[idx] : rows[0];
+          if (pick) { e.preventDefault(); pick.click(); }
+          return;
+        }
+        e.preventDefault();
+        idx = e.key === 'ArrowDown'
+          ? (idx < 0 ? 0 : Math.min(idx + 1, rows.length - 1))
+          : (idx < 0 ? rows.length - 1 : Math.max(idx - 1, 0));
+        rows.forEach(function (r) { r.classList.remove('is-focus'); });
+        rows[idx].classList.add('is-focus');
+        rows[idx].scrollIntoView({ block: 'nearest' });
+      });
+    }
+  }
+
+  /** 给模型输入框挂一个「⟳ 拉取」按钮（五个页面共用，找不到目标就静默跳过） */
+  function attachModelFetcher() {
+    var input = $('modelName') || $('model');
+    if (!input || input.dataset.mdlBound === '1') return;
+    input.dataset.mdlBound = '1';
+    injectModelPickerStyle();
+
+    /* 包一层容器：按钮要相对输入框定位，而 input 不能有子元素。
+       容器继承原 input 的 flex 值，避免在 flex 行里塌掉。 */
+    var parent = input.parentNode;
+    if (!parent) return;
+    var cs = getComputedStyle(input);
+    var wrap = document.createElement('div');
+    wrap.className = 'mdl-wrap';
+    if (cs.flex && cs.flex !== '0 1 auto' && cs.flex !== 'none') wrap.style.flex = cs.flex;
+    if (cs.alignSelf && cs.alignSelf !== 'auto') wrap.style.alignSelf = cs.alignSelf;
+    parent.insertBefore(wrap, input);
+    wrap.appendChild(input);
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'mdlFetchBtn';
+    btn.className = 'mdl-fetch';
+    btn.title = '从上游拉取模型列表';
+    btn.setAttribute('aria-label', '拉取模型列表');
+    btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3.2-6.9"/><path d="M21 3v6h-6"/></svg>';
+    btn.addEventListener('click', function (e) { e.preventDefault(); openModelPicker(); });
+    wrap.appendChild(btn);
+  }
+
   function init(page, opts) {
     opts = opts || {};
     currentPage = page;
     renderChannelBar(page);
     renderThinkingBar();
     renderSaveRow(page);
+    attachModelFetcher();
 
     // 页面自己的本地配置恢复钩子（在思考控件已渲染、渠道套用之前执行）
     if (typeof opts.restore === 'function') {

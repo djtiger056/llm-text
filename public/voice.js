@@ -233,7 +233,7 @@
       var meta = kind === 'llm'
         ? (r.model || '') + (r.thinking && r.thinking.enabled ? ' · 思考' : '')
         : (kind === 'tts'
-          ? ((r.kind === 'openai' ? 'OpenAI' : (r.family || '')) + ' · ' + (r.model || ''))
+          ? ((r.kind === 'openai' ? 'OpenAI' : (r.kind === 'breeze' ? 'Breeze' : (r.family || ''))) + ' · ' + (r.model || ''))
           : ((r.model || '') + (r.langs && r.langs.length ? ' · ' + r.langs.join(',') : '')));
       return '<div class="pool-item' + (r.id === activeId ? ' active' : '') + '" data-id="' + esc(r.id) + '">' +
         '<div class="pool-main"><b>' + esc(r.name || r.model || '未命名') + '</b><span>' + esc(meta) + '</span></div>' +
@@ -359,19 +359,37 @@
 
   function detectFamily(model) {
     var m = String(model || '').toLowerCase();
+    if (/^breeze-/.test(m)) return 'breeze';
     if (/^cosyvoice/.test(m)) return 'cosyvoice';
     if (/^qwen3?-tts/.test(m)) return 'qwen-tts';
     return 'qwen-audio-tts';
   }
 
+  /**
+   * 协议与家族的一致性由模型名兜底。
+   * 只改模型输入框、没触发联动事件时（鼠标选 datalist / 回填旧通道 / 输入法组合态），
+   * kind 会停在 aliyun，请求打到 dashscope，Breeze 的 Key 直接 401。
+   */
+  function resolveTtsKind() {
+    var kind = $('ttsKind').value;
+    var model = $('ttsModel').value.trim();
+    var fam = $('ttsFamily').value || detectFamily(model);
+    if (kind !== 'openai' && /^breeze-/i.test(model)) {
+      kind = 'breeze';
+      fam = 'breeze';
+    }
+    return { kind: kind, family: fam };
+  }
+
   function collectTts() {
+    var rk = resolveTtsKind();
     return {
       id: state.activeTts || '',
       name: $('ttsName').value.trim() || $('ttsModel').value.trim() || '未命名 TTS',
-      kind: $('ttsKind').value,
+      kind: rk.kind,
       url: $('ttsUrl').value.trim(),
       apiKey: $('ttsKey').value.trim(),
-      family: $('ttsFamily').value,
+      family: rk.family,
       model: $('ttsModel').value.trim(),
       voice: $('ttsVoice').value.trim(),
       format: $('ttsFormat').value,
@@ -381,17 +399,24 @@
       volume: num($('ttsVolume').value, 50),
       instruction: $('ttsInstruction').value.trim(),
       paramPlacement: $('ttsPlacement').value,
-      languageType: ''
+      languageType: '',
+      languageCode: '',
+      guidanceScale: 1
     };
   }
 
   function applyTts(rec) {
     rec = rec || {};
+    // 资源池里可能残留「breeze 模型 + 百炼协议」的旧组合，回填时按模型名纠正
+    var recModel = String(rec.model || '');
+    var recIsBreeze = /^breeze-/i.test(recModel);
     $('ttsName').value = rec.name || '';
-    $('ttsKind').value = rec.kind === 'openai' ? 'openai' : 'aliyun';
+    $('ttsKind').value = rec.kind === 'openai'
+      ? 'openai'
+      : (rec.kind === 'breeze' || rec.family === 'breeze' || recIsBreeze ? 'breeze' : 'aliyun');
     $('ttsUrl').value = rec.url || '';
     setKeyField('tts', pickKey(rec, 'tts'));
-    $('ttsFamily').value = rec.family || detectFamily(rec.model);
+    $('ttsFamily').value = recIsBreeze ? 'breeze' : (rec.family || detectFamily(rec.model));
     $('ttsModel').value = rec.model || '';
     $('ttsVoice').value = rec.voice || '';
     $('ttsFormat').value = rec.format || 'pcm';
@@ -409,13 +434,34 @@
   }
 
   function syncTtsKind() {
-    var openai = $('ttsKind').value === 'openai';
-    $('ttsFamily').disabled = openai;
-    $('ttsPlacement').disabled = openai;
+    var kind = $('ttsKind').value;
+    var openai = kind === 'openai';
+    var breeze = kind === 'breeze';
+
+    $('ttsFamily').disabled = openai || breeze;
+    $('ttsPlacement').disabled = openai || breeze;
+    if (breeze) $('ttsFamily').value = 'breeze';
+
     $('ttsFormat').querySelectorAll('option').forEach(function (o) {
-      if (o.value === 'opus') o.disabled = openai;
+      if (o.value === 'opus') o.disabled = openai || breeze;
     });
-    if (openai && $('ttsFormat').value === 'opus') $('ttsFormat').value = 'pcm';
+    if ((openai || breeze) && $('ttsFormat').value === 'opus') $('ttsFormat').value = 'pcm';
+    $('ttsSampleRate').disabled = breeze;
+    if (breeze) $('ttsSampleRate').value = '24000';
+    $('ttsPitch').disabled = breeze;
+    if (breeze) $('ttsPitch').value = 1;
+
+    // 地址与音色占位符跟着协议走（只替换默认域名，自建中转原样保留）
+    var urlEl = $('ttsUrl');
+    var cur = urlEl.value.trim();
+    if (breeze) {
+      if (!cur || /dashscope(-intl)?\.aliyuncs\.com$|\.maas\.aliyuncs\.com$/i.test(cur)) {
+        urlEl.value = 'https://api.breeze.blue';
+      }
+    } else if (!cur || cur === 'https://api.breeze.blue') {
+      urlEl.value = 'https://dashscope.aliyuncs.com';
+    }
+    $('ttsVoice').placeholder = breeze ? 'voc_xxxxxxxx' : 'longanhuan_v3.1';
   }
 
   function refreshVoices() {
@@ -430,7 +476,9 @@
       });
     });
     $('voiceOptions').innerHTML = html.join('');
-    $('voiceHint').textContent = total ? ('内置 ' + total + ' 个') : '（可手输）';
+    $('voiceHint').textContent = total
+      ? ('内置 ' + total + ' 个')
+      : (detectFamily(model) === 'breeze' ? '（voc_ 开头，可在语音合成页拉取）' : '（可手输）');
   }
 
   function newTts() {
@@ -461,23 +509,27 @@
   function importTts() {
     var c = safeGet('llm-tts-config-v1', null);
     if (!c || !c.modelId) return toast('语音合成页还没有保存过配置', true);
+    var fam = detectFamily(c.modelId);
+    var breeze = fam === 'breeze';
     state.tts.unshift({
       id: uid('t'),
       name: c.modelId + (c.voice ? ' · ' + c.voice : ''),
-      kind: 'aliyun',
-      url: c.apiUrl || 'https://dashscope.aliyuncs.com',
+      kind: breeze ? 'breeze' : 'aliyun',
+      url: c.apiUrl || (breeze ? 'https://api.breeze.blue' : 'https://dashscope.aliyuncs.com'),
       apiKey: c.apiKey || '',
-      family: detectFamily(c.modelId),
+      family: fam,
       model: c.modelId,
       voice: c.voice || '',
-      format: 'pcm',
-      sampleRate: num(c.sampleRate, 24000),
-      rate: num(c.rate, 1),
-      pitch: num(c.pitch, 1),
-      volume: num(c.volume, 50),
-      instruction: c.instruction || '',
+      format: breeze && c.fmtBreeze ? c.fmtBreeze : 'pcm',
+      sampleRate: breeze ? 24000 : num(c.sampleRate, 24000),
+      rate: breeze ? num(c.speedBreeze, 1) : num(c.rate, 1),
+      pitch: breeze ? 1 : num(c.pitch, 1),
+      volume: breeze ? Math.round(num(c.volBreeze, 1) * 50) : num(c.volume, 50),
+      instruction: breeze ? (c.instrBreeze || '') : (c.instruction || ''),
       paramPlacement: c.placement === 'parameters' ? 'parameters' : 'input',
       languageType: c.languageType || '',
+      languageCode: breeze ? (c.langCode || '') : '',
+      guidanceScale: breeze ? num(c.guidance, 1) : 1,
       createdAt: Date.now()
     });
     persistTts(); renderPool();
@@ -999,7 +1051,19 @@
     for (var i = 0; i < state.asrModels.length; i++) {
       if (state.asrModels[i].id === modelId) return !!state.asrModels[i].streaming;
     }
-    return false;
+    // 模型清单没拉到（服务端没重启 / /api/asr/models 挂了）时用 id 兜底：
+    // 把流式模型当文件模型提交，换来的就是一句莫名其妙的 400。
+    return /streaming/i.test(String(modelId || ''));
+  }
+
+  /* 实时模型没法提交给 /api/asr/transcribe（服务端会 400），回落文件转写时必须换成同代 filetrans。
+   * 这条规则只有一个入口，别再在各个回落点手写一遍 —— 漏一处就会弹出
+   * 「xxx 是实时流式模型，要走 /ws/asr 通道」，看着像配置错，其实是回落路径没换模型。 */
+  var FILE_ASR_FALLBACK = 'qwen-audio-3.1-asr-flash-filetrans';
+
+  function fileAsrOf(asr) {
+    if (!isStreamModel(asr.model)) return asr;
+    return Object.assign({}, asr, { model: FILE_ASR_FALLBACK });
   }
 
   /**
@@ -1634,7 +1698,11 @@
 
     var fallback = function (why) {
       if (why) hfEvent('转文件转写', String(why).slice(0, 40), 'warn');
-      postAsr(utt, asr).then(function (out) {
+      // 免提选了流式模型时也要换模型再提交，否则服务端直接 400（这就是那句
+      // 「要走 /ws/asr 通道」的来源），这一轮白白作废。
+      var fileAsr = fileAsrOf(asr);
+      if (fileAsr !== asr) pushWarn('实时链路不可用，本轮改用 ' + FILE_ASR_FALLBACK + ' 做文件转写', true);
+      postAsr(utt, fileAsr).then(function (out) {
         var j = out.j || {};
         if (!out.ok || !j.ok) {
           pushWarn('免提识别失败：' + (j.error || ('HTTP ' + out.status)), true);
@@ -1642,7 +1710,7 @@
           return;
         }
         setMetric('m-asr', fmtMs(out.ms), metricClass(out.ms, 1500, 3500));
-        afterHfText(j.text, { totalMs: out.ms, via: 'file', logId: j.logId }, utt, asr);
+        afterHfText(j.text, { totalMs: out.ms, via: 'file', logId: j.logId }, utt, fileAsr);
       }).catch(function (err) {
         pushWarn('免提识别请求失败：' + (err && err.message ? err.message : err), true);
         hfEvent('识别请求失败', '', 'warn');
@@ -1654,7 +1722,17 @@
     sa.finish().then(function () {
       var text = sa.text();
       var ms = Math.round(performance.now() - t0);
-      if (!text) throw new Error('实时识别没有返回文本');
+      if (!text) {
+        // 上游 task-started → 一串空 result-generated → task-finished，全程无 error：
+        // 这是「这段音频里没字」，不是链路故障（极短片段、噪声、只有静音尾巴都会这样）。
+        // 别当异常抛，否则会掉进文件转写 —— 同一段音频再识别一遍更慢、多半还是空。
+        // 只有确实说了点东西（>=1.2s 语音）才值得用文件转写再试一次，它对难音频更宽容。
+        var spokeMs = utt.speechMs || utt.durationMs || 0;
+        if (spokeMs >= 1200) { fallback('实时识别为空'); return; }
+        hfEvent('实时识别为空', (spokeMs / 1000).toFixed(1) + 's 未出字', 'warn');
+        setHint('这一段没识别出内容（' + (spokeMs / 1000).toFixed(1) + 's），已跳过', 'warn');
+        return;
+      }
       setMetric('m-asr', fmtMs(ms), metricClass(ms, 400, 900));
       hfEvent('实时识别', ms + 'ms');
       afterHfText(text, {
@@ -1899,8 +1977,8 @@
     // 流式模型不能提交给文件转写接口（服务端会 400）。实时链路挂了的时候
     // 会走到这里，自动换成同代 filetrans，别让这一轮白白作废。
     if (isStreamModel(asr.model)) {
-      asr = Object.assign({}, asr, { model: 'qwen-audio-3.1-asr-flash-filetrans' });
-      pushWarn('实时模型没法走文件转写，本轮改用 qwen-audio-3.1-asr-flash-filetrans', true);
+      asr = fileAsrOf(asr);
+      pushWarn('实时模型没法走文件转写，本轮改用 ' + FILE_ASR_FALLBACK, true);
     }
     if (!asr.apiKey) {
       switchTab('asr');
@@ -2201,6 +2279,8 @@
         volume: tts.volume,
         instruction: tts.instruction,
         paramPlacement: tts.paramPlacement,
+        languageCode: tts.languageCode || '',
+        guidanceScale: tts.guidanceScale || 1,
         timeoutSec: 30
       },
       split: collectSplit(),
@@ -2486,6 +2566,13 @@
     setMetric('m-first-sent', fmtMs(m.firstSentenceMs), metricClass(m.firstSentenceMs, 800, 1500));
     setMetric('m-server-ttfa', fmtMs(m.serverTtfaMs), 'v-good');
     setMetric('m-e2e', fmtMs(e2e), metricClass(e2e, 1000, 2000));
+    // 体感延迟：闭口确认 + EoU 等待 + ASR + 首音（首音里已含播放 lead）
+    var stopToAudio = null;
+    if (turn.vad && turn.vad.silenceMs != null && turn.vad.asrMs != null && e2e != null) {
+      var eouWait = turn.vad.eou && turn.vad.eou.wait_ms != null ? Math.max(0, turn.vad.eou.wait_ms) : 0;
+      stopToAudio = Math.round(turn.vad.silenceMs + eouWait + turn.vad.asrMs + e2e);
+    }
+    setMetric('m-stop', fmtMs(stopToAudio), metricClass(stopToAudio, 2500, 4000));
     setMetric('m-first-gap', fmtMs(m.firstAudioGapMs), '');
     setMetric('m-tts-ttfa', fmtMs(m.ttsTtfaAvgMs), '');
     setMetric('m-audio', m.audioMs == null ? '—' : fmtMs(m.audioMs), '');
@@ -2564,9 +2651,17 @@
 
   function patchLog(turn) {
     if (!turn.logId) return;
+    // 「停说 → 听到第一声」：这一整段才是用户体感，前面的闭口确认与 ASR 也占 1s+。
+    // 拆成 silence + EoU 等待 + ASR + 前端首音（含播放 lead），口径与日志分析脚本一致。
+    var stopToAudio = null;
+    if (turn.vad && turn.vad.silenceMs != null && turn.vad.asrMs != null && turn.e2e != null) {
+      var eouWait = turn.vad.eou && turn.vad.eou.wait_ms != null ? Math.max(0, turn.vad.eou.wait_ms) : 0;
+      stopToAudio = Math.round(turn.vad.silenceMs + eouWait + turn.vad.asrMs + turn.e2e);
+    }
     var body = {
       browser: {
         e2eTtfaMs: turn.e2e,
+        stopToAudioMs: stopToAudio,
         underruns: turn.underruns,
         totalWallMs: Math.round(performance.now() - state.localT0),
         sentences: (turn.metrics && turn.metrics.sentences || []).length,
@@ -2818,7 +2913,7 @@
     $('sentStat').textContent = '—';
     $('sentStat').dataset.llm = '';
     $('sentBody').innerHTML = '<tr class="empty-row"><td colspan="8">等待第一句…</td></tr>';
-    ['m-llm-ttft', 'm-first-sent', 'm-server-ttfa', 'm-e2e', 'm-first-gap', 'm-tts-ttfa', 'm-audio', 'm-rtf', 'm-underrun', 'm-total', 'm-tokens'].forEach(function (id) {
+    ['m-llm-ttft', 'm-first-sent', 'm-server-ttfa', 'm-stop', 'm-e2e', 'm-first-gap', 'm-tts-ttfa', 'm-audio', 'm-rtf', 'm-underrun', 'm-total', 'm-tokens'].forEach(function (id) {
       setMetric(id, '—', '');
     });
     drawTimeline();
@@ -2913,7 +3008,9 @@
     } else {
       card('LLM TTFT', m.llmTtftMs == null ? '—' : m.llmTtftMs + 'ms');
       card('首句切分', m.firstSentenceMs == null ? '—' : m.firstSentenceMs + 'ms');
-      card('端到端首音', (log.browser && log.browser.e2eTtfaMs != null) ? log.browser.e2eTtfaMs + 'ms' : '—');
+      // 体感口径：闭口确认 + EoU 等待 + ASR + 首音（含播放 lead）
+      card('停说→首音', (log.browser && log.browser.stopToAudioMs != null) ? log.browser.stopToAudioMs + 'ms' : '—');
+      card('首音（LLM→耳）', (log.browser && log.browser.e2eTtfaMs != null) ? log.browser.e2eTtfaMs + 'ms' : '—');
       card('总耗时', m.totalMs == null ? '—' : m.totalMs + 'ms');
       if (m.audioMs != null) card('音频时长', (m.audioMs / 1000).toFixed(2) + 's');
       if (m.rtf != null) card('RTF', String(m.rtf));
@@ -3131,7 +3228,8 @@
       ['正文首字', m.llmAnswerTtftMs == null ? '—' : m.llmAnswerTtftMs + 'ms'],
       ['首句切分', m.firstSentenceMs == null ? '—' : m.firstSentenceMs + 'ms'],
       ['服务端首块音频', m.serverTtfaMs == null ? '—' : m.serverTtfaMs + 'ms'],
-      ['端到端首音', (log.browser && log.browser.e2eTtfaMs != null) ? log.browser.e2eTtfaMs + 'ms' : '—'],
+      ['★停说→首音', (log.browser && log.browser.stopToAudioMs != null) ? log.browser.stopToAudioMs + 'ms' : '—'],
+      ['首音（LLM→耳）', (log.browser && log.browser.e2eTtfaMs != null) ? log.browser.e2eTtfaMs + 'ms' : '—'],
       ['句均 TTS TTFA', m.ttsTtfaAvgMs == null ? '—' : m.ttsTtfaAvgMs + 'ms'],
       ['音频时长', m.audioMs == null ? '—' : (m.audioMs / 1000).toFixed(2) + 's'],
       ['RTF', m.rtf == null ? '—' : m.rtf],
@@ -3283,10 +3381,20 @@
       $(id).addEventListener('change', updateThinkPreview);
     });
 
-    $('ttsModel').addEventListener('input', function () {
-      $('ttsFamily').value = detectFamily($('ttsModel').value);
+    /* input 与 change 双绑：鼠标从 datalist 选项确认、输入法组合态收尾时，
+       部分浏览器只派发 change。只绑 input 会漏掉「模型换了但协议没换」的情况，
+       结果就是 Breeze 的 Key 被发去请求百炼，拿回一个 401。 */
+    var onTtsModelChange = function () {
+      var fam = detectFamily($('ttsModel').value);
+      $('ttsFamily').value = fam;
+      if (fam === 'breeze' && $('ttsKind').value !== 'breeze') {
+        $('ttsKind').value = 'breeze';
+        syncTtsKind();
+      }
       refreshVoices();
-    });
+    };
+    $('ttsModel').addEventListener('input', onTtsModelChange);
+    $('ttsModel').addEventListener('change', onTtsModelChange);
     $('ttsKind').addEventListener('change', syncTtsKind);
     $('asrModel').addEventListener('change', function () {
       syncAsrModelUi();
@@ -3406,15 +3514,29 @@
 
   /* ==================== 启动 ==================== */
 
+  /** 页面里是否存在 Breeze 协议选项 —— 没有就说明 HTML 还是改动前的旧版本 */
+  function hasBreezeTtsOption() {
+    var sel = $('ttsKind');
+    if (!sel) return false;
+    for (var i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value === 'breeze') return true;
+    }
+    return false;
+  }
+
   function checkServer() {
     fetch('/api/health', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (j) {
         var list = (j && j.features) || [];
+        var bar = $('connBanner');
         if (Array.isArray(list) && (list.indexOf('asr') < 0 || list.indexOf('logs') < 0 || list.indexOf('vad') < 0)) {
-          var bar = $('connBanner');
           bar.style.display = '';
           bar.textContent = '⚠️ 服务端还是旧版（没有 ASR / 日志 / VAD 接口）：请重启 `npm start` 后刷新本页';
+        } else if (Array.isArray(list) && list.indexOf('tts-breeze') >= 0 && !hasBreezeTtsOption()) {
+          // 服务端已支持 Breeze，页面里却没有该选项：HTML 与脚本版本错位
+          bar.style.display = '';
+          bar.textContent = '⚠️ 页面是旧版本（缺少 Breeze 协议选项）：请按 Ctrl+F5 强制刷新';
         }
       })
       .catch(function () {
