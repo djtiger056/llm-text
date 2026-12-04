@@ -87,8 +87,8 @@ test('监控侧空 Key 的渠道在同步时补 Key，而不是新建重复渠�
 
 test('本机导入默认停用：enabled:false 的新渠道不进调度，已有渠道保持原状态', () => {
   withStore((store) => {
-    // 测速页同步（/sync）默认启用
-    const a = store.importChannels([{ url: 'https://a.demo.com/v1', apiKey: 'k1', model: 'm1', name: 'A' }]);
+    // 已明确启用的渠道保持运行；同步接口本身不再传 enabled:true。
+    const a = store.importChannels([{ url: 'https://a.demo.com/v1', apiKey: 'k1', model: 'm1', name: 'A' }], { enabled: true });
     assert.equal(a.channels, 1);
     assert.equal(a.createdChannelIds.length, 1);
     const ca = store.listChannels().find((c) => c.name === 'A');

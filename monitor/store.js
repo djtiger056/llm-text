@@ -761,9 +761,8 @@ export class MonitorStore {
     const result = { channels: 0, targets: 0, skipped: 0, updatedKeys: 0, createdChannelIds: [], items: [] };
     if (!Array.isArray(records)) return result;
     const group = String(opts.group || '导入').slice(0, 30);
-    // 手动导入默认不启用：用户要能在列表里挑选、确认后再开始探测，
-    // 否则一点导入就有一批渠道同时打上游（同步接口 /sync 仍默认启用）。
-    const createEnabled = opts.enabled !== false;
+    // 同步只保存配置，默认不授权真实探测；启用必须由用户明确操作。
+    const createEnabled = opts.enabled === true;
     const existing = this.listChannels();
     const keyOf = (c) => {
       try { return decrypt(c.api_key_enc) || ''; } catch { return ''; }
@@ -817,6 +816,9 @@ export class MonitorStore {
 
       this.createTarget(channel.id, {
         model,
+        // 停用渠道由渠道开关拦住，方便用户启用渠道后开始监控；
+        // 已运行渠道的新模型则单独停用，不能借用旧模型的启动授权。
+        enabled: createEnabled || !channel.enabled,
         intervalSec: opts.intervalSec || 300,
         // 导入的渠道没有自己的超时设置，沿用全局默认
         timeoutMs: opts.timeoutMs,

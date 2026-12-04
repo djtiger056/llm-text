@@ -558,9 +558,9 @@
         '      </div>' +
         '      <div class="mon-sync" id="monSync">' +
         '        <span class="mon-sync-label">渠道监控</span>' +
-        '        <button class="mon-btn" id="monPushAll" title="把本页所有渠道（地址 / Key / 模型）加到渠道监控">全部上监控</button>' +
+        '        <button class="mon-btn" id="monPushAll" title="同步渠道配置；新增项默认停用，需在监控页手动启用才会探测">全部上监控</button>' +
         '        <button class="mon-btn" id="monPull" title="从监控里挑选渠道导入本页（支持全选 / 反选）">从监控导入…</button>' +
-        '        <label class="mon-auto" title="每次保存渠道时自动同步到监控"><input type="checkbox" id="monAuto"> 保存时自动上监控</label>' +
+        '        <label class="mon-auto" title="只同步配置；新增项默认停用，不会自动发起监控请求"><input type="checkbox" id="monAuto"> 保存时同步到监控（默认停用）</label>' +
         '        <span class="mon-sync-state" id="monSyncState"></span>' +
         '      </div>' +
         '    </div>' +
@@ -966,6 +966,7 @@
               ? ('已同步到监控：' + parts.join(' / '))
               : '监控里已是最新，没有新增';
             if (!changed && d.skipped) msg += '（已存在 ' + d.skipped + ' 个）';
+            if (d.channels || d.targets) msg += '；新增项已停用，请到监控页手动启用';
             if (blocked.length) msg += '（' + (blocked[0].reason || '地址不被允许') + '）';
             toast(msg, changed ? 'ok' : '');
           } else if (blocked.length && !monitorBlockedNotified) {
@@ -1547,7 +1548,7 @@
         auto.addEventListener('change', function () {
           try { localStorage.setItem(MON_AUTO_KEY, auto.checked ? '1' : '0'); } catch (e) { /* 忽略 */ }
           toast(auto.checked
-            ? '以后保存渠道会自动同步到监控'
+            ? '以后保存渠道会同步到监控，新增项默认停用，需手动启用'
             : '已关闭自动上监控，仍可手动点「全部上监控」');
         });
       }
@@ -1794,7 +1795,7 @@
       emit('saved', record);
       // 服务端是权威副本：保存即上传，换浏览器 / 清缓存都能拉回来
       pushChannelsToServer([record]);
-      // 默认开启「保存时自动上监控」；关掉开关时接口根本不会发
+      // 默认保存时同步配置；新增监控项停用，关掉开关时接口根本不会发
       if (autoSyncOn()) pushChannelsToMonitor([record], { auto: true });
       return record;
     }

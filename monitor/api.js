@@ -712,7 +712,7 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
   }));
 
   /**
-   * 测速页 → 监控：批量上监控。
+   * 测速页 → 监控：批量同步配置，新增项停用，手动启用后才探测。
    *
    * 与 /import 的区别是语义：这里按「归一化地址 + Key」合并，
    * 逐条返回 created / duplicate / blocked，前端可以直接告诉用户发生了什么。
@@ -739,17 +739,18 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
     }
     const result = store.importChannels(accepted, {
       group: '测速同步',
+      enabled: false,
       intervalSec: settings.defaultIntervalSec,
       timeoutMs: settings.probeTimeoutMs
     });
     invalidate();
-    res.json({ ok: true, ...result, blocked, received: records.length });
+    res.json({ ok: true, ...result, blocked, received: records.length, enabled: false });
   });
 
   /**
    * 本机浏览器渠道导入（管理台的「从本机导入…」）。
    *
-   * 与 /sync 的差别：这里建出来的渠道**默认停用**，用户勾选后点「批量启用」才开始探测，
+   * 与 /sync 一样，新建渠道默认停用，用户勾选后点「批量启用」才开始探测，
    * 避免手一抖把几十个渠道同时打出去。
    */
   router.post('/import', auth, (req, res) => {
