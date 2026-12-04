@@ -55,7 +55,7 @@
     ['aliyun', '阿里云百炼（enable_thinking + thinking_budget）'],
     ['deepseek', 'DeepSeek（thinking.type + reasoning_effort）'],
     ['openai', 'OpenAI（reasoning_effort）'],
-    ['anthropic', 'Anthropic（thinking.budget_tokens）'],
+    ['anthropic', 'Anthropic（thinking / 自适应思考）'],
     ['thinking', '通用 thinking.type（GLM / 豆包等）'],
     ['none', '不发送思考参数']
   ];
@@ -82,7 +82,7 @@
     aliyun: 'enable_thinking=true + thinking_budget。百炼 qwen3.8 系列不允许同时带 reasoning_effort，本风格刻意不带；glm-5.3 / kimi-k3 这类始终思考的模型，关闭时不下发。',
     deepseek: 'thinking: { type: "enabled"/"disabled" } + reasoning_effort（DeepSeek 只认 low / high / max，档位会自动映射）。deepseek-chat / reasoner 是固定模式，不下发切换参数。',
     openai: '仅下发 reasoning_effort。o 系列 / gpt-5 无法真正关闭思考，关掉开关等于不改动参数。',
-    anthropic: '下发 thinking: { type, budget_tokens }，供 Anthropic 兼容端点使用。',
+    anthropic: '通常下发 thinking: { type, budget_tokens }。Sonnet 5.5 开启时使用 adaptive，不发送固定预算；关闭时省略 thinking，由上游默认行为决定。',
     thinking: '只下发 thinking: { type: "enabled"/"disabled" }，适合 GLM、豆包，以及接受该字段的其他厂商 / 中转。',
     none: '完全不发送思考参数，渠道会按模型自身的默认行为执行（适合 DeepSeek-R1 这类必思考模型）。'
   };
@@ -155,6 +155,12 @@
       ? Math.round(custom)
       : (EFFORT_BUDGET[effort] || EFFORT_BUDGET.medium);
     var m = String(model || '').toLowerCase();
+
+    // 与 llm-endpoint.js 一致：该模型不接受 enabled/disabled 或固定预算。
+    if ((style === 'anthropic' || style === 'thinking')
+        && /^claude-sonnet-5[.-]5(?:-|$)/.test(m)) {
+      return enabled ? { thinking: { type: 'adaptive' } } : {};
+    }
 
     switch (style) {
       case 'none':
@@ -1864,7 +1870,12 @@
         : '本次不下发任何思考参数');
       preview.classList.toggle('active', keys.length > 0);
     }
-    if (hint) hint.textContent = STYLE_HINTS[rawStyle] || '';
+    if (hint) {
+      hint.textContent = /^claude-sonnet-5[.-]5(?:-|$)/i.test(String(target.model || ''))
+        && (detected === 'anthropic' || detected === 'thinking')
+        ? 'Sonnet 5.5 开启时使用 adaptive，不发送固定思考预算或强度；关闭时省略 thinking，由上游默认行为决定，不能保证关闭模型内部思考。'
+        : (STYLE_HINTS[rawStyle] || '');
+    }
   }
 
   /* ---------- 测试通过后的「保存为渠道」 ---------- */

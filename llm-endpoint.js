@@ -163,6 +163,13 @@ export function buildThinkingParams(input, url, model) {
     : (EFFORT_BUDGET[effort] || EFFORT_BUDGET.medium);
   const m = String(model || '').toLowerCase();
 
+  // This relay accepts only adaptive/between_tools for Sonnet 5.5, even when disabled.
+  // Keep the compatibility rule scoped to the reported model; omission uses upstream defaults.
+  if ((style === 'anthropic' || style === 'thinking')
+      && /^claude-sonnet-5[.-]5(?:-|$)/.test(m)) {
+    return enabled ? { thinking: { type: 'adaptive' } } : {};
+  }
+
   switch (style) {
     case 'none':
       return {};
