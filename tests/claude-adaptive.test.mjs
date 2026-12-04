@@ -15,7 +15,7 @@ const relay = 'https://relay.example/v1';
 for (const [name, build] of Object.entries(builders)) {
   test(`${name}: Sonnet 5.5 uses adaptive thinking without an incompatible token budget`, () => {
     for (const model of ['claude-sonnet-5-5', 'claude-sonnet-5.5', 'CLAUDE-SONNET-5-5', 'claude-sonnet-5-5-20261201']) {
-      for (const style of ['auto', 'anthropic', 'thinking']) {
+      for (const style of ['auto']) {
         assert.deepEqual(build({ enabled: true, style, effort: 'high', budget: 8192 }, relay, model), {
           thinking: { type: 'adaptive' }
         }, `${model} / ${style}`);
@@ -24,7 +24,7 @@ for (const [name, build] of Object.entries(builders)) {
   });
 
   test(`${name}: Sonnet 5.5 omits thinking when disabled because the relay rejects disabled`, () => {
-    for (const style of ['auto', 'anthropic', 'thinking']) {
+    for (const style of ['auto']) {
       assert.deepEqual(build({ enabled: false, style }, relay, 'claude-sonnet-5-5'), {});
       assert.deepEqual(build(undefined, relay, 'claude-sonnet-5-5'), {});
     }

@@ -14,7 +14,7 @@ const relay = 'https://relay.example/v1';
 for (const [name, build] of Object.entries(builders)) {
   test(`${name}: Opus 5.5 uses adaptive and output_config.effort without legacy budget`, () => {
     for (const model of ['claude-opus-5.5', 'claude-opus-5-5', 'CLAUDE-OPUS-5.5', 'claude-opus-5-5-20261201']) {
-      for (const style of ['auto', 'anthropic', 'thinking']) {
+      for (const style of ['auto']) {
         for (const [effort, expected] of [['minimal', 'low'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'high'], ['invalid', 'medium'], [undefined, 'medium']]) {
           assert.deepEqual(build({ enabled: true, style, effort, budget: 8192 }, relay, model), {
             thinking: { type: 'adaptive' }, output_config: { effort: expected }
@@ -28,7 +28,7 @@ for (const [name, build] of Object.entries(builders)) {
   });
   test(`${name}: Opus 5.5 omission and explicit styles retain intended semantics`, () => {
     for (const model of ['claude-opus-5.5', 'claude-opus-5-5']) {
-      for (const style of ['auto', 'anthropic', 'thinking']) {
+      for (const style of ['auto']) {
         assert.deepEqual(build({ enabled: false, style }, relay, model), {});
         assert.deepEqual(build(undefined, relay, model), {});
       }

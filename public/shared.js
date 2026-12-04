@@ -55,7 +55,9 @@
     ['aliyun', '阿里云百炼（enable_thinking + thinking_budget）'],
     ['deepseek', 'DeepSeek（thinking.type + reasoning_effort）'],
     ['openai', 'OpenAI（reasoning_effort）'],
-    ['anthropic', 'Anthropic（thinking / 自适应思考）'],
+    ['anthropic', 'Claude 传统预算（enabled/disabled + budget_tokens）'],
+    ['anthropic-adaptive', 'Claude Adaptive（仅 thinking.type=adaptive）'],
+    ['anthropic-adaptive-effort', 'Claude Adaptive + effort（output_config.effort）'],
     ['thinking', '通用 thinking.type（GLM / 豆包等）'],
     ['none', '不发送思考参数']
   ];
@@ -73,6 +75,8 @@
     deepseek: 'DeepSeek',
     openai: 'OpenAI',
     anthropic: 'Anthropic',
+    'anthropic-adaptive': 'Claude Adaptive',
+    'anthropic-adaptive-effort': 'Claude Adaptive + effort',
     thinking: '通用 thinking.type',
     generic: '未识别厂商'
   };
@@ -82,7 +86,9 @@
     aliyun: 'enable_thinking=true + thinking_budget。百炼 qwen3.8 系列不允许同时带 reasoning_effort，本风格刻意不带；glm-5.3 / kimi-k3 这类始终思考的模型，关闭时不下发。',
     deepseek: 'thinking: { type: "enabled"/"disabled" } + reasoning_effort（DeepSeek 只认 low / high / max，档位会自动映射）。deepseek-chat / reasoner 是固定模式，不下发切换参数。',
     openai: '仅下发 reasoning_effort。o 系列 / gpt-5 无法真正关闭思考，关掉开关等于不改动参数。',
-    anthropic: '通常下发 thinking: { type, budget_tokens }。Sonnet/Opus 5.5 使用 adaptive，不发送固定预算；Opus 5.5 通过 output_config.effort 设置强度；关闭时省略思考参数，由上游默认行为决定。',
+    anthropic: '按渠道固定使用传统参数：开启 thinking.type=enabled + budget_tokens，关闭 thinking.type=disabled；不根据模型名改写。',
+    'anthropic-adaptive': '开启仅发送 thinking.type=adaptive，不带预算或强度；关闭省略思考参数，由上游默认行为决定。',
+    'anthropic-adaptive-effort': '开启发送 thinking.type=adaptive + output_config.effort（low/medium/high）；minimal→low，xhigh→high，不带预算。关闭省略思考参数，由上游默认行为决定。',
     thinking: '只下发 thinking: { type: "enabled"/"disabled" }，适合 GLM、豆包，以及接受该字段的其他厂商 / 中转。',
     none: '完全不发送思考参数，渠道会按模型自身的默认行为执行（适合 DeepSeek-R1 这类必思考模型）。'
   };
@@ -156,8 +162,18 @@
       : (EFFORT_BUDGET[effort] || EFFORT_BUDGET.medium);
     var m = String(model || '').toLowerCase();
 
-    // 与 llm-endpoint.js 一致：Opus 5.5 使用 adaptive + output_config.effort。
-    if ((style === 'anthropic' || style === 'thinking')
+    // 手动选择的渠道协议优先，不根据模型名覆盖。
+    if (style === 'anthropic-adaptive') {
+      return enabled ? { thinking: { type: 'adaptive' } } : {};
+    }
+    if (style === 'anthropic-adaptive-effort') {
+      var explicitEffort = effort === 'minimal' ? 'low'
+        : (effort === 'xhigh' ? 'high' : (['low', 'medium', 'high'].includes(effort) ? effort : 'medium'));
+      return enabled ? { thinking: { type: 'adaptive' }, output_config: { effort: explicitEffort } } : {};
+    }
+
+    // 以下仅为自动模式的默认规则。
+    if (String(t.style || 'auto') === 'auto' && (style === 'anthropic' || style === 'thinking')
         && /^claude-opus-5[.-]5(?:-|$)/.test(m)) {
       var adaptiveEffort = effort === 'minimal' ? 'low'
         : (effort === 'xhigh' ? 'high' : (['low', 'medium', 'high'].includes(effort) ? effort : 'medium'));
@@ -165,7 +181,7 @@
     }
 
     // 与 llm-endpoint.js 一致：Sonnet 5.5 不接受 enabled/disabled 或固定预算。
-    if ((style === 'anthropic' || style === 'thinking')
+    if (String(t.style || 'auto') === 'auto' && (style === 'anthropic' || style === 'thinking')
         && /^claude-sonnet-5[.-]5(?:-|$)/.test(m)) {
       return enabled ? { thinking: { type: 'adaptive' } } : {};
     }
@@ -1879,10 +1895,10 @@
       preview.classList.toggle('active', keys.length > 0);
     }
     if (hint) {
-      hint.textContent = /^claude-opus-5[.-]5(?:-|$)/i.test(String(target.model || ''))
+      hint.textContent = rawStyle === 'auto' && /^claude-opus-5[.-]5(?:-|$)/i.test(String(target.model || ''))
         && (detected === 'anthropic' || detected === 'thinking')
         ? 'Opus 5.5 使用 adaptive + output_config.effort（low/medium/high），不发送固定预算；minimal 映射 low，xhigh 映射 high。关闭时省略思考参数，由上游默认行为决定，不能保证关闭模型内部思考。'
-        : /^claude-sonnet-5[.-]5(?:-|$)/i.test(String(target.model || ''))
+        : rawStyle === 'auto' && /^claude-sonnet-5[.-]5(?:-|$)/i.test(String(target.model || ''))
         && (detected === 'anthropic' || detected === 'thinking')
         ? 'Sonnet 5.5 开启时使用 adaptive，不发送固定思考预算或强度；关闭时省略 thinking，由上游默认行为决定，不能保证关闭模型内部思考。'
         : (STYLE_HINTS[rawStyle] || '');

@@ -163,8 +163,18 @@ export function buildThinkingParams(input, url, model) {
     : (EFFORT_BUDGET[effort] || EFFORT_BUDGET.medium);
   const m = String(model || '').toLowerCase();
 
-  // Opus 5.5 relays require adaptive plus output_config.effort, without a token budget.
-  if ((style === 'anthropic' || style === 'thinking')
+  // Explicit channel protocol always takes precedence over automatic model heuristics.
+  if (style === 'anthropic-adaptive') {
+    return enabled ? { thinking: { type: 'adaptive' } } : {};
+  }
+  if (style === 'anthropic-adaptive-effort') {
+    const adaptiveEffort = effort === 'minimal' ? 'low'
+      : (effort === 'xhigh' ? 'high' : (['low', 'medium', 'high'].includes(effort) ? effort : 'medium'));
+    return enabled ? { thinking: { type: 'adaptive' }, output_config: { effort: adaptiveEffort } } : {};
+  }
+
+  // Automatic defaults only; manual styles below retain their exact wire format.
+  if (String(t.style || 'auto') === 'auto' && (style === 'anthropic' || style === 'thinking')
       && /^claude-opus-5[.-]5(?:-|$)/.test(m)) {
     const adaptiveEffort = effort === 'minimal' ? 'low'
       : (effort === 'xhigh' ? 'high' : (['low', 'medium', 'high'].includes(effort) ? effort : 'medium'));
@@ -173,7 +183,7 @@ export function buildThinkingParams(input, url, model) {
 
   // This relay accepts only adaptive/between_tools for Sonnet 5.5, even when disabled.
   // Keep the compatibility rule scoped to the reported model; omission uses upstream defaults.
-  if ((style === 'anthropic' || style === 'thinking')
+  if (String(t.style || 'auto') === 'auto' && (style === 'anthropic' || style === 'thinking')
       && /^claude-sonnet-5[.-]5(?:-|$)/.test(m)) {
     return enabled ? { thinking: { type: 'adaptive' } } : {};
   }

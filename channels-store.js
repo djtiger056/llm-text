@@ -21,7 +21,7 @@ import { dirname, join } from 'path';
 export const CHANNELS_MAX = 500;
 
 const ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
-const THINKING_STYLES = new Set(['auto', 'aliyun', 'deepseek', 'openai', 'anthropic', 'thinking', 'none', 'qwen']);
+const THINKING_STYLES = new Set(['auto', 'aliyun', 'deepseek', 'openai', 'anthropic', 'anthropic-adaptive', 'anthropic-adaptive-effort', 'thinking', 'none', 'qwen']);
 const THINKING_EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh']);
 
 function str(value, max) {
