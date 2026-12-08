@@ -20,7 +20,8 @@
   const pages = [
     { group: '观测', items: [
       { id: 'wall', href: '/wall.html', label: '中控台', icon: 'grid', title: '实时运行中控台', eyebrow: 'OBSERVE / OVERVIEW' },
-      { id: 'monitor', href: '/monitor.html', label: '渠道监控', icon: 'channel', title: '渠道资产与事件', eyebrow: 'OBSERVE / CHANNELS' }
+      { id: 'monitor', href: '/monitor.html', label: '渠道监控', icon: 'channel', title: '渠道资产与事件', eyebrow: 'OBSERVE / CHANNELS' },
+      { id: 'ha', href: '/ha.html', label: '高可用路由', icon: 'pipeline', title: '高可用路由中控台', eyebrow: 'OBSERVE / HA ROUTING' }
     ] },
     { group: '诊断', items: [
       { id: 'index', href: '/index.html', label: '速度测试', icon: 'speed', title: '模型速度测试', eyebrow: 'DIAGNOSE / LATENCY' },

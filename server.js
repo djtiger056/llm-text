@@ -196,14 +196,14 @@ async function readStaticFile(name) {
 
 /** 预热缓存：启动时把 public 下的 html/js 读进内存 */
 async function warmStaticCache() {
-  const files = ['index.html', 'chat.html', 'tts.html', 'pipeline.html', 'voice.html', 'tools.html', 'verify.html', 'concurrency.html', 'eval.html', 'wall.html', 'monitor.html', 'monitor.css', 'shared.js', 'voice.js', 'vad.js', 'tts-voices.js', 'verify.js', 'concurrency.js', 'eval.js'];
+  const files = ['index.html', 'chat.html', 'tts.html', 'pipeline.html', 'voice.html', 'tools.html', 'verify.html', 'concurrency.html', 'eval.html', 'wall.html', 'monitor.html', 'ha.html', 'monitor.css', 'ha.css', 'shared.js', 'voice.js', 'vad.js', 'tts-voices.js', 'verify.js', 'concurrency.js', 'eval.js', 'ha.js'];
   for (const name of files) {
     const entry = await readStaticFile(name);
     if (entry) staticCache.set(name, entry); // 文件不存在时跳过，不影响启动
   }
 }
 
-app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verify\.html|concurrency\.html|eval\.html|wall\.html|monitor\.html|monitor\.css|shared\.js|voice\.js|vad\.js|tts-voices\.js|verify\.js|concurrency\.js|eval\.js)?$/, async (req, res, next) => {
+app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verify\.html|concurrency\.html|eval\.html|wall\.html|monitor\.html|ha\.html|monitor\.css|ha\.css|shared\.js|voice\.js|vad\.js|tts-voices\.js|verify\.js|concurrency\.js|eval\.js|ha\.js)?$/, async (req, res, next) => {
   const name = req.path === '/' ? 'index.html' : req.path.replace(/^\//, '');
   let cached = staticCache.get(name);
 
@@ -288,6 +288,12 @@ try {
   };
 }
 
+/* ---------------- 服务高可用代理 ----------------
+ * 对外暴露 OpenAI 兼容的 /v1/chat/completions 与 /v1/models；
+ * 内部按成员顺序/策略做失败转移，配置与调用链在 /api/monitor/ha 下。
+ */
+if (monitor.proxyRouter) app.use('/v1', monitor.proxyRouter);
+
 /* ---------------- 语言能力评测子系统 ----------------
  * 指标、跑批、裁判、人工盲评都在 eval/ 内；这里只挂路由。
  * 不做动态 import：它不依赖 node:sqlite，静态导入失败就应该让启动失败，
@@ -305,7 +311,7 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     name: 'llm-speed-test',
-    features: ['test', 'chat', 'tts', 'tts-breeze', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'channels', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor', 'monitor-sync', 'eval'],
+    features: ['test', 'chat', 'tts', 'tts-breeze', 'tts-clone', 'pipeline', 'asr', 'logs', 'vad', 'speed-history', 'channels', 'tool-test', 'tps-reliability', 'verify', 'concurrency', 'monitor', 'monitor-sync', 'eval', 'ha'],
     // 速度可信度判定的常识上限：超过即判为「不可信」，只展示保守下限
     maxPlausibleTps: MAX_PLAUSIBLE_TPS,
     monitor: monitor.status(),

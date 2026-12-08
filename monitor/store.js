@@ -840,10 +840,22 @@ export class MonitorStore {
     const a = this.db.prepare('DELETE FROM probes WHERE ts < ?').run(probeCut).changes;
     const b = this.db.prepare('DELETE FROM rollups WHERE bucket < ?').run(Math.floor(rollupCut / 1000)).changes;
     const c = this.db.prepare('DELETE FROM incidents WHERE ended_at IS NOT NULL AND ended_at < ?').run(incidentCut).changes;
+    // 高可用调用链与探测明细同寿命；故障/恢复事件至少留 180 天
+    let haRequests = 0;
+    let haEvents = 0;
+    try {
+      const haEventCut = now - Math.max(180, days) * 86400_000;
+      haRequests = this.db.prepare('DELETE FROM ha_requests WHERE ts < ?').run(probeCut).changes;
+      haEvents = this.db.prepare('DELETE FROM ha_events WHERE ts < ?').run(haEventCut).changes;
+    } catch {
+      // ha_* 表尚未创建（监控初始化早期）时忽略
+    }
     return {
       probes: Number(a),
       rollups: Number(b),
       incidents: Number(c),
+      haRequests: Number(haRequests),
+      haEvents: Number(haEvents),
       retentionDays: days,
       rollupDays
     };

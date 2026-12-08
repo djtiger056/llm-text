@@ -86,7 +86,7 @@ export function buildChatEndpoint(baseUrl, provider) {
   return normalizeEndpoint(baseUrl);
 }
 
-function buildHeaders(provider, apiKey) {
+export function buildHeaders(provider, apiKey) {
   if (provider === 'anthropic') {
     return {
       'Content-Type': 'application/json',
@@ -100,7 +100,7 @@ function buildHeaders(provider, apiKey) {
   };
 }
 
-function classifyHttp(status, body) {
+export function classifyHttp(status, body) {
   const text = String(body || '');
   if (status === 401 || status === 403) return 'auth';
   if (status === 402) return 'quota';
@@ -116,7 +116,7 @@ function classifyHttp(status, body) {
   return 'http';
 }
 
-function classifyNetworkError(err, ms) {
+export function classifyNetworkError(err, ms) {
   if (!err) return { kind: 'network', msg: '未知网络错误' };
   if (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ETIMEDOUT') {
     return { kind: 'timeout', msg: `请求超时（${ms}ms）` };
