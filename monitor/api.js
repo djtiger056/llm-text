@@ -11,6 +11,7 @@ import { percentile, errorLabel, STATE_LABELS } from './score.js';
 import { addClient, clientCount } from './hub.js';
 import { logStats, pruneLogs } from './archive.js';
 import { syncGateways, gatewayStatuses, ensureGateway, qqSecret } from './qq-official.js';
+import { createHaApiRouter } from './ha-api.js';
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const bad = (res, msg) => res.status(400).json({ ok: false, error: msg });
@@ -161,7 +162,7 @@ function channelExport(store, c) {
   };
 }
 
-export function createMonitorRouter({ store, scheduler, alerter }) {
+export function createMonitorRouter({ store, scheduler, alerter, ha }) {
   const router = express.Router();
   let cache = { at: 0, data: null };
 
@@ -783,6 +784,16 @@ export function createMonitorRouter({ store, scheduler, alerter }) {
       res.write(`event: overview\ndata: ${JSON.stringify(snap)}\n\n`);
     } catch { /* 首帧失败不影响后续推送 */ }
   });
+
+  /* ---------------- 服务高可用（HA） ---------------- */
+  if (ha) {
+    router.use('/ha', auth, createHaApiRouter({ ha }));
+  } else {
+    router.use('/ha', auth, (req, res) => res.status(503).json({
+      ok: false,
+      error: '高可用路由未启用（需要 Node 22.5+ 的 node:sqlite）'
+    }));
+  }
 
   return router;
 }

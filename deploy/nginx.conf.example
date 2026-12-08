@@ -19,6 +19,21 @@ server {
         proxy_read_timeout 24h;
     }
 
+    # 服务高可用代理：SSE 必须关 buffering；多次失败转移可能超过默认 300s，
+    # 读超时要覆盖「成员数 × 单次超时」的最坏情况。
+    location /v1/ {
+        proxy_pass http://127.0.0.1:3210;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 900s;
+        client_max_body_size 20m;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:3210;
         proxy_http_version 1.1;

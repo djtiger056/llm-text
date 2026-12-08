@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>高可用中控台 · 路由与兜底</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/tokens.css" data-ui-style="tokens.css">
+  <link rel="stylesheet" href="/monitor.css">
+  <link rel="stylesheet" href="/monitor-new.css">
+  <link rel="stylesheet" href="/ha.css">
+</head>
+<body class="admin mon ha" data-page="ha">
+<div class="ha-wrap">
+  <div class="mon-alert" id="fileWarn" hidden>
+    当前是本地文件预览（file://），接口和跳转都不可用。请用 <b>http://localhost:3210/ha.html</b> 打开。
+  </div>
+
+  <header class="ha-statusbar" aria-label="高可用全局状态">
+    <div class="ha-live"><i class="ha-live-dot" id="liveDot"></i><span id="liveText">连接中</span></div>
+    <div class="ha-sysbadge" id="sysBadge">系统自检中</div>
+    <div class="ha-kpis" id="kpis"></div>
+    <div class="ha-sb-controls">
+      <button class="mon-btn sm" type="button" id="refreshBtn">刷新</button>
+      <button class="mon-btn sm primary" type="button" id="openCreate">＋ 新建服务</button>
+      <a class="mon-btn sm" href="/monitor.html">渠道监控</a>
+    </div>
+    <div class="ha-sb-meta">
+      <span class="ha-updated">更新 <b id="updatedAt">—</b></span>
+      <span class="ha-clock" id="clock">--:--:--</span>
+    </div>
+  </header>
+
+  <section class="ha-endpoint" aria-label="对外调用方式">
+    <div class="ha-endpoint-main">
+      <span class="ha-endpoint-tag">OPENAI COMPATIBLE</span>
+      <code id="endpointText">/v1</code>
+      <button class="ha-linkbtn" type="button" id="copyEndpoint">复制 Base URL</button>
+    </div>
+    <p>客户端只认一个 <code>base_url</code> 和一个 <code>model</code>；内部按链路逐级转移，调用方无感。</p>
+  </section>
+
+  <main class="ha-main">
+    <aside class="ha-rail">
+      <section class="ha-panel ha-queue-panel">
+        <div class="ha-panel-head">
+          <h2>待处理</h2>
+          <span class="ha-count" id="queueCount">0</span>
+        </div>
+        <div class="ha-queue" id="queueList"></div>
+      </section>
+
+      <section class="ha-panel ha-sug-panel">
+        <div class="ha-panel-head">
+          <h2>可组合为高可用</h2>
+          <span class="ha-count" id="sugCount">0</span>
+        </div>
+        <p class="ha-panel-note">监控里同名模型出现在多个渠道时，可直接组成一条兜底链路。</p>
+        <div class="ha-sug-list" id="sugList"></div>
+      </section>
+
+      <section class="ha-panel ha-feed-panel">
+        <div class="ha-panel-head">
+          <h2>最近事件</h2>
+          <span class="ha-count" id="feedCount">0</span>
+        </div>
+        <div class="ha-feed" id="feedList"></div>
+      </section>
+    </aside>
+
+    <section class="ha-panel ha-matrix">
+      <div class="ha-panel-head">
+        <h2>对外服务 × 路由链路</h2>
+        <div class="ha-chips" id="stateFilters" role="group" aria-label="按状态筛选服务"></div>
+        <input class="ha-search" id="svcSearch" type="search" placeholder="搜索服务 / 模型 / 渠道…" aria-label="搜索服务" autocomplete="off">
+        <span class="ha-count" id="svcCount">0</span>
+      </div>
+      <div class="ha-rows" id="serviceList"></div>
+      <div class="ha-empty" id="serviceEmpty" hidden>
+        <h3>还没有对外服务</h3>
+        <p>新建一个虚拟模型，把多个渠道的同名模型按优先级接进来。对外只暴露一个 <code>model</code>，内部自动逐级兜底。</p>
+        <div class="ha-empty-actions">
+          <button class="mon-btn primary" type="button" id="emptyCreate">＋ 新建高可用服务</button>
+          <a class="mon-btn" href="/monitor.html">去接入渠道</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <section class="ha-bottom" aria-label="可用率与切换趋势">
+    <div class="ha-panel ha-heat" id="heatPanel" aria-label="24 小时可用率"></div>
+    <div class="ha-panel ha-trend" id="trendPanel" aria-label="切换与恢复趋势"></div>
+  </section>
+
+  <section class="ha-panel ha-log" aria-label="运行日志">
+    <div class="ha-panel-head">
+      <div class="mon-tabs" role="tablist" aria-label="高可用日志">
+        <button class="mon-tab on" type="button" data-tab="chain" role="tab" aria-selected="true">调用链</button>
+        <button class="mon-tab" type="button" data-tab="events" role="tab" aria-selected="false">故障与恢复</button>
+      </div>
+      <div class="ha-filters" id="chainFilters">
+        <select class="mon-select" id="chainService" aria-label="按服务筛选"><option value="">全部服务</option></select>
+        <select class="mon-select" id="chainStatus" aria-label="按结果筛选">
+          <option value="">全部结果</option>
+          <option value="ok">成功</option>
+          <option value="failed">失败</option>
+        </select>
+        <select class="mon-select" id="chainHours" aria-label="时间范围">
+          <option value="1">近 1 小时</option>
+          <option value="24" selected>近 24 小时</option>
+          <option value="168">近 7 天</option>
+          <option value="720">近 30 天</option>
+          <option value="0">全部</option>
+        </select>
+        <button class="mon-btn sm" type="button" id="chainRefresh">刷新</button>
+      </div>
+      <div class="ha-filters" id="eventFilters" hidden>
+        <select class="mon-select" id="eventService" aria-label="按服务筛选事件"><option value="">全部服务</option></select>
+        <select class="mon-select" id="eventType" aria-label="按类型筛选事件">
+          <option value="">全部类型</option>
+          <option value="member_down">判定故障</option>
+          <option value="member_probe_fail">探测熔断</option>
+          <option value="runtime_eject">运行时熔断</option>
+          <option value="member_recover">恢复</option>
+          <option value="failover">失败转移</option>
+          <option value="all_failed">全部失败</option>
+        </select>
+        <select class="mon-select" id="eventHours" aria-label="事件时间范围">
+          <option value="24">近 24 小时</option>
+          <option value="72" selected>近 3 天</option>
+          <option value="168">近 7 天</option>
+          <option value="720">近 30 天</option>
+        </select>
+        <button class="mon-btn sm" type="button" id="eventRefresh">刷新</button>
+      </div>
+    </div>
+
+    <div id="chainPane">
+      <div class="ha-table-wrap">
+        <table class="ha-table">
+          <thead>
+            <tr>
+              <th style="width:88px;">时间</th>
+              <th>服务 / 对外模型</th>
+              <th style="width:88px;">结果</th>
+              <th>调用链</th>
+              <th style="width:104px;">耗时</th>
+              <th style="width:66px;">来源</th>
+              <th style="width:48px;"></th>
+            </tr>
+          </thead>
+          <tbody id="chainBody"></tbody>
+        </table>
+      </div>
+      <div class="ha-empty slim" id="chainEmpty" hidden>
+        <h3>还没有调用记录</h3>
+        <p>用 OpenAI 兼容客户端请求 <code>/v1/chat/completions</code>，或在服务行上点「自测」跑一次故障转移演练。</p>
+      </div>
+    </div>
+
+    <div id="eventsPane" hidden>
+      <div class="ha-timeline" id="eventList"></div>
+      <div class="ha-empty slim" id="eventEmpty" hidden>
+        <h3>没有故障与恢复事件</h3>
+        <p>渠道探测失败、临时熔断、恢复、失败转移和全部失败都会记录在这里。</p>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- 新建 / 编辑服务 -->
+<div class="mon-drawer" id="editor" hidden>
+  <div class="mon-drawer-mask" data-close></div>
+  <aside class="mon-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="editorTitle">
+    <div class="mon-drawer-head">
+      <div>
+        <h2 id="editorTitle">新建高可用服务</h2>
+        <p class="mon-hint" id="editorHint">对外模型名必须是客户端请求里填的 model；成员按优先级从上到下尝试。</p>
+      </div>
+      <button class="mon-icon-btn" type="button" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="mon-drawer-body">
+      <div class="form-grid">
+        <div class="m-field c8"><label>服务名称</label><input class="m-input" id="f-name" placeholder="例如：GLM 5.3 主备" autocomplete="off"></div>
+        <div class="m-field c4"><label>对外模型名</label><input class="m-input" id="f-model" placeholder="glm-5.3" spellcheck="false" autocomplete="off"></div>
+        <div class="m-field c4"><label>调度策略</label>
+          <select class="m-select" id="f-strategy">
+            <option value="ordered">按顺序（主备）</option>
+            <option value="round_robin">轮询</option>
+            <option value="weighted">按权重</option>
+            <option value="fastest">最快优先</option>
+          </select>
+        </div>
+        <div class="m-field c4"><label>单次超时（毫秒）</label><input class="m-input" id="f-timeout" type="number" min="3000" max="600000" step="1000" value="120000"></div>
+        <div class="m-field c4"><label>熔断冷却（秒）</label><input class="m-input" id="f-cooldown" type="number" min="0" max="3600" step="5" value="60"></div>
+        <div class="m-field c12"><label>备注</label><input class="m-input" id="f-notes" placeholder="例如：主力走直连，备用走中转" maxlength="500"></div>
+      </div>
+
+      <div class="ha-switches">
+        <label class="mon-check"><input type="checkbox" id="f-enabled" checked> 启用服务</label>
+        <label class="mon-check"><input type="checkbox" id="f-token" checked> 要求 API Key</label>
+        <label class="mon-check"><input type="checkbox" id="f-skipdown" checked> 探测故障的成员直接跳过</label>
+      </div>
+      <p class="mon-hint ha-token-hint" id="tokenHint">创建后会生成一把 <code>sk-ha-</code> 密钥，只展示一次。</p>
+
+      <div class="ha-editor-section">
+        <div class="ha-section-head">
+          <h3>路由成员 <span id="memberCount">0</span></h3>
+          <span class="mon-hint">从上到下尝试；权重只在「按权重」策略下生效</span>
+        </div>
+        <div class="ha-member-list" id="memberList"></div>
+        <div class="ha-add-member">
+          <select class="mon-select" id="targetPick" aria-label="选择要加入的模型目标"></select>
+          <button class="mon-btn" type="button" id="addMember">＋ 添加成员</button>
+        </div>
+        <p class="mon-hint" id="memberEmptyHint">还没有成员。先从下面的列表里挑一个已接入监控的渠道模型。</p>
+      </div>
+
+      <div class="form-actions">
+        <button class="mon-btn primary" type="button" id="saveService">保存服务</button>
+        <button class="mon-btn" type="button" data-close>取消</button>
+        <button class="mon-btn" type="button" id="rotateToken" hidden>重置密钥</button>
+        <span class="mon-hint ha-save-hint" id="saveHint"></span>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- 故障转移测试 -->
+<div class="mon-drawer" id="testDrawer" hidden>
+  <div class="mon-drawer-mask" data-close></div>
+  <aside class="mon-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="testTitle">
+    <div class="mon-drawer-head">
+      <div>
+        <h2 id="testTitle">高可用自测</h2>
+        <p class="mon-hint" id="testHint">发一次真实的小请求，按当前路由顺序走一遍；勾选成员可以模拟它故障，不会请求该上游。</p>
+      </div>
+      <button class="mon-icon-btn" type="button" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="mon-drawer-body">
+      <div class="form-grid">
+        <div class="m-field c8"><label>测试提示词</label><input class="m-input" id="t-prompt" value="只回复 OK" autocomplete="off"></div>
+        <div class="m-field c4"><label>max_tokens</label><input class="m-input" id="t-max" type="number" min="1" max="512" value="64"></div>
+      </div>
+
+      <div class="ha-editor-section">
+        <div class="ha-section-head"><h3>模拟故障</h3><span class="mon-hint">勾选后这次请求会跳过该成员，用来演练降级路径</span></div>
+        <div class="ha-sim-list" id="simList"></div>
+      </div>
+
+      <div class="form-actions">
+        <button class="mon-btn primary" type="button" id="runTest">开始测试</button>
+        <button class="mon-btn" type="button" data-close>关闭</button>
+      </div>
+
+      <div class="ha-test-result" id="testResult" hidden>
+        <div class="ha-test-summary" id="testSummary"></div>
+        <div class="ha-chain" id="testChain"></div>
+        <pre class="ha-test-output" id="testOutput"></pre>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- 服务诊断 -->
+<div class="mon-drawer" id="diagDrawer" hidden>
+  <div class="mon-drawer-mask" data-close></div>
+  <aside class="mon-drawer-panel ha-diag-panel" role="dialog" aria-modal="true" aria-labelledby="diagTitle">
+    <div class="mon-drawer-head">
+      <div>
+        <h2 id="diagTitle">服务诊断</h2>
+        <p class="mon-hint" id="diagSub"></p>
+      </div>
+      <button class="mon-icon-btn" type="button" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="mon-drawer-body" id="diagBody"></div>
+    <div class="ha-diag-foot">
+      <button class="mon-btn primary" type="button" id="diagTest">自测</button>
+      <button class="mon-btn" type="button" id="diagEdit">编辑</button>
+      <button class="mon-btn" type="button" id="diagToggle">停用服务</button>
+      <button class="mon-btn danger" type="button" id="diagDelete">删除</button>
+      <button class="mon-btn" type="button" data-close style="margin-left:auto;">关闭</button>
+    </div>
+  </aside>
+</div>
+
+<!-- 调用详情 -->
+<div class="m-modal" id="detailModal" hidden>
+  <div class="m-modal-card" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <div class="m-modal-head">
+      <h3 id="detailTitle">调用链详情</h3>
+      <button class="m-modal-close" type="button" id="detailClose" aria-label="关闭">×</button>
+    </div>
+    <div class="m-modal-body" id="detailBody"></div>
+  </div>
+</div>
+
+<!-- 新密钥只展示一次 -->
+<div class="m-modal ha-token-modal" id="tokenModal" hidden>
+  <div class="m-modal-card" role="dialog" aria-modal="true" aria-labelledby="tokenTitle">
+    <div class="m-modal-head">
+      <h3 id="tokenTitle">服务密钥</h3>
+      <button class="m-modal-close" type="button" id="tokenClose" aria-label="关闭">×</button>
+    </div>
+    <div class="m-modal-body">
+      <p class="mon-hint" style="margin-top:0;">这把 Key 只在这里展示一次，请立即复制保存。重置后旧 Key 会立刻失效。</p>
+      <div class="ha-token-row">
+        <input class="m-input" id="tokenValue" readonly spellcheck="false">
+        <button class="mon-btn primary" type="button" id="copyToken">复制</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/shared.js"></script>
+<script src="/ha.js" defer></script>
+<script src="/ui/icons.js" defer></script>
+<script src="/ui/shell.js" defer></script>
+</body>
+</html>
