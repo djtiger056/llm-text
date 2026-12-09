@@ -6,7 +6,7 @@
   })();
   const API = '/api/monitor';
 
-  /* 测速页与本页同源：令牌、渠道表都放在 localStorage，两边共用 */
+  /* 本端浏览器缓存；跨端口的测速渠道通过 /api/channels 读取。 */
   const SPEED_KEY = 'llm-channels-v1';
   const TOKEN_KEY = 'llm-monitor-token-v1';
 
@@ -866,10 +866,33 @@
   });
 
   /* ---------- 从本机浏览器导入（同样是选择器，且导入后默认停用） ---------- */
-  function readLocalRecords() {
-    let list = [];
-    try { list = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]'); } catch { list = []; }
-    return Array.isArray(list) ? list.filter((c) => c && c.url && c.model) : [];
+  async function readImportRecords() {
+    let local = [];
+    try { local = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]'); } catch { /* 缓存不可用 */ }
+    const records = new Map();
+    const add = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const record of list) {
+        if (!record || !record.url || !record.model) continue;
+        const key = speedKey(record.url, record.model, record.apiKey);
+        if (!records.has(key)) records.set(key, record);
+      }
+    };
+    add(local);
+
+    // 不同端口的浏览器缓存独立，共用服务端的测速渠道档案。
+    try {
+      const res = await fetch('/api/channels', { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (!Array.isArray(data.records)) throw new Error('渠道档案格式错误');
+      add(data.records);
+    } catch (err) {
+      const message = '读取服务端渠道档案失败：' + err.message;
+      if (!records.size) throw new Error(message);
+      toast(message + '，目前显示本端缓存', 'err');
+    }
+    return Array.from(records.values());
   }
 
   function openLocalImportPicker() {
@@ -877,8 +900,8 @@
   }
 
   async function loadLocalImportPicker() {
-    const records = readLocalRecords();
-    if (!records.length) return toast('本机浏览器里没有已保存的渠道', 'err');
+    const records = await readImportRecords();
+    if (!records.length) return toast('没有已保存的测速渠道', 'err');
     if (!window.LLMCommon || typeof LLMCommon.openChannelPicker !== 'function') {
       return toast('选择器脚本没加载出来，刷新页面再试', 'err');
     }
