@@ -17,6 +17,17 @@ const MAX_BODY = 64 * 1024;
 /** 原始返回的硬上限；设置里的 rawLimit 通常更小，这里只防止把整包 HTML 带进内存 */
 const RAW_CAP = 20000;
 
+/**
+ * L3 的两段超时：
+ *
+ * - 响应头之前（DNS/TCP/TLS + 首包）沿用配置的 timeout，真连不上要尽快暴露；
+ * - 一旦上游开始回响应，就按「流式总预算」放行到 120s，和测速页 /api/test 的
+ *   120s 口径对齐。否则中转站偶发的 30~60s 思考/排队会被监控判成「超时故障」，
+ *   而用户手动测速明明能成功 —— 这是两个页面结论不一致的主要来源。
+ */
+const L3_TOTAL_MIN_MS = 120000;
+const L3_TOTAL_MAX_MS = 180000;
+
 function timeoutError(ms) {
   const err = new Error(`请求超时（${ms}ms）`);
   err.code = 'ETIMEDOUT';
@@ -427,7 +438,7 @@ function normalizeAnthropicEvent(obj) {
   return null;
 }
 
-export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8, prompt, timeoutMs = 30000, slowTtftMs = 8000 }) {
+export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 512, prompt, timeoutMs = 30000, streamTimeoutMs, slowTtftMs = 8000 }) {
   const t0 = performance.now();
   let endpoint;
   try {
@@ -436,17 +447,44 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
     return { ...emptyResult('l3', 0), error_kind: 'bad_url', error_msg: '渠道地址不是合法 URL' };
   }
   const body = buildL3Body({ provider, model, maxTokens, prompt, endpoint });
-  const metrics = new StreamMetrics(performance.now());
+  const metrics = new StreamMetrics(t0);
   let errorMsg = '';
   let finishReason = null;
 
+  const headersBudgetMs = Math.max(100, Number(timeoutMs) || 30000);
+  // 显式传入 streamTimeoutMs 时以它为准（测试/特殊场景）；否则按 120s 下限放行慢流
+  const totalBudgetMs = streamTimeoutMs != null
+    ? Math.min(L3_TOTAL_MAX_MS, Math.max(100, Number(streamTimeoutMs) || 100))
+    : Math.min(L3_TOTAL_MAX_MS, Math.max(L3_TOTAL_MIN_MS, Number(timeoutMs) || 0));
+
+  const controller = new AbortController();
+  let phase = 'headers';
+  let abortPhase = '';
+  let headersMs = null;
+  const abortWith = (why) => {
+    if (controller.signal.aborted) return;
+    abortPhase = why;
+    controller.abort();
+  };
+  let headersTimer = setTimeout(() => abortWith('headers'), headersBudgetMs);
+  let totalTimer = null;
+  headersTimer.unref?.();
+  let res = null;
+
   try {
-    const res = await fetch(endpoint, {
+    res = await fetch(endpoint, {
       method: 'POST',
       headers: buildHeaders(provider, apiKey),
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: controller.signal
     });
+    headersMs = Math.round(performance.now() - t0);
+    clearTimeout(headersTimer);
+    headersTimer = null;
+    if (abortPhase === 'headers') abortPhase = '';
+    phase = 'stream';
+    totalTimer = setTimeout(() => abortWith('total'), Math.max(1000, totalBudgetMs - headersMs));
+    totalTimer.unref?.();
 
     const contentType = res.headers.get('content-type') || '';
     if (!res.ok) {
@@ -507,7 +545,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         ok: alive,
         state: !alive ? 'down' : (final.contentChars ? (final.ttft && final.ttft > slowTtftMs ? 'degraded' : 'up') : 'degraded'),
         http_status: res.status,
-        ttft_ms: null,
+        ttft_ms: final.contentChars ? final.ttft : null,
         total_ms: final.totalTime,
         tokens_in: final.inputTokens || null,
         tokens_out: final.outputTokens || null,
@@ -515,7 +553,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         error_msg: !alive ? (errorMsg || (finishReason === 'length' ? 'max_tokens 太小或思考占用配额，没有生成正文' : '上游返回空内容')) : (final.contentChars ? '' : '只返回 reasoning 内容，没有正文'),
         sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
         raw: text.slice(0, RAW_CAP),
-        flags: { streamFallback: true, reasoningOnly: !final.contentChars && final.reasoningChars > 0, finishReason, contentChars: final.contentChars, reasoningChars: final.reasoningChars, model: data?.model || '' }
+        flags: { streamFallback: true, reasoningOnly: !final.contentChars && final.reasoningChars > 0, finishReason, contentChars: final.contentChars, reasoningChars: final.reasoningChars, model: data?.model || '', headersMs }
       };
     }
 
@@ -612,16 +650,60 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 8,
         contentChars: final.contentChars,
         reasoningChars: final.reasoningChars,
         firstChunk: final.firstChunk,
-        chunkCount: final.chunkCount
+        chunkCount: final.chunkCount,
+        headersMs,
+        answerTtftMs: final.answerTtft,
+        thinkingTtftMs: final.thinkingTtft,
+        budgetMs: totalBudgetMs
       }
     };
   } catch (err) {
-    const netErr = classifyNetworkError(err, timeoutMs);
+    clearTimeout(headersTimer);
+    clearTimeout(totalTimer);
+    // 上游已经回了响应头、只是流太慢被总预算截断：这是「慢」，不是「连不上」。
+    // 之前统一按 timeout/down 处理，监控页会把偶发 30~60s 的慢渠道直接标成故障。
+    if (controller.signal.aborted && phase === 'stream') {
+      const final = metrics.finalize();
+      const alive = final.contentChars > 0 || final.reasoningChars > 0;
+      const errorKind = alive ? 'slow_stream' : 'no_first_token';
+      const errorText = alive
+        ? `上游已开始输出，但 ${totalBudgetMs}ms 内流未结束（已截断；响应头 ${headersMs}ms 到达）`
+        : `上游 HTTP ${res?.status ?? '?'} 已响应，但 ${totalBudgetMs}ms 内没有输出任何 token`;
+      return {
+        level: 'l3',
+        ok: alive,
+        state: 'degraded',
+        http_status: res?.status ?? null,
+        ttft_ms: final.contentChars ? final.ttft : null,
+        total_ms: final.totalTime,
+        tokens_in: final.inputTokens || null,
+        tokens_out: final.outputTokens || null,
+        error_kind: errorKind,
+        error_msg: errorText,
+        sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
+        raw: '',
+        flags: {
+          aborted: abortPhase || 'total',
+          headersMs,
+          budgetMs: totalBudgetMs,
+          contentChars: final.contentChars,
+          reasoningChars: final.reasoningChars,
+          answerTtftMs: final.answerTtft,
+          thinkingTtftMs: final.thinkingTtft,
+          chunkCount: final.chunkCount
+        }
+      };
+    }
+    const netErr = classifyNetworkError(err, controller.signal.aborted ? headersBudgetMs : timeoutMs);
     return {
       ...emptyResult('l3', Math.round(performance.now() - t0)),
       error_kind: netErr.kind,
-      error_msg: netErr.msg
+      error_msg: netErr.msg,
+      flags: { aborted: abortPhase || null, headersMs, budgetMs: totalBudgetMs }
     };
+  } finally {
+    clearTimeout(headersTimer);
+    clearTimeout(totalTimer);
   }
 }
 
@@ -724,7 +806,8 @@ export async function runProbe(level, ctx) {
     allowPrivate: ctx.allowPrivate,
     maxTokens: ctx.maxTokens,
     prompt: ctx.prompt,
-    slowTtftMs: ctx.slowTtftMs
+    slowTtftMs: ctx.slowTtftMs,
+    streamTimeoutMs: ctx.streamTimeoutMs
   };
   if (level === 'l1') return probeL1(opts);
   if (level === 'l2') return probeL2(opts);

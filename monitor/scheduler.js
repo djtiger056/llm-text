@@ -160,7 +160,7 @@ export class MonitorScheduler {
       model: t.model,
       // 模型自己的 timeout_ms 优先；老数据是 30000 时也允许全局设置兜底调整
       timeoutMs: Number(t.timeout_ms) || Number(settings.probeTimeoutMs) || 30000,
-      maxTokens: Number(t.max_tokens) || 8,
+      maxTokens: Number(t.max_tokens) || 512,
       prompt: settings.probePrompt,
       slowTtftMs: settings.slowTtftMs,
       allowPrivate: settings.allowPrivate

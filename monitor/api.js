@@ -487,7 +487,7 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       apiKey: String(b.apiKey || ''),
       model: String(b.model),
       timeoutMs: Math.min(180000, Math.max(1000, Number(b.timeoutMs) || settings.probeTimeoutMs || 30000)),
-      maxTokens: Math.min(512, Math.max(1, Number(b.maxTokens) || 8)),
+      maxTokens: Math.min(512, Math.max(1, Number(b.maxTokens) || 512)),
       prompt: settings.probePrompt,
       slowTtftMs: settings.slowTtftMs,
       allowPrivate: settings.allowPrivate

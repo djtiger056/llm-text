@@ -227,7 +227,7 @@
       models: $('f-models').value.trim(),
       intervalSec: Number($('f-interval').value) || 300,
       timeoutMs: Number($('f-timeout').value) || 30000,
-      maxTokens: Number($('f-max').value) || 8,
+      maxTokens: Number($('f-max').value) || 512,
       levels
     };
   }
@@ -246,7 +246,7 @@
     editingProbeBaseline = {};
     $('f-interval').value = 300;
     $('f-timeout').value = 30000;
-    $('f-max').value = 8;
+    $('f-max').value = 512;
     ['l1', 'l2', 'l3'].forEach((l) => { $('lv-' + l).checked = true; });
     $('lv-l4').checked = false;
     $('cancelEdit').hidden = true;

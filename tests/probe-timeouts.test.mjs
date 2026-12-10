@@ -1,0 +1,133 @@
+/**
+ * L3 超时语义回归：
+ *
+ * 1) 上游偶发慢流/慢思考时，测速页 120s 能成功，监控也必须给同样的机会，
+ *    不能拿 30s 一刀切判成 timeout/down；
+ * 2) 只有「响应头之前」连不上才叫超时；
+ * 3) 响应头已到、流被预算截断时，归类为 slow_stream / no_first_token，状态是降级而不是故障；
+ * 4) 探测默认 max_tokens 不能是 8（思考模型会把预算烧光，只剩空正文）。
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { probeL3 } from '../monitor/probe.js';
+
+function listen(handler) {
+  return new Promise((resolve) => {
+    const server = createServer(handler);
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ server, baseUrl: `http://127.0.0.1:${server.address().port}/v1` });
+    });
+  });
+}
+
+function sseChunk(content) {
+  return `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content } }] })}\n\n`;
+}
+
+test('L3 正常流式：成功且默认预算 120s、max_tokens 512', async () => {
+  let seenBody = null;
+  const { server, baseUrl } = await listen((req, res) => {
+    let raw = '';
+    req.on('data', (d) => { raw += d; });
+    req.on('end', () => {
+      seenBody = JSON.parse(raw);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sseChunk('OK'));
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  try {
+    const r = await probeL3({ baseUrl, provider: 'openai', apiKey: 'test', model: 'gemini-3.8-flash', timeoutMs: 30000 });
+    assert.equal(r.ok, true);
+    assert.equal(r.state, 'up');
+    assert.equal(seenBody.max_tokens, 512);
+    assert.equal(r.flags.budgetMs, 120000, '响应头后的总预算应至少 120s，与测速页一致');
+    assert.ok(r.flags.headersMs != null);
+  } finally {
+    server.close();
+  }
+});
+
+test('L3 响应头后迟迟无 token：降级为“响应后无首包”，而不是连接超时/故障', async () => {
+  const { server, baseUrl } = await listen((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      // 故意什么都不发，模拟中转站排队 / 思考中
+    });
+  });
+  try {
+    const r = await probeL3({ baseUrl, provider: 'openai', apiKey: 'test', model: 'gemini-3.8-flash', timeoutMs: 1000, streamTimeoutMs: 300 });
+    assert.equal(r.ok, false);
+    assert.equal(r.state, 'degraded', '已收到响应头不算连不上，不能标成 down');
+    assert.equal(r.error_kind, 'no_first_token');
+    assert.equal(r.http_status, 200);
+    assert.ok(r.flags.headersMs != null);
+    assert.equal(r.flags.budgetMs, 300);
+  } finally {
+    server.close();
+  }
+});
+
+test('L3 慢思考后正常完成：按首包慢阈值降级，但保留成功内容', async () => {
+  const { server, baseUrl } = await listen((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      setTimeout(() => {
+        res.write(sseChunk('OK'));
+        res.end('data: [DONE]\n\n');
+      }, 400);
+    });
+  });
+  try {
+    const r = await probeL3({ baseUrl, provider: 'openai', apiKey: 'test', model: 'gemini-3.8-flash', timeoutMs: 2000, streamTimeoutMs: 5000, slowTtftMs: 100 });
+    assert.equal(r.ok, true);
+    assert.equal(r.state, 'degraded');
+    assert.equal(r.error_kind, 'slow');
+    assert.equal(r.sample, 'OK');
+    assert.ok(r.ttft_ms >= 350);
+  } finally {
+    server.close();
+  }
+});
+
+test('L3 流被总预算截断但已有内容：slow_stream + degraded，不能算故障', async () => {
+  const { server, baseUrl } = await listen((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+      res.write(sseChunk('OK'));
+      // 之后挂住不结束
+    });
+  });
+  try {
+    const r = await probeL3({ baseUrl, provider: 'openai', apiKey: 'test', model: 'gemini-3.8-flash', timeoutMs: 1000, streamTimeoutMs: 300 });
+    assert.equal(r.ok, true);
+    assert.equal(r.state, 'degraded');
+    assert.equal(r.error_kind, 'slow_stream');
+    assert.equal(r.sample, 'OK');
+  } finally {
+    server.close();
+  }
+});
+
+test('L3 响应头前完全没响应：才判超时/故障', async () => {
+  const { server, baseUrl } = await listen((req, res) => {
+    req.resume();
+    // 不写响应头，占住连接
+  });
+  try {
+    const r = await probeL3({ baseUrl, provider: 'openai', apiKey: 'test', model: 'gemini-3.8-flash', timeoutMs: 200 });
+    assert.equal(r.ok, false);
+    assert.equal(r.state, 'down');
+    assert.equal(r.error_kind, 'timeout');
+    assert.equal(r.http_status, null);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});

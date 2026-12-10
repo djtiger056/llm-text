@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS targets (
   model TEXT NOT NULL,
   interval_sec INTEGER NOT NULL DEFAULT 300,
   timeout_ms INTEGER NOT NULL DEFAULT 30000,
-  max_tokens INTEGER NOT NULL DEFAULT 8,
+  max_tokens INTEGER NOT NULL DEFAULT 512,
   levels TEXT NOT NULL DEFAULT 'l1,l2,l3',
   deep_interval_sec INTEGER NOT NULL DEFAULT 21600,
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -412,7 +412,7 @@ export class MonitorStore {
       String(input.model || '').trim(),
       Math.round(clampNumber(input.intervalSec, 30, 86400, 300)),
       Math.round(clampNumber(input.timeoutMs, 1000, 180000, 30000)),
-      Math.round(clampNumber(input.maxTokens, 1, 512, 8)),
+      Math.round(clampNumber(input.maxTokens, 1, 512, 512)),
       String(input.levels || 'l1,l2,l3'),
       Math.round(clampNumber(input.deepIntervalSec, 600, 604800, 21600)),
       input.enabled === false ? 0 : 1,
@@ -822,7 +822,7 @@ export class MonitorStore {
         intervalSec: opts.intervalSec || 300,
         // 导入的渠道没有自己的超时设置，沿用全局默认
         timeoutMs: opts.timeoutMs,
-        maxTokens: Number(rec.maxTokens) || 8
+        maxTokens: Number(rec.maxTokens) || 512
       });
       result.targets++;
       result.items.push({ channelId: channel.id, channel: channel.name, model, status: 'created' });

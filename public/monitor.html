@@ -96,8 +96,8 @@
         <div class="m-field c3"><label>分组</label><input class="m-input" id="f-group" placeholder="默认"></div>
         <div class="m-field c6"><label>模型（逗号分隔，可一次加多个）</label><input class="m-input" id="f-models" placeholder="gpt-5.5, claude-opus-4.8"></div>
         <div class="m-field c3"><label>探测间隔（秒）</label><input class="m-input" id="f-interval" type="number" min="30" value="300"></div>
-        <div class="m-field c3"><label>超时（毫秒）</label><input class="m-input" id="f-timeout" type="number" min="1000" value="30000"></div>
-        <div class="m-field c3"><label>max_tokens</label><input class="m-input" id="f-max" type="number" min="1" max="512" value="8"></div>
+        <div class="m-field c3"><label title="只限制 DNS/TCP/TLS 与响应头之前的等待；上游开始响应后按流式总预算（至少 120s）放行">连不上超时（毫秒）</label><input class="m-input" id="f-timeout" type="number" min="1000" value="30000"></div>
+        <div class="m-field c3"><label>max_tokens</label><input class="m-input" id="f-max" type="number" min="1" max="512" value="512"></div>
         <div class="m-field c3"><label>探测层级</label>
           <div class="level-box">
             <label><input type="checkbox" id="lv-l1" checked> L1 连通</label>
@@ -218,7 +218,7 @@
         <div class="m-field"><label>连续成功多少次算恢复</label><input class="m-input" id="s-recover" type="number" min="1" max="10"></div>
         <div class="m-field"><label>首包慢阈值（毫秒）</label><input class="m-input" id="s-slow" type="number" min="500" max="120000"></div>
         <div class="m-field"><label>告警静默（秒）</label><input class="m-input" id="s-silence" type="number" min="0" max="86400"></div>
-        <div class="m-field"><label>探测超时（毫秒）</label><input class="m-input" id="s-timeout" type="number" min="3000" max="300000" step="1000"></div>
+        <div class="m-field"><label title="只限制响应头之前的等待；上游开始响应后按流式总预算（至少 120s）放行，避免慢思考模型被误判超时">探测超时（毫秒，响应头前）</label><input class="m-input" id="s-timeout" type="number" min="3000" max="300000" step="1000"></div>
         <div class="m-field"><label>原始返回上限（字符）</label><input class="m-input" id="s-rawlimit" type="number" min="200" max="20000" step="100"></div>
         <div class="m-field"><label>默认探测间隔（秒，新渠道）</label><input class="m-input" id="s-interval" type="number" min="30" max="86400"></div>
         <div class="m-field"><label>故障复探间隔（秒）</label><input class="m-input" id="s-downinterval" type="number" min="15" max="3600"></div>

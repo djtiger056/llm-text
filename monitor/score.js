@@ -23,6 +23,8 @@ export const ERROR_LABELS = {
   reasoning_only: '只返回思考',
   blocked: '内容被拦截',
   slow: '响应过慢',
+  slow_stream: '流式输出超时',
+  no_first_token: '响应后无首包',
   bad_response: '返回格式异常',
   bad_request: '请求被拒',
   tools_stripped: '工具被剥离',
