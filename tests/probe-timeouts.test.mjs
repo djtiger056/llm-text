@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { probeL3 } from '../monitor/probe.js';
+import { probeL3, classifyNetworkError } from '../monitor/probe.js';
 
 function listen(handler) {
   return new Promise((resolve) => {
@@ -130,4 +130,14 @@ test('L3 响应头前完全没响应：才判超时/故障', async () => {
     server.closeAllConnections?.();
     server.close();
   }
+});
+test('多地址连接失败不再伪造成“请求超时（30000ms）”', () => {
+  const e = new AggregateError([
+    Object.assign(new Error('slow'), { code: 'ETIMEDOUT' }),
+    Object.assign(new Error('no route'), { code: 'ENETUNREACH' })
+  ]);
+  const r = classifyNetworkError(e, 30000);
+  assert.equal(r.kind, 'timeout');
+  assert.match(r.msg, /ETIMEDOUT\/ENETUNREACH|ENETUNREACH\/ETIMEDOUT/);
+  assert.equal(r.msg.includes('30000ms'), false, '真实失败发生在几百毫秒，不能显示配置的 30s');
 });

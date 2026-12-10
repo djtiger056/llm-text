@@ -129,6 +129,15 @@ export function classifyHttp(status, body) {
 
 export function classifyNetworkError(err, ms) {
   if (!err) return { kind: 'network', msg: '未知网络错误' };
+  // Node happy-eyeballs（autoSelectFamily）在多地址都失败时抛 AggregateError，
+  // 里面是每个地址自己的错误。此时配置的 timeout 不是真实耗时，不能拿来当文案。
+  if (Array.isArray(err.errors) && err.errors.length) {
+    const codes = [...new Set(err.errors.map((e) => e && (e.code || e.errno)).filter(Boolean))];
+    return {
+      kind: codes.includes('ETIMEDOUT') ? 'timeout' : 'network',
+      msg: `连接失败（多地址尝试：${codes.join('/') || '未知错误'}）`
+    };
+  }
   if (err.name === 'TimeoutError' || err.name === 'AbortError' || err.code === 'ETIMEDOUT') {
     return { kind: 'timeout', msg: `请求超时（${ms}ms）` };
   }

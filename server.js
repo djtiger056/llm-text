@@ -50,6 +50,16 @@ import { renderReportHtml, reportFileName } from './verify/report.js';
 import { createEvalRouter } from './eval/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * 这台服务器没有 IPv6 默认路由，而到海外中转站的 IPv4 握手常见 250~1200ms。
+ * Node happy-eyeballs 的单地址尝试超时默认只有 250ms，会在真正连上之前就放弃，
+ * 表现为「监控偶发连接超时，手动测速又是好的」。放宽到 1.5s，先连通的地址照旧优先。
+ */
+if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+  net.setDefaultAutoSelectFamilyAttemptTimeout(1500);
+}
+
 const app = express();
 const PORT = process.env.PORT || 3210;
 // LOG_DIR 可覆盖数据目录：测试用临时目录，避免污染仓库内的 logs/
