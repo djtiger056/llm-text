@@ -583,6 +583,7 @@
     $('s-slow').value = settings.slowTtftMs ?? 8000;
     $('s-silence').value = settings.silenceSec ?? 1800;
     $('s-timeout').value = settings.probeTimeoutMs ?? 30000;
+    $('s-stall').value = settings.probeStallFallbackMs ?? 20000;
     $('s-rawlimit').value = settings.rawLimit ?? 4000;
     $('s-interval').value = settings.defaultIntervalSec ?? 300;
     $('s-downinterval').value = settings.downIntervalSec ?? 60;
@@ -1287,6 +1288,7 @@
         slowTtftMs: Number($('s-slow').value),
         silenceSec: Number($('s-silence').value),
         probeTimeoutMs: Number($('s-timeout').value),
+        probeStallFallbackMs: Number($('s-stall').value),
         rawLimit: Number($('s-rawlimit').value),
         defaultIntervalSec: Number($('s-interval').value),
         downIntervalSec: Number($('s-downinterval').value),

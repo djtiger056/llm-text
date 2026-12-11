@@ -490,7 +490,8 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       maxTokens: Math.min(512, Math.max(1, Number(b.maxTokens) || 512)),
       prompt: settings.probePrompt,
       slowTtftMs: settings.slowTtftMs,
-      allowPrivate: settings.allowPrivate
+      allowPrivate: settings.allowPrivate,
+      stallFallbackMs: settings.probeStallFallbackMs
     });
     res.json({
       ok: true,

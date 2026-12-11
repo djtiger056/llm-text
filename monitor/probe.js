@@ -28,6 +28,23 @@ const RAW_CAP = 20000;
 const L3_TOTAL_MIN_MS = 120000;
 const L3_TOTAL_MAX_MS = 180000;
 
+/**
+ * 中转站会有两种完全不同的「回得很慢」，必须分开对待：
+ *
+ *   A. 真在思考/排队：一直有 SSE 注释行（`: keepalive`）或空 delta 心跳，
+ *      内容最后会在 40~70s 一次性到齐（gguu 的 gemini 就是每 10s 一个心跳，
+ *      62s 才发正文）。这种只能等，补发请求纯属多花钱。
+ *
+ *   B. 流被挂死：响应头秒回 200，之后发一两个心跳就彻底静默，等多久都没有 token
+ *      （gguu 的 grok 实测 120s 一个字节都没有）。这种靠「等首包」测不出来。
+ *
+ * 所以看门狗盯的是「静默」而不是「没有 token」：收到响应头后连续这么久
+ * 一个字节都没收到（心跳也算字节），就并行补一条非流式请求，谁先给内容用谁。
+ */
+export const L3_STALL_FALLBACK_MS = 20000;
+/** hedge 请求自己的预算：足够覆盖排队 + 思考，又不会把探测拖到几分钟 */
+const L3_HEDGE_MAX_MS = 60000;
+
 function timeoutError(ms) {
   const err = new Error(`请求超时（${ms}ms）`);
   err.code = 'ETIMEDOUT';
@@ -410,6 +427,9 @@ export async function probeL2({ baseUrl, provider, apiKey, model, timeoutMs = 10
 /* ---------------- L3：最小真实生成 ---------------- */
 
 function buildL3Body({ provider, model, maxTokens, prompt, endpoint }) {
+  // 探测 prompt 保持稳定：加随机后缀会让部分模型复述编号或直接拒答
+  // （grok 实测会回「No. I won't output that exact phrase.」），
+  // 既污染 sample，也让不同时间的探测没法直接比较。
   const text = String(prompt || '只回复 OK').slice(0, 200);
   // 思考模型会先烧思考 token：给太少会只剩 reasoning、没有正文，
   // 被判成「只返回思考」而不是「渠道坏了」。这里按模型类型抬到安全值。
@@ -436,6 +456,38 @@ function buildL3Body({ provider, model, maxTokens, prompt, endpoint }) {
   return body;
 }
 
+/** 非流式兜底响应：取出正文/思考/用量，供 hedge 判定是否「真的回了内容」 */
+function parseNonStreamBody(text) {
+  let data;
+  try { data = JSON.parse(text); } catch { return { ok: false, error: '响应不是 JSON' }; }
+  if (data && data.error) {
+    return { ok: false, error: data.error.message || JSON.stringify(data.error).slice(0, 200) };
+  }
+  const choice = data?.choices?.[0];
+  let content = '';
+  let reasoning = '';
+  if (choice?.message) {
+    content = typeof choice.message.content === 'string' ? choice.message.content : '';
+    reasoning = choice.message.reasoning_content || choice.message.reasoning || choice.message.thinking || '';
+  }
+  // Anthropic 原生：{ content: [{type:'text',text}] }
+  if (!content && Array.isArray(data?.content)) {
+    content = data.content.filter((c) => c && c.type === 'text').map((c) => c.text || '').join('');
+  }
+  const usage = data?.usage || {};
+  const details = usage.completion_tokens_details || usage.output_tokens_details || {};
+  return {
+    ok: true,
+    content,
+    reasoning,
+    finishReason: choice?.finish_reason || data?.stop_reason || null,
+    tokensIn: usage.prompt_tokens || usage.input_tokens || null,
+    tokensOut: usage.completion_tokens || usage.output_tokens || null,
+    reasoningTokens: details.reasoning_tokens || null,
+    model: data?.model || ''
+  };
+}
+
 function normalizeAnthropicEvent(obj) {
   if (!obj || obj.type !== 'content_block_delta' || !obj.delta) return null;
   if (obj.delta.type === 'thinking_delta') {
@@ -447,7 +499,7 @@ function normalizeAnthropicEvent(obj) {
   return null;
 }
 
-export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 512, prompt, timeoutMs = 30000, streamTimeoutMs, slowTtftMs = 8000 }) {
+export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 512, prompt, timeoutMs = 30000, streamTimeoutMs, slowTtftMs = 8000, stallFallbackMs = L3_STALL_FALLBACK_MS }) {
   const t0 = performance.now();
   let endpoint;
   try {
@@ -477,8 +529,54 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
   };
   let headersTimer = setTimeout(() => abortWith('headers'), headersBudgetMs);
   let totalTimer = null;
+  let stallTimer = null;
+  let hedgeController = null;
+  let hedgeResult = null;
+  let hedgePromise = null;
   headersTimer.unref?.();
   let res = null;
+
+  /**
+   * 非流式兜底拿到内容后的统一出口。测速页的首包口径是「请求发出 → 第一个字节」，
+   * 这里用 hedge 请求自己的 headersMs 更接近真实体感，也不要伪装成流式 ttft。
+   * 定义在 try 之前：正常读完流和异常截断两条路径都要用。
+   */
+  const hedgeVerdict = (rescued, extraFlags = {}) => {
+    const contentChars = (rescued.content || '').length;
+    const reasoningChars = (rescued.reasoning || '').length;
+    const ttft = rescued.headersMs;
+    const slow = contentChars > 0 && ttft > slowTtftMs;
+    return {
+      level: 'l3',
+      ok: true,
+      state: slow ? 'degraded' : (contentChars ? 'up' : 'degraded'),
+      http_status: rescued.status,
+      ttft_ms: contentChars ? ttft : null,
+      total_ms: ttft,
+      tokens_in: rescued.tokensIn || null,
+      tokens_out: rescued.tokensOut || null,
+      error_kind: contentChars ? (slow ? 'slow' : null) : 'reasoning_only',
+      error_msg: contentChars
+        ? (slow ? `首包 ${ttft}ms（流式挂起，改用非流式兜底），超过阈值 ${slowTtftMs}ms` : '')
+        : '只返回 reasoning 内容，没有正文',
+      sample: (rescued.content || rescued.reasoning || '').slice(0, 80),
+      raw: rescued.raw || '',
+      flags: {
+        hedge: true,
+        hedgeAtMs: rescued.at,
+        finishReason: rescued.finishReason,
+        contentChars,
+        reasoningChars,
+        reasoningOnly: !contentChars && reasoningChars > 0,
+        headersMs,
+        answerTtftMs: contentChars ? ttft : null,
+        thinkingTtftMs: reasoningChars ? ttft : null,
+        budgetMs: totalBudgetMs,
+        stallFallbackMs,
+        ...extraFlags
+      }
+    };
+  };
 
   try {
     res = await fetch(endpoint, {
@@ -494,6 +592,69 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     phase = 'stream';
     totalTimer = setTimeout(() => abortWith('total'), Math.max(1000, totalBudgetMs - headersMs));
     totalTimer.unref?.();
+
+    /**
+     * 卡流看门狗盯「静默」而不是「没有 token」：
+     *
+     * - 上游每 10s 发一个 `: keepalive` 心跳、62s 才吐正文（gguu-gemini）→ 一直有字节，
+     *   看门狗不触发，老老实实等，不会多打一条付费请求；
+     * - 上游回完响应头和一两拍心跳就彻底静默（gguu-grok）→ 静默超过阈值，
+     *   并行补一条非流式请求，谁先给出内容用谁。
+     *
+     * 只有「还没有任何 token」时才补发：已经出字再挂住属于慢流，补发等于整段重跑。
+     */
+    const startHedge = () => {
+      stallTimer = null;
+      if (hedgeController || metrics.chunkCount > 0) return;
+      hedgeController = new AbortController();
+      const hedgeT0 = performance.now();
+      const hedgeTimer = setTimeout(() => hedgeController.abort(), L3_HEDGE_MAX_MS);
+      hedgeTimer.unref?.();
+      const hedgeBody = { ...body, stream: false };
+      hedgePromise = fetch(endpoint, {
+        method: 'POST',
+        headers: buildHeaders(provider, apiKey),
+        body: JSON.stringify(hedgeBody),
+        signal: hedgeController.signal
+      }).then(async (r) => {
+        const text = await r.text();
+        const parsed = parseNonStreamBody(text);
+        if (!parsed.ok || (!parsed.content && !parsed.reasoning)) return null;
+        hedgeResult = {
+          ...parsed,
+          status: r.status,
+          at: Math.round(performance.now() - hedgeT0),
+          headersMs: Math.round(performance.now() - t0),
+          raw: text.slice(0, RAW_CAP)
+        };
+        // 兜底已经拿到内容：这条挂住的流没有继续等的价值
+        if (!controller.signal.aborted) abortWith('hedge');
+        return hedgeResult;
+      }).catch(() => null)
+        .finally(() => clearTimeout(hedgeTimer));
+    };
+    const armStallTimer = () => {
+      if (stallFallbackMs <= 0 || hedgeController) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(startHedge, Math.max(1000, stallFallbackMs));
+      stallTimer.unref?.();
+    };
+    armStallTimer();
+
+    const clearStallTimer = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = null;
+    };
+
+    /**
+     * 已启动兜底时，给它一小段收尾时间：有些中转站在流被截断/结束时才把
+     * 非流式结果算完，早判一秒就会把「其实能出字」的渠道记成空响应。
+     */
+    const awaitHedge = async (waitMs = 5000) => {
+      if (hedgeResult || !hedgePromise) return hedgeResult;
+      await Promise.race([hedgePromise, new Promise((r) => setTimeout(r, waitMs))]);
+      return hedgeResult;
+    };
 
     const contentType = res.headers.get('content-type') || '';
     if (!res.ok) {
@@ -549,6 +710,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
       finishReason = data?.choices?.[0]?.finish_reason || data?.stop_reason || null;
       const final = metrics.finalize();
       const alive = final.contentChars > 0 || final.reasoningChars > 0;
+      clearStallTimer();
       return {
         level: 'l3',
         ok: alive,
@@ -583,6 +745,9 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      // 收到任何字节（含 `: keepalive` 心跳）就重置静默计时：
+      // 有心跳说明上游还在干活，只是慢，不能补发请求。
+      if (stallTimer && metrics.chunkCount === 0) armStallTimer();
       buffer += decoder.decode(value, { stream: true });
       let idx;
       while ((idx = buffer.indexOf('\n')) >= 0) {
@@ -613,11 +778,23 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
         const choice = obj.choices && obj.choices[0];
         if (choice && choice.finish_reason) finishReason = choice.finish_reason;
         metrics.ingest(obj);
+        // 原流已经出字了，兜底请求立刻取消：Gemini 这类「60s 后才给正文」的渠道
+        // 会先触发看门狗，如果不撤销就会白白多算一次完整生成。
+        if (metrics.chunkCount > 0 && hedgeController && !hedgeController.signal.aborted) {
+          hedgeController.abort();
+        }
       }
     }
 
     const final = metrics.finalize();
-    const alive = final.contentChars > 0 || final.reasoningChars > 0;
+    clearStallTimer();
+    let alive = final.contentChars > 0 || final.reasoningChars > 0;
+    // 流正常结束却一个 token 都没有：如果看门狗已经启动了非流式兜底，
+    // 等它几秒再下结论，否则会把「流被上游吞了、非流式能出字」误记成 empty。
+    if (!alive && hedgePromise) {
+      const rescued = await awaitHedge();
+      if (rescued) return hedgeVerdict(rescued, { streamChunks: final.chunkCount });
+    }
     const reasoningOnly = !final.contentChars && final.reasoningChars > 0;
     const slow = final.contentChars > 0 && final.ttft != null && final.ttft > slowTtftMs;
 
@@ -663,21 +840,27 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
         headersMs,
         answerTtftMs: final.answerTtft,
         thinkingTtftMs: final.thinkingTtft,
-        budgetMs: totalBudgetMs
+        budgetMs: totalBudgetMs,
+        stallFallbackMs
       }
     };
   } catch (err) {
     clearTimeout(headersTimer);
     clearTimeout(totalTimer);
+    if (stallTimer) clearTimeout(stallTimer);
+    // 非流式兜底已经拿到真实内容：这条流只是被上游挂住了，按成功上报，
+    // 并显式标注是 hedge 救回来的，避免下次又以为渠道没输出。
+    if (hedgeResult) return hedgeVerdict(hedgeResult, { streamChunks: metrics.chunkCount });
     // 上游已经回了响应头、只是流太慢被总预算截断：这是「慢」，不是「连不上」。
     // 之前统一按 timeout/down 处理，监控页会把偶发 30~60s 的慢渠道直接标成故障。
     if (controller.signal.aborted && phase === 'stream') {
       const final = metrics.finalize();
       const alive = final.contentChars > 0 || final.reasoningChars > 0;
       const errorKind = alive ? 'slow_stream' : 'no_first_token';
+      const hedgeTried = hedgeController ? '；非流式兜底也没有返回内容' : '';
       const errorText = alive
         ? `上游已开始输出，但 ${totalBudgetMs}ms 内流未结束（已截断；响应头 ${headersMs}ms 到达）`
-        : `上游 HTTP ${res?.status ?? '?'} 已响应，但 ${totalBudgetMs}ms 内没有输出任何 token`;
+        : `上游 HTTP ${res?.status ?? '?'} 已响应，但 ${totalBudgetMs}ms 内没有输出任何 token${hedgeTried}`;
       return {
         level: 'l3',
         ok: alive,
@@ -695,6 +878,8 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
           aborted: abortPhase || 'total',
           headersMs,
           budgetMs: totalBudgetMs,
+          stallFallbackMs,
+          hedgeTried: !!hedgeController,
           contentChars: final.contentChars,
           reasoningChars: final.reasoningChars,
           answerTtftMs: final.answerTtft,
@@ -713,6 +898,11 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
   } finally {
     clearTimeout(headersTimer);
     clearTimeout(totalTimer);
+    // 提前返回的路径（4xx/HTML/JSON）也必须关掉看门狗，否则探测已经结束
+    // 还会在 20s 后凭空补一条付费请求。
+    if (stallTimer) clearTimeout(stallTimer);
+    // 主流程已经有结论时，未完成的兜底请求没有价值，直接放弃
+    if (hedgeController && !hedgeController.signal.aborted) hedgeController.abort();
   }
 }
 
@@ -816,7 +1006,8 @@ export async function runProbe(level, ctx) {
     maxTokens: ctx.maxTokens,
     prompt: ctx.prompt,
     slowTtftMs: ctx.slowTtftMs,
-    streamTimeoutMs: ctx.streamTimeoutMs
+    streamTimeoutMs: ctx.streamTimeoutMs,
+    stallFallbackMs: ctx.stallFallbackMs
   };
   if (level === 'l1') return probeL1(opts);
   if (level === 'l2') return probeL2(opts);

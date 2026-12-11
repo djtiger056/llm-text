@@ -48,6 +48,11 @@ export const DEFAULT_SETTINGS = {
   rollupRetentionDays: ROLLUP_RETENTION_DAYS,
   /** 新建模型的默认超时，已有模型仍用自己的 timeout_ms */
   probeTimeoutMs: 30000,
+  /**
+   * 卡流兜底：响应头到达后这么久还没有任何 token，就并行补一条非流式请求。
+   * 设为 0 关闭。中转站「先回 200 再长时间只发 keepalive」时靠它避免误判。
+   */
+  probeStallFallbackMs: 20000,
   /** 新建 / 导入目标的默认探测间隔（秒），已有目标仍用自己的 interval_sec */
   defaultIntervalSec: 300,
   /** 判定故障后的快速复探间隔（秒），原来硬编码 60s */
@@ -87,6 +92,7 @@ export function normalizeSettings(raw) {
     retentionDays: Math.round(clampNumber(s.retentionDays, 1, 3650, RETENTION_DAYS)),
     rollupRetentionDays: Math.round(clampNumber(s.rollupRetentionDays, 30, 3650, ROLLUP_RETENTION_DAYS)),
     probeTimeoutMs: Math.round(clampNumber(s.probeTimeoutMs, 3000, 300000, 30000)),
+    probeStallFallbackMs: Math.round(clampNumber(s.probeStallFallbackMs, 0, 180000, 20000)),
     defaultIntervalSec: Math.round(clampNumber(s.defaultIntervalSec, 30, 86400, 300)),
     downIntervalSec: Math.round(clampNumber(s.downIntervalSec, 15, 3600, 60)),
     alertDegraded: s.alertDegraded !== false,

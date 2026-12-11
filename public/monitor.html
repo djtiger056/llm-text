@@ -219,6 +219,7 @@
         <div class="m-field"><label>首包慢阈值（毫秒）</label><input class="m-input" id="s-slow" type="number" min="500" max="120000"></div>
         <div class="m-field"><label>告警静默（秒）</label><input class="m-input" id="s-silence" type="number" min="0" max="86400"></div>
         <div class="m-field"><label title="只限制响应头之前的等待；上游开始响应后按流式总预算（至少 120s）放行，避免慢思考模型被误判超时">探测超时（毫秒，响应头前）</label><input class="m-input" id="s-timeout" type="number" min="3000" max="300000" step="1000"></div>
+        <div class="m-field"><label title="上游回了 200 却长时间只发 keepalive、没有 token 时，并行补一条非流式请求；哪边先出内容用哪边。0 = 关闭">卡流兜底（毫秒，0 关闭）</label><input class="m-input" id="s-stall" type="number" min="0" max="180000" step="1000"></div>
         <div class="m-field"><label>原始返回上限（字符）</label><input class="m-input" id="s-rawlimit" type="number" min="200" max="20000" step="100"></div>
         <div class="m-field"><label>默认探测间隔（秒，新渠道）</label><input class="m-input" id="s-interval" type="number" min="30" max="86400"></div>
         <div class="m-field"><label>故障复探间隔（秒）</label><input class="m-input" id="s-downinterval" type="number" min="15" max="3600"></div>

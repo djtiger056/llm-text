@@ -163,7 +163,8 @@ export class MonitorScheduler {
       maxTokens: Number(t.max_tokens) || 512,
       prompt: settings.probePrompt,
       slowTtftMs: settings.slowTtftMs,
-      allowPrivate: settings.allowPrivate
+      allowPrivate: settings.allowPrivate,
+      stallFallbackMs: settings.probeStallFallbackMs
     };
 
     const state = rowToState(t);

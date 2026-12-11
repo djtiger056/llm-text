@@ -141,3 +141,136 @@ test('多地址连接失败不再伪造成“请求超时（30000ms）”', () =
   assert.match(r.msg, /ETIMEDOUT\/ENETUNREACH|ENETUNREACH\/ETIMEDOUT/);
   assert.equal(r.msg.includes('30000ms'), false, '真实失败发生在几百毫秒，不能显示配置的 30s');
 });
+
+/* ------------------------------------------------------------------------- *
+ * 卡流兜底（hedge）：上游秒回 200 + text/event-stream，之后只发 `: keepalive`
+ * 注释行不再给 token —— 这是 gguu(grok/gemini) 这类中转站的真实表现。
+ * 修复前只能等满 120s 记 no_first_token；修复后应补一条非流式请求并判成功。
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 模拟中转站的流行为：
+ * - beats：先发 n 个 `: keepalive` 注释行，之后彻底静默（gguu-grok 的挂死形态）
+ * - beatMs：心跳间隔；Infinity 表示一个都不发
+ * - dataAfterMs：多久后发正文（null 表示永远不发）
+ */
+function relayStream(handler, { beats = 0, beatMs = 60, dataAfterMs = null } = {}) {
+  return async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw || '{}');
+    if (body.stream === false) return handler(req, res, body, 'nonstream');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.flushHeaders();
+    // 注释行：curl 看得到 keepalive，SSE 解析拿不到任何 data 行
+    let sent = 0;
+    const keepalive = setInterval(() => {
+      if (res.writableEnded || sent >= beats) { clearInterval(keepalive); return; }
+      sent++;
+      res.write(':\n\n');
+    }, beatMs);
+    res.on('close', () => clearInterval(keepalive));
+    if (dataAfterMs != null) {
+      setTimeout(() => {
+        clearInterval(keepalive);
+        if (res.writableEnded) return;
+        res.write(sseChunk('OK'));
+        res.end('data: [DONE]\n\n');
+      }, dataAfterMs);
+    }
+  };
+}
+
+test('卡流兜底：心跳后彻底静默时改用非流式请求并判成功', async () => {
+  let nonStreamCalls = 0;
+  const { server, baseUrl } = await listen(relayStream((req, res, body, mode) => {
+    if (mode === 'nonstream') {
+      nonStreamCalls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'grok-4.7',
+        choices: [{ index: 0, message: { role: 'assistant', content: 'OK', reasoning_content: '思考完成' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 11, completion_tokens: 3 }
+      }));
+    }
+  }, { beats: 2, beatMs: 80, dataAfterMs: null }));
+  try {
+    const r = await probeL3({
+      baseUrl, provider: 'openai', apiKey: 'test', model: 'grok-4.7',
+      timeoutMs: 5000, streamTimeoutMs: 6000, stallFallbackMs: 300
+    });
+    assert.equal(r.ok, true, '非流式兜底拿到内容就必须判成功，不能记 no_first_token');
+    assert.equal(r.state, 'up');
+    assert.equal(r.error_kind, null);
+    assert.equal(r.sample, 'OK');
+    assert.equal(r.tokens_out, 3);
+    assert.equal(r.flags.hedge, true);
+    assert.equal(r.flags.stallFallbackMs, 300);
+    assert.equal(nonStreamCalls, 1, '卡住时只补一次非流式请求');
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test('卡流兜底：持续心跳的慢思考渠道不补发请求，等到正文即成功', async () => {
+  let nonStreamCalls = 0;
+  const { server, baseUrl } = await listen(relayStream((req, res, body, mode) => {
+    if (mode === 'nonstream') {
+      nonStreamCalls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'FALLBACK' } }] }));
+    }
+  }, { beats: 100, beatMs: 60, dataAfterMs: 700 }));
+  try {
+    const r = await probeL3({
+      baseUrl, provider: 'openai', apiKey: 'test', model: 'grok-4.7',
+      timeoutMs: 5000, streamTimeoutMs: 8000, stallFallbackMs: 300, slowTtftMs: 100000
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.state, 'up');
+    assert.equal(r.flags.hedge, undefined, '原流自己出字时不该记成 hedge');
+    assert.ok(r.flags.chunkCount >= 1);
+    assert.equal(nonStreamCalls, 0, '心跳说明上游还在干活，不应该多打一次付费请求');
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test('卡流兜底：关闭（0）时仍按原来的 no_first_token 降级', async () => {
+  const { server, baseUrl } = await listen(relayStream(() => {}, { beats: 100, beatMs: 60, dataAfterMs: null }));
+  try {
+    const r = await probeL3({
+      baseUrl, provider: 'openai', apiKey: 'test', model: 'grok-4.7',
+      timeoutMs: 5000, streamTimeoutMs: 500, stallFallbackMs: 0
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.state, 'degraded');
+    assert.equal(r.error_kind, 'no_first_token');
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
+test('探测 prompt 原样下发（不改写、不加随机后缀）', async () => {
+  const prompts = [];
+  const { server, baseUrl } = await listen(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    prompts.push(JSON.parse(raw).messages[0].content);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sseChunk('OK'));
+    res.end('data: [DONE]\n\n');
+  });
+  try {
+    for (let i = 0; i < 3; i++) {
+      await probeL3({ baseUrl, provider: 'openai', apiKey: 'test', model: 'grok-4.7', prompt: '直接回复 OK', timeoutMs: 2000, streamTimeoutMs: 3000 });
+    }
+    // 随机后缀会被模型复述或触发拒答，不同时间的探测也无法比较
+    assert.deepEqual(prompts, ['直接回复 OK', '直接回复 OK', '直接回复 OK']);
+  } finally {
+    server.close();
+  }
+});
