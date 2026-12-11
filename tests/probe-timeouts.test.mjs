@@ -254,6 +254,32 @@ test('卡流兜底：关闭（0）时仍按原来的 no_first_token 降级', asy
   }
 });
 
+test('心跳型挂死：一直有心跳但永远不出字，也要兜底判成功', async () => {
+  let nonStreamCalls = 0;
+  const { server, baseUrl } = await listen(relayStream((req, res, body, mode) => {
+    if (mode === 'nonstream') {
+      nonStreamCalls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ model: 'gemini-3.8-flash', choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }] }));
+    }
+  }, { beats: 1000, beatMs: 40, dataAfterMs: null }));
+  try {
+    const r = await probeL3({
+      baseUrl, provider: 'openai', apiKey: 'test', model: 'gemini-3.8-flash',
+      timeoutMs: 5000, streamTimeoutMs: 8000, stallFallbackMs: 300, noTokenFallbackMs: 500
+    });
+    // 心跳让「静默」计时不断重置，但一直没有 token，第二道计时必须接手
+    assert.equal(r.ok, true, '心跳型挂死不能等满预算记 no_first_token');
+    assert.equal(r.state, 'up');
+    assert.equal(r.flags.hedge, true);
+    assert.equal(r.sample, 'OK');
+    assert.equal(nonStreamCalls, 1);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});
+
 test('探测 prompt 原样下发（不改写、不加随机后缀）', async () => {
   const prompts = [];
   const { server, baseUrl } = await listen(async (req, res) => {

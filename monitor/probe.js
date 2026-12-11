@@ -499,7 +499,7 @@ function normalizeAnthropicEvent(obj) {
   return null;
 }
 
-export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 512, prompt, timeoutMs = 30000, streamTimeoutMs, slowTtftMs = 8000, stallFallbackMs = L3_STALL_FALLBACK_MS }) {
+export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 512, prompt, timeoutMs = 30000, streamTimeoutMs, slowTtftMs = 8000, stallFallbackMs = L3_STALL_FALLBACK_MS, noTokenFallbackMs }) {
   const t0 = performance.now();
   let endpoint;
   try {
@@ -530,6 +530,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
   let headersTimer = setTimeout(() => abortWith('headers'), headersBudgetMs);
   let totalTimer = null;
   let stallTimer = null;
+  let noTokenTimer = null;
   let hedgeController = null;
   let hedgeResult = null;
   let hedgePromise = null;
@@ -605,6 +606,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
      */
     const startHedge = () => {
       stallTimer = null;
+      noTokenTimer = null;
       if (hedgeController || metrics.chunkCount > 0) return;
       hedgeController = new AbortController();
       const hedgeT0 = performance.now();
@@ -641,9 +643,31 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     };
     armStallTimer();
 
+    /**
+     * 第二道保险：只发心跳、永远不出字的流（实测 gguu-gemini 会出现：
+     * 15s 回响应头、每 10s 一个心跳，但正文一直不来，120s 整条流一个 token 都没有）。
+     * 心跳会不断重置上面的静默计时，所以这里按「从响应头起一直没有 token」单独计时。
+     * 阈值取得比真实慢思考更宽（默认 90s，gemini 正常是 62s 出字），
+     * 既不会打断正常慢渠道，也避免又把心跳型挂死记成 no_first_token。
+     */
+    const noTokenHedgeMs = stallFallbackMs <= 0
+      ? 0
+      : (noTokenFallbackMs != null
+        ? Math.max(0, Number(noTokenFallbackMs) || 0)
+        : Math.min(Math.max(1000, totalBudgetMs - 15000), Math.max(90000, stallFallbackMs * 3)));
+    if (noTokenHedgeMs > 0) {
+      noTokenTimer = setTimeout(() => {
+        noTokenTimer = null;
+        if (metrics.chunkCount === 0) startHedge();
+      }, noTokenHedgeMs);
+      noTokenTimer.unref?.();
+    }
+
     const clearStallTimer = () => {
       if (stallTimer) clearTimeout(stallTimer);
       stallTimer = null;
+      if (noTokenTimer) clearTimeout(noTokenTimer);
+      noTokenTimer = null;
     };
 
     /**
@@ -848,9 +872,19 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     clearTimeout(headersTimer);
     clearTimeout(totalTimer);
     if (stallTimer) clearTimeout(stallTimer);
+    if (noTokenTimer) clearTimeout(noTokenTimer);
     // 非流式兜底已经拿到真实内容：这条流只是被上游挂住了，按成功上报，
     // 并显式标注是 hedge 救回来的，避免下次又以为渠道没输出。
     if (hedgeResult) return hedgeVerdict(hedgeResult, { streamChunks: metrics.chunkCount });
+    // 兜底是在接近预算时（心跳型挂死）才启动的，可能还没算完就撞上主预算；
+    // 这里给它最后一点时间，否则刚救回来的内容会白等一场。
+    if (hedgePromise) {
+      const rescued = await Promise.race([
+        hedgePromise,
+        new Promise((r) => setTimeout(() => r(null), 8000))
+      ]);
+      if (rescued) return hedgeVerdict(rescued, { streamChunks: metrics.chunkCount });
+    }
     // 上游已经回了响应头、只是流太慢被总预算截断：这是「慢」，不是「连不上」。
     // 之前统一按 timeout/down 处理，监控页会把偶发 30~60s 的慢渠道直接标成故障。
     if (controller.signal.aborted && phase === 'stream') {
@@ -901,6 +935,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     // 提前返回的路径（4xx/HTML/JSON）也必须关掉看门狗，否则探测已经结束
     // 还会在 20s 后凭空补一条付费请求。
     if (stallTimer) clearTimeout(stallTimer);
+    if (noTokenTimer) clearTimeout(noTokenTimer);
     // 主流程已经有结论时，未完成的兜底请求没有价值，直接放弃
     if (hedgeController && !hedgeController.signal.aborted) hedgeController.abort();
   }
@@ -1007,7 +1042,8 @@ export async function runProbe(level, ctx) {
     prompt: ctx.prompt,
     slowTtftMs: ctx.slowTtftMs,
     streamTimeoutMs: ctx.streamTimeoutMs,
-    stallFallbackMs: ctx.stallFallbackMs
+    stallFallbackMs: ctx.stallFallbackMs,
+    noTokenFallbackMs: ctx.noTokenFallbackMs
   };
   if (level === 'l1') return probeL1(opts);
   if (level === 'l2') return probeL2(opts);
