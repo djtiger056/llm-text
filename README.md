@@ -921,7 +921,10 @@ logs/
 
 **大屏与部署**
 
-- `/wall.html` 是 SSE 实时大屏；Nginx 必须给它 `proxy_buffering off`，否则像卡死。`?kiosk=1` 进入投屏模式（隐藏入口），按 **Esc** 或点「退出大屏」退出。
+- `/wall.html` 是 SSE 实时中控台；Nginx 需配置 `proxy_buffering off`。左上角展开导航。默认显示全部目标，不自动翻页；可按状态、渠道名或模型筛选，手动排序、分页，切换紧凑行距或收起概览。停用目标单列为「已停用」，不计入运行概览。
+- 热力条和首包趋势按小时汇总（含当前小时），灰色为缺测；整体可用率按滚动 24 小时探测次数计算。趋势可选全部或单个已启用目标；全部模式的两条线分别表示各目标小时平均首包的均值和最大值。P95 独立使用各目标最近 60 次 L3 探测样本。
+- 中央三维拓扑使用 Three.js，地图、字体与渲染库由 `/wall-assets/` 本地提供。轨道光点对应已启用的监控目标，位置和地表弧线是示意，不表示机房位置、实际路由或流量。拖动可旋转地球，点选节点可看详情。**P** 或顶部波形按钮暂停动效，数据仍持续刷新。无 WebGL 2 时保留监控表格、趋势图和状态统计。
+- `?kiosk=1` 隐藏导航、管理和复测入口，按 **Esc** 或点「退出大屏」退出。它不是只读权限，不能替代服务端鉴权和对外数据脱敏。安装依赖后运行 `node tests/e2e/wall-preview.mjs` 可在 `http://127.0.0.1:3319/wall.html` 预览模拟数据，不连接真实监控库或执行探测。
 - 数据在 `data/monitor/monitor.db`（Key 用 AES-256-GCM 加密，密钥取 `MONITOR_SECRET` 或 `data/monitor/.secret`），可用 `MONITOR_DATA_DIR` 换目录；同目录下的 `logs/` 是 JSONL 归档。
 - 默认禁止探测私网 / 本机地址；要监控本机 new-api，在设置里打开「允许私网」或设 `MONITOR_ALLOW_PRIVATE=1`。
 - Docker：`Dockerfile` + `docker-compose.yml` + `deploy/nginx.conf.example`。容器里没有 Python，VAD / 语音功能不可用，监控与测速不受影响。

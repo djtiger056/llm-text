@@ -14,8 +14,12 @@
     "vad": "python -m vad_service.sidecar --port 3221"
   },
   "dependencies": {
+    "@fontsource/rajdhani": "5.2.5",
     "express": "^4.22.3",
     "lmfpd-sdk": "0.2.0",
+    "three": "0.180.0",
+    "topojson-client": "3.1.0",
+    "world-atlas": "2.0.2",
     "ws": "^8.23.1"
   },
   "devDependencies": {

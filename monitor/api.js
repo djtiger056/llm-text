@@ -182,15 +182,20 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
     const now = Date.now();
     const settings = store.getSettings();
     const all = store.listCards();
+    // 停用目标仅用于清点，不混入在线状态、探测量和可用率。
+    const disabled = all.filter((row) => !row.enabled || !row.channel_enabled).map((row) => ({
+      id: row.id, channelId: row.channel_id, channel: row.channel_name, model: row.model,
+      state: 'disabled', stateLabel: '已停用', lastProbeAt: row.last_probe_at || null
+    }));
+    const startHour = Math.floor(now / 3600_000) * 3600_000 - 23 * 3600_000;
     const allTtfts = [];
     const cards = all.filter((row) => row.enabled && row.channel_enabled).map((row) => {
       const agg = store.aggregate(row.id, now - 24 * 3600_000);
-      const hourly = store.hourlySeries(row.id, now - 24 * 3600_000);
+      const hourly = store.hourlySeries(row.id, startHour);
       const recent = store.recentProbes(row.id, 60, 'l3');
       const ttfts = recent.map((p) => p.ttft_ms).filter((v) => Number.isFinite(v));
       allTtfts.push(...ttfts);
       const p95 = percentile(ttfts, 0.95);
-      const startHour = Math.floor((now - 24 * 3600_000) / 3600_000) * 3600_000;
       const map = new Map(hourly.map((h) => [h.hour, h]));
       const series = Array.from({ length: 24 }, (_, i) => {
         const t = startHour + i * 3600_000;
@@ -275,6 +280,7 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       paused: settings.paused,
       summary,
       cards,
+      disabled,
       incidents,
       thresholds: {
         slowTtftMs: settings.slowTtftMs,

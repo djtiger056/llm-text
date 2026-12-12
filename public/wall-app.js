@@ -36,360 +36,263 @@
     if (s < 3600) return Math.round(s / 60) + 'm 前';
     return Math.round(s / 3600) + 'h 前';
   };
-  const pct = (v) => (v == null ? '—' : (v * 100).toFixed(v >= 0.995 ? 1 : 2) + '%');
+  const pct = (v) => (v == null ? '—' : (v * 100).toFixed(v === 1 ? 0 : 2) + '%');
   const msFmt = (v) => (v == null ? '—' : (v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms'));
 
-  const STATE_ORDER = { down: 0, degraded: 1, recovering: 2, unknown: 3, up: 4 };
-  const STATE_LABEL = { up: '正常', degraded: '降级', down: '故障', recovering: '恢复中', unknown: '未探测' };
-  const FILTERS = [
-    ['all', '全部'], ['up', '正常'], ['degraded', '降级'], ['down', '故障'],
-    ['recovering', '恢复中'], ['unknown', '未探测']
-  ];
-  const TREND_COLORS = ['#78e2e9', '#55d6a0', '#f3bd5b', '#ff9e8f', '#79aefc', '#c7a6f5', '#5ad0c8', '#f0a35e'];
-  const MAX_TREND = 8;
-  const MAX_HEAT_ROWS = 10;
-
-  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const ico = (name) => (window.LLMUI && LLMUI.icon) ? LLMUI.icon(name) : '';
-
+  const STATES = {
+    up: '正常', degraded: '降级', down: '故障', recovering: '恢复中', unknown: '未探测', disabled: '已停用'
+  };
+  const severity = ['down', 'degraded', 'recovering', 'unknown', 'up', 'disabled'];
+  const ico = (name) => window.LLMUI.icon(name);
   let S = null;
-  let page = 0;
   let receivedAt = 0;
-  let paused = reduceMotion;
+  let page = 0;
   let stateFilter = 'all';
-  let search = '';
+  let feedMode = null;
+  let trendOptions = '';
   let drawerId = null;
   let drawerProbes = null;
   let probing = false;
   let eventSource = null;
-  let matrixHover = false;
-  let heatHover = false;
-  // 趋势图聚焦：默认全部显示；点击图例可隐藏某条线
-  const trendOff = new Set();
+  let loading = false;
+  let paused = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let orbit = null;
+  const targets = () => [...S.cards, ...(S.disabled || [])];
+  const channelCount = (rows) => new Set(rows.map(c => c.channelId || c.channel)).size;
+  const hour = (ts) => pad(new Date(ts).getHours()) + ':00';
+  const quality = (r) => r == null ? 'unknown' : r >= .995 ? 'up' : r >= .9 ? 'degraded' : 'down';
+  const message = (c) => c.lastErrorLabel || c.lastErrorKind || STATES[c.state];
+  const byName = new Intl.Collator('zh-CN', { numeric: true });
 
-  /* ---------- 数据排序与筛选 ---------- */
-  function sortedCards() {
-    return ((S && S.cards) || []).slice().sort((a, b) => {
-      const d = (STATE_ORDER[a.state] ?? 9) - (STATE_ORDER[b.state] ?? 9);
-      if (d) return d;
-      return String(a.channel + a.model).localeCompare(String(b.channel + b.model), 'zh-CN');
+  function sortRows(rows) {
+    const key = $('sort').value;
+    if (key === 'original') return rows;
+    return rows.sort((a, b) => {
+      if (key === 'severity') return severity.indexOf(a.state) - severity.indexOf(b.state);
+      if (key === 'name') return byName.compare(a.channel, b.channel) || byName.compare(a.model, b.model);
+      if (a[key] == null || b[key] == null) return Number(a[key] == null) - Number(b[key] == null);
+      return (a[key] - b[key]) * (key === 'p95' || key === 'lastProbeAt' ? -1 : 1);
     });
-  }
-  function filteredCards() {
-    const kw = search.trim().toLowerCase();
-    return sortedCards().filter((c) => {
-      if (stateFilter !== 'all' && c.state !== stateFilter) return false;
-      if (kw && !(c.channel + ' ' + c.model).toLowerCase().includes(kw)) return false;
-      return true;
-    });
-  }
-  function pageSize() {
-    if (window.innerWidth >= 1500) return 12;
-    if (window.innerWidth >= 1100) return 9;
-    return 6;
-  }
-  function pageCount() {
-    return Math.max(1, Math.ceil(filteredCards().length / pageSize()));
-  }
-
-  /* ---------- 顶部状态条 ---------- */
-  function renderFilters() {
-    const counts = { all: (S && S.cards || []).length };
-    for (const k of ['up', 'degraded', 'down', 'recovering', 'unknown']) {
-      counts[k] = (S && S.cards || []).filter((c) => c.state === k).length;
-    }
-    $('stateFilters').innerHTML = FILTERS.map(([k, label]) =>
-      '<button class="chip' + (stateFilter === k ? ' active' : '') + '" data-f="' + k + '" type="button">' +
-      label + '<span class="n">' + counts[k] + '</span></button>'
-    ).join('');
   }
 
   function renderKpis() {
-    if (!S) return;
-    const s = S.summary || {};
-    const avail = s.availability;
-    const p95 = s.p95;
-    const cells = [
-      ['总数', s.total ?? 0, ''],
-      ['在线', s.up ?? 0, ''],
-      ['降级', s.degraded ?? 0, s.degraded ? 'warn' : ''],
-      ['故障', s.down ?? 0, s.down ? 'bad' : ''],
-      ['恢复中', s.recovering ?? 0, s.recovering ? 'recover' : ''],
-      ['未探测', s.unknown ?? 0, s.unknown ? 'mute' : ''],
-      ['24h 可用率', avail == null ? '—' : (avail * 100).toFixed(2) + '<small>%</small>', avail != null && avail < 0.99 ? 'warn' : 'ok'],
-      ['P95 首包', p95 == null ? '—' : (p95 >= 1000 ? (p95 / 1000).toFixed(2) + '<small>s</small>' : Math.round(p95) + '<small>ms</small>'), '']
-    ];
-    $('kpis').innerHTML = cells.map(([k, v, cls]) =>
-      '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + cls + '">' + v + '</div></div>'
-    ).join('');
-
-    const badge = $('sysBadge');
-    const down = s.down ?? 0, degraded = s.degraded ?? 0;
-    const next = down > 0 ? 'bad' : degraded > 0 ? 'warn' : 'ok';
-    const html = down > 0 ? '系统告警 · ' + down + ' 个故障'
-      : degraded > 0 ? '注意 · ' + degraded + ' 个降级'
-      : '系统正常';
-    if (badge.dataset.state !== next) {
-      badge.className = 'sys-badge ' + next + ' swap';
-      badge.textContent = html;
-      badge.dataset.state = next;
-      setTimeout(() => badge.classList.remove('swap'), 500);
-    }
+    const s = S.summary;
+    const online = S.cards.filter(c => c.state === 'up').length;
+    const failed = S.cards.filter(c => c.state === 'down').length;
+    const slow = S.cards.filter(c => c.state === 'degraded').length;
+    const [state, label] = S._err ? ['down', '读取失败'] : S.paused ? ['degraded', '调度已暂停']
+      : failed ? ['down', `${failed} 个故障`] : slow ? ['degraded', `${slow} 个降级`]
+      : !S.cards.length ? ['unknown', '暂无监控'] : online === S.cards.length ? ['up', '运行正常'] : ['recovering', '观测中'];
+    $('sysBadge').className = state;
+    $('sysBadge').textContent = label;
+    $('orbitCount').textContent = S.cards.length + ' NODES';
+    orbit?.update(S.cards);
+    const states = Object.keys(STATES).filter(k => k !== 'disabled').map(key => ({
+      key, count: S.cards.filter(c => c.state === key).length
+    }));
+    $('distribution').innerHTML = `<div class="status-scale">${states.map(({key,count}) =>
+      `<span class="${key}" style="flex:${count}"></span>`).join('')}</div><div class="status-labels">${states.map(({key,count}) =>
+      `<button class="${key}" data-state="${key}"><b>${count}</b>${STATES[key]}</button>`).join('')}</div>`;
+    const rate = s.availability;
+    const arc = Math.round((rate || 0) * 10000) / 100;
+    const kpi = (title, value) => `<div><dt>${title}</dt><dd>${value}</dd></div>`;
+    $('kpis').innerHTML = `<div class="gauge ${quality(rate)}">
+      <svg viewBox="0 0 180 180" aria-hidden="true" fill="none">
+        <circle class="spin" cx="90" cy="90" r="88" stroke="#52ceff" stroke-width="2" pathLength="120" stroke-dasharray="15 2 3 8 2 10"/>
+        <circle cx="90" cy="90" r="81" stroke="#407899" stroke-width="5" pathLength="120" stroke-dasharray=".28 .72"/>
+        <circle cx="90" cy="90" r="73" stroke="#16344c" stroke-width="7"/>
+        <circle cx="90" cy="90" r="73" stroke="currentColor" stroke-width="7" pathLength="100" transform="rotate(-90 90 90)" stroke-dasharray="${arc} 100"/>
+        <circle cx="90" cy="90" r="73" stroke="#061721" stroke-width="8" pathLength="100" stroke-dasharray=".23 .77"/>
+        <circle class="spin reverse" cx="90" cy="90" r="65" stroke="#56dffc" pathLength="120" stroke-dasharray="22 3 2 3" opacity=".65"/>
+        <circle cx="90" cy="90" r="60" stroke="#69dcff" opacity=".24"/>
+      </svg>
+      <div><strong>${rate == null ? '—' : (rate * 100).toFixed(2) + '<small>%</small>'}</strong>24h 可用率</div>
+      </div><dl>${kpi('监控渠道', channelCount(S.cards))}${kpi('正常目标', `${online}<small> / ${S.cards.length}</small>`)}${kpi('24h 探测', (s.probes24h ?? 0).toLocaleString('en-US'))}</dl>`;
   }
 
   function setLive(mode) {
-    const dot = $('liveDot'), txt = $('liveText');
-    dot.className = 'sb-dot ' + (mode === 'on' ? 'on' : mode === 'warn' ? 'warn' : mode === 'bad' ? 'bad' : '');
-    txt.textContent = mode === 'on' ? '实时' : mode === 'warn' ? '重连中' : mode === 'bad' ? '连接异常' : '连接中';
+    $('liveText').className = mode;
+    $('liveText').textContent = { up: '实时连接', degraded: '轮询中', down: '连接异常' }[mode];
   }
 
-  /* ---------- 启动引导 ---------- */
-  function bootHtml(errMsg, compact) {
-    if (compact) {
-      return '<div class="boot compact">' +
-        '<p>还没有探测数据。添加渠道后，调度器会按间隔探测，这里会自动出现曲线。</p>' +
-        '<div class="boot-steps"><a class="boot-step" href="/monitor.html?new=1">' + ico('plus') + '添加渠道</a></div>' +
-        '</div>';
-    }
-    return '<div class="boot">' +
-      '<h3>控制台还没有数据</h3>' +
-      '<p>添加渠道后，调度器会按固定间隔探测每个模型，事件队列、健康矩阵与 24 小时趋势会自动出现。</p>' +
-      '<div class="boot-steps">' +
-      '<a class="boot-step" href="/monitor.html?new=1">' + ico('plus') + '添加渠道</a>' +
-      '<a class="boot-step" href="/monitor.html?new=1">' + ico('import') + '导入渠道</a>' +
-      '<a class="boot-step" href="/legacy/wall.html">' + ico('history') + '原版页面</a>' +
-      '</div>' +
-      (errMsg ? '<div class="boot-err">' + esc(errMsg) + '</div>' : '') +
-      '</div>';
-  }
-
-  /* ---------- 事件队列 ---------- */
   function renderQueue() {
-    if (!S) return;
-    const incs = (S.incidents || []).slice(0, 8);
-    $('incCount').textContent = (S.incidents || []).length + ' 条';
-    $('incidents').innerHTML = incs.length ? incs.map((i) => {
-      const mins = Math.max(1, Math.round((Date.now() - i.startedAt) / 60000));
-      const why = (i.causeLabel || i.cause || '异常') + (i.detail ? ' · ' + i.detail : '');
-      return '<div class="q-item ' + (i.severity === 'warning' ? 'warn' : 'bad') + '" data-t="' + esc(i.targetId || '') + '" role="button" tabindex="0">' +
-        '<div class="q-name">' + esc(i.channel) + ' · ' + esc(i.model) + '</div>' +
-        '<div class="q-why" title="' + esc(why) + '">' + esc(why) + '</div>' +
-        '<div class="q-time">已持续 ' + mins + ' 分钟 · 点击定位</div>' +
-      '</div>';
-    }).join('') : '<div class="q-empty">当前没有未恢复事件</div>';
-
-    const bad = (S.cards || [])
-      .filter((c) => c.state === 'down' || c.state === 'degraded')
-      .sort((a, b) => (b.lastProbeAt || 0) - (a.lastProbeAt || 0))
-      .slice(0, 6);
-    $('events').innerHTML = bad.length ? bad.map((c) => {
-      const why = (c.lastErrorLabel || c.lastErrorKind || c.stateLabel) + (c.lastErrorMsg ? ' · ' + c.lastErrorMsg : '');
-      return '<div class="q-item" data-t="' + esc(c.id) + '" role="button" tabindex="0">' +
-        '<div class="q-why" title="' + esc(why) + '"><b style="color:var(--ui-text)">' + esc(c.channel) + '</b> · ' + esc(why) + '</div>' +
-        '<div class="q-time">' + (c.lastProbeAt ? clockText(c.lastProbeAt) : '--:--') + ' · 点击定位</div>' +
-      '</div>';
-    }).join('') : '<div class="q-empty">最近没有异常</div>';
-  }
-
-  /* ---------- 健康矩阵 ---------- */
-  function rowHtml(c) {
-    const score = Math.round(c.score || 0);
-    const scoreCls = score >= 80 ? 'ok' : score >= 60 ? 'warn' : 'bad';
-    const availCls = c.availability == null ? '' : c.availability >= 0.995 ? 'ok' : c.availability >= 0.9 ? 'warn' : 'bad';
-    const errCls = c.state === 'down' ? 'bad' : c.state === 'degraded' ? 'warn' : '';
-    const errText = c.state === 'down' || c.state === 'degraded'
-      ? (c.lastErrorLabel || c.lastErrorKind || c.stateLabel || '') + (c.lastErrorMsg ? ' · ' + c.lastErrorMsg : '')
-      : c.state === 'up' ? '连续正常 · 最近成功 ' + ago(c.lastOkAt)
-      : c.state === 'recovering' ? '恢复观察中 · 等待连续成功确认'
-      : '等待首次探测';
-    return '<div class="mx-id"><div class="mx-name" title="' + esc(c.channel) + '">' + esc(c.channel) + '</div>' +
-      '<div class="mx-model" title="' + esc(c.model) + '">' + esc(c.model) + '</div></div>' +
-      '<div><span class="ui-status ' + esc(c.state) + '">' + esc(c.stateLabel || STATE_LABEL[c.state] || c.state) + '</span></div>' +
-      '<div><div class="mx-num">' + score + '</div><div class="scorebar"><i class="' + scoreCls + '" style="--pct:' + Math.max(0, Math.min(100, score)) + '%"></i></div></div>' +
-      '<div class="mx-num ' + availCls + '">' + pct(c.availability) + '</div>' +
-      '<div class="mx-num mx-hide-m">' + msFmt(c.p95) + '</div>' +
-      '<div class="mx-num mx-hide-m" style="color:var(--ui-text-muted)">' + ago(c.lastProbeAt) + '</div>' +
-      '<div class="mx-err ' + errCls + '" title="' + esc(errText) + '">' + esc(errText) + '</div>';
-  }
-
-  function renderMatrix() {
-    const box = $('matrix');
-    if (!S) return;
-    const all = (S.cards || []);
-    if (!all.length) { box.innerHTML = bootHtml(S._err || ''); return; }
-    const list = filteredCards();
-    const pages = Math.max(1, Math.ceil(list.length / pageSize()));
-    if (page >= pages) page = 0;
-    $('pageText').textContent = (page + 1) + '/' + pages;
-    const size = pageSize();
-    const slice = list.slice(page * size, page * size + size);
-    if (!slice.length) {
-      box.innerHTML = '<div class="q-empty" style="padding:30px 14px;">没有匹配「' + esc(search) + '」的渠道或模型</div>';
-      return;
+    const open = S.incidents || [];
+    const active = new Set(S.cards.map(c => c.id));
+    const seen = new Set(open.map(i => i.targetId));
+    const recent = S.cards.filter(c => c.lastProbeAt).sort((a, b) => b.lastProbeAt - a.lastProbeAt);
+    const issues = open.map(i => ({ id: i.targetId, channel: i.channel, model: i.model,
+      state: i.severity === 'warning' ? 'degraded' : 'down', ts: i.startedAt, text: i.causeLabel || i.cause || '异常' }));
+    for (const c of recent) {
+      if (!seen.has(c.id) && ['degraded', 'down'].includes(c.state)) issues.push({ ...c, ts: c.lastProbeAt, text: message(c) });
     }
-    box.innerHTML = '<div class="mx-head"><span>渠道 / 模型</span><span>状态</span><span>健康度</span><span>可用率</span><span class="mx-hide-m">P95 首包</span><span class="mx-hide-m">最近探测</span><span>最近错误</span></div>' +
-      slice.map((c) =>
-        '<div class="mx-row s-' + esc(c.state) + '" data-id="' + esc(c.id) + '" role="button" tabindex="0">' + rowHtml(c) + '</div>'
-      ).join('');
+    if (!feedMode && !S._err) feedMode = issues.length ? 'incidents' : 'probes';
+    const mode = feedMode || 'incidents';
+    $('incCount').textContent = issues.length;
+    for (const button of $('feedMode').children) button.setAttribute('aria-pressed', button.dataset.mode === mode);
+    const rows = mode === 'incidents' ? issues : recent.map(c => ({ ...c, ts: c.lastProbeAt,
+      text: c.state === 'up' && c.lastTtft != null ? '首包 ' + msFmt(c.lastTtft) : message(c) }));
+    $('events').innerHTML = rows.map(c => `<button class="event ${esc(c.state)}" data-id="${esc(c.id)}" ${active.has(c.id) ? '' : 'disabled'}>
+      <span class="event-symbol">${ico(c.state === 'up' ? 'check' : c.state === 'recovering' ? 'refresh' : 'alert')}</span>
+      <span class="event-info"><b>${esc(c.channel)}</b><span>${esc(c.model)}</span></span>
+      <span class="event-meta"><time title="${clockText(c.ts)}">${ago(c.ts)}</time><span>${esc(c.text)}</span></span>
+      </button>`).join('') || `<div class="empty">${ico(mode === 'incidents' ? 'check' : 'clock')}${mode === 'incidents' ? '暂无异常事件' : '暂无探测记录'}</div>`;
   }
 
-  // SSE 局部更新：只重绘受影响行与计数，不整页刷新
-  function updateRow(d) {
-    if (!S || !d || !d.targetId) return;
-    const c = (S.cards || []).find((x) => x.id === d.targetId);
-    if (!c) return;
-    Object.assign(c, {
-      state: d.state,
-      stateLabel: STATE_LABEL[d.state] || d.state,
-      score: d.score,
-      lastProbeAt: d.lastProbeAt,
-      lastErrorKind: d.lastErrorKind,
-      lastErrorMsg: d.lastErrorMsg,
-      lastErrorLabel: d.lastErrorLabel,
-      lastTtft: d.lastTtft,
-      consecutiveFail: d.consecutiveFail,
-      availability: d.availability == null ? c.availability : d.availability,
-      ttftAvg: d.ttftAvg
-    });
-    const cards = S.cards || [];
-    S.summary.up = cards.filter((x) => x.state === 'up').length;
-    S.summary.degraded = cards.filter((x) => x.state === 'degraded').length;
-    S.summary.down = cards.filter((x) => x.state === 'down').length;
-    S.summary.recovering = cards.filter((x) => x.state === 'recovering').length;
-    S.summary.unknown = cards.filter((x) => x.state === 'unknown').length;
-    renderKpis();
-    renderFilters();
-    renderQueue();
+  // 渠道标识由稳定的渠道 ID 生成，同一渠道的不同模型使用同一图案。
+  function identicon(id) {
+    let hash = 2166136261;
+    for (const char of String(id)) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    const palette = ['#63c5ff', '#9c95ff', '#53dbc5', '#f3b86d', '#ea89c8', '#8cdb93'];
+    let path = '';
+    for (let i = 0; i < 25; i++) {
+      const x = i % 5, y = Math.floor(i / 5);
+      if (hash & (1 << (y * 3 + Math.abs(x - 2)))) path += `M${x} ${y}h1v1h-1Z`;
+    }
+    return `<svg class="identicon" aria-hidden="true" viewBox="0 0 5 5" style="color:${palette[(hash >>> 16) % palette.length]}"><path d="${path}" fill="currentColor"/></svg>`;
+  }
+
+  function historyBar(c) {
+    return Array.from({ length: 24 }, (_, i) => {
+      const h = c.series?.[i];
+      const rate = h?.total ? h.up / h.total : null;
+      const tip = h ? hour(h.t) + (h.total ? ` · 可用率 ${pct(rate)} · ${h.total} 次探测` : ' · 无数据') : '无数据';
+      return `<i class="${quality(rate)}" title="${esc(tip)}"></i>`;
+    }).join('');
+  }
+
+  function rowHtml(c) {
+    const score = ['unknown', 'disabled'].includes(c.state) ? null : Math.round(c.score);
+    const error = ['degraded', 'down'].includes(c.state);
+    const text = error ? message(c) : c.state === 'up' ? '探测正常' : STATES[c.state];
+    return `<span class="channel" title="${esc(c.channel)}">${identicon(c.channelId || c.channel)}<b>${esc(c.channel)}</b></span>
+      <span class="model" title="${esc(c.model)}">${esc(c.model)}</span>
+      <span class="state ${esc(c.state)}">${STATES[c.state]}</span>
+      <span class="score ${score == null ? 'unknown' : score >= 80 ? 'up' : score >= 60 ? 'degraded' : 'down'}">${score ?? '—'}<meter min="0" max="100" value="${score || 0}"></meter></span>
+      <span class="history"><span>${pct(c.availability)}</span><span class="bars">${historyBar(c)}</span></span>
+      <span class="p95">${msFmt(c.p95)}</span><span class="last" data-ts="${c.lastProbeAt || 0}">${ago(c.lastProbeAt)}</span>
+      <span class="detail ${error ? esc(c.state) : ''}" title="${esc(text)}">${esc(text)}</span>${ico('arrow')}`;
+  }
+
+  function renderMatrix(resetScroll = false) {
     const box = $('matrix');
-    const sc = box.scrollTop;
-    renderMatrix();
-    box.scrollTop = sc;
-    const el = box.querySelector('.mx-row[data-id="' + CSS.escape(d.targetId) + '"]');
-    if (el) { el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 950); }
-    renderTrend();
-    renderHeat();
-    if (drawerId === d.targetId) fillDrawer(c, drawerProbes);
+    const kw = $('searchInput').value.trim().toLowerCase();
+    const matches = targets().filter(c => `${c.channel} ${c.model}`.toLowerCase().includes(kw));
+    const counts = { all: matches.length };
+    for (const c of matches) counts[c.state] = (counts[c.state] || 0) + 1;
+    for (const btn of $('stateFilters').children) {
+      btn.setAttribute('aria-pressed', btn.dataset.f === stateFilter);
+      btn.lastElementChild.textContent = counts[btn.dataset.f] || 0;
+    }
+    const rows = sortRows(matches.filter(c => stateFilter === 'all' || c.state === stateFilter));
+    const size = Number($('pageSize').value) || rows.length || 1;
+    const pages = Math.max(1, Math.ceil(rows.length / size));
+    page = Math.min(page, pages - 1);
+    $('prev').disabled = page === 0;
+    $('next').disabled = page === pages - 1;
+    $('pageText').textContent = `${page + 1} / ${pages}`;
+    $('totalText').textContent = `${channelCount(rows)} 个渠道 · ${rows.length} 个目标`;
+    const visible = rows.slice(page * size, (page + 1) * size);
+    if (!visible.length) {
+      const reason = S._err || (kw || stateFilter !== 'all' ? '没有符合条件的监控目标' : '暂无监控目标');
+      box.innerHTML = `<div class="empty">${ico('channel')}${esc(reason)}${!S._err && !targets().length ? '<a class="kiosk-hide" href="/monitor.html?new=1">添加渠道</a>' : ''}</div>`;
+    } else {
+      // 按目标复用节点，后台刷新保留焦点和滚动位置。
+      const old = new Map(Array.from(box.children, row => [row.dataset.id, row]));
+      visible.forEach((c, i) => {
+        const row = old.get(c.id) || document.createElement('button');
+        old.delete(c.id);
+        row.dataset.id = c.id;
+        row.className = 'mx-row mx-grid';
+        row.disabled = c.state === 'disabled';
+        if (row.card !== c) {
+          row.card = c;
+          row.innerHTML = rowHtml(c);
+        }
+        if (box.children[i] !== row) box.insertBefore(row, box.children[i] || null);
+      });
+      for (const row of old.values()) row.remove();
+    }
+    if (resetScroll) box.scrollTop = 0;
   }
 
   function flashRow(id) {
-    const el = document.querySelector('.mx-row[data-id="' + CSS.escape(id) + '"]');
-    if (el) { el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 700); }
+    if (paused) return;
+    orbit?.pulse(id);
+    const row = $('matrix').querySelector(`[data-id="${CSS.escape(id)}"]`);
+    row?.animate([{ backgroundColor: '#23504b' }, { backgroundColor: 'transparent' }], 650);
   }
 
-  /* ---------- 首包趋势 ---------- */
-  function niceMax(v) {
-    if (v <= 0) return 1;
-    const pow = Math.pow(10, Math.floor(Math.log10(v)));
-    const n = v / pow;
-    const nice = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
-    return nice * pow;
+  function updateRow(d) {
+    if (!S || !d?.targetId) return;
+    const i = S.cards.findIndex(c => c.id === d.targetId);
+    if (i < 0) return;
+    const old = S.cards[i];
+    const next = { ...old, ...d, stateLabel: STATES[d.state], lastErrorLabel: d.lastErrorLabel || '' };
+    if (d.state === 'up') next.lastOkAt = d.lastProbeAt;
+    S.cards[i] = next;
+    renderKpis();
+    renderQueue();
+    renderMatrix();
+    flashRow(next.id);
+    if (drawerId === next.id) fillDrawer(next, drawerProbes);
+  }
+
+  // 小时均值按有数据的目标等权计算；缺测点断开，不画成 0ms。
+  function drawLine(values, max, color, area = false) {
+    const point = (v, i) => `${i * 600 / (values.length - 1)},${130 - v * 130 / max}`;
+    let lines = '', points = '';
+    for (let i = 0; i < values.length; i++) {
+      if (!Number.isFinite(values[i])) continue;
+      const start = i;
+      while (Number.isFinite(values[i + 1])) i++;
+      const coords = values.slice(start, i + 1).map((v, k) => point(v, start + k));
+      if (area) lines += `<polygon fill="url(#wash)" points="${point(0, start)} ${coords.join(' ')} ${point(0, i)}"/>`;
+      lines += `<polyline points="${coords.join(' ')}" stroke="${color}" stroke-linejoin="round" stroke-width="2" vector-effect="non-scaling-stroke" fill="none"/>`;
+      const [x, y] = coords.at(-1).split(',');
+      points += `<circle cx="${x}" cy="${y}" r="3" fill="${color}"/>`;
+    }
+    return lines + points;
+  }
+
+  function plot(lines, area = false) {
+    return `<svg viewBox="0 0 600 130" preserveAspectRatio="none" aria-hidden="true">
+      ${area ? '<defs><linearGradient id="wash" x1="0" x2="0" y1="0" y2="1"><stop stop-color="var(--ui-ok)" stop-opacity=".24"/><stop offset="1" stop-color="var(--ui-ok)" stop-opacity="0"/></linearGradient></defs>' : ''}${lines}</svg>`;
   }
 
   function renderTrend() {
-    const box = $('trend');
-    if (!S) return;
-    const rows = sortedCards()
-      .filter((c) => (c.series || []).some((h) => Number.isFinite(h.ttft)))
-      .slice(0, MAX_TREND);
-    if (!(S.cards || []).length) {
-      box.innerHTML = '<div class="panel-head"><h2>首包趋势（24h）</h2></div>' + bootHtml('', true);
-      return;
-    }
-    const thresh = (S.thresholds && S.thresholds.slowTtftMs) || 8000;
-    if (!rows.length) {
-      box.innerHTML = '<div class="panel-head"><h2>首包趋势（24h）</h2></div>' +
-        '<div class="trend-body"><div class="q-empty">数据积累中：至少两个小时的探测后出现趋势线（慢阈值 ' + msFmt(thresh) + '）</div></div>';
-      return;
-    }
-    const W = 720, H = 230, PL = 50, PR = 10, PT = 12, PB = 24;
-    const iw = W - PL - PR, ih = H - PT - PB;
-    const vals = rows.flatMap((c) => (c.series || []).map((h) => h.ttft)).filter((v) => Number.isFinite(v));
-    const max = niceMax(Math.max(thresh * 1.05, (vals.length ? Math.max.apply(null, vals) : 0) * 1.12, 1000));
-    const x = (i) => PL + (i / 23) * iw;
-    const y = (v) => PT + (1 - Math.min(1, v / max)) * ih;
-
-    let grid = '';
-    for (let g = 0; g <= 4; g++) {
-      const v = (max * g) / 4, yy = y(v);
-      grid += '<line class="trend-grid" x1="' + PL + '" y1="' + yy + '" x2="' + (W - PR) + '" y2="' + yy + '"/>' +
-        '<text class="trend-ylab" x="' + (PL - 6) + '" y="' + (yy + 3) + '" text-anchor="end">' + msFmt(v) + '</text>';
-    }
-    let xlab = '';
-    for (let i = 0; i < 24; i += 4) {
-      const d = new Date(rows[0].series[i].t);
-      xlab += '<text class="trend-xlab" x="' + x(i) + '" y="' + (H - 8) + '" text-anchor="middle">' + pad(d.getHours()) + ':00</text>';
-    }
-    let threshSvg = '';
-    if (thresh < max) {
-      threshSvg = '<line class="trend-thresh" x1="' + PL + '" y1="' + y(thresh) + '" x2="' + (W - PR) + '" y2="' + y(thresh) + '"/>' +
-        '<text class="trend-thlab" x="' + (W - PR - 4) + '" y="' + (y(thresh) - 4) + '" text-anchor="end">慢阈值 ' + msFmt(thresh) + '</text>';
-    }
-    let lines = '', pts = '';
-    rows.forEach((c, idx) => {
-      const color = TREND_COLORS[idx % TREND_COLORS.length];
-      const dim = trendOff.has(c.id) ? ' dim' : '';
-      const parts = [];
-      (c.series || []).forEach((h, i) => {
-        if (!Number.isFinite(h.ttft)) return;
-        parts.push(x(i).toFixed(1) + ',' + y(h.ttft).toFixed(1));
-        const d = new Date(h.t);
-        pts += '<circle class="trend-pt" data-t="' + esc(c.id) + '" cx="' + x(i).toFixed(1) + '" cy="' + y(h.ttft).toFixed(1) + '" r="6">' +
-          '<title>' + esc(c.channel + ' · ' + c.model) + ' ' + pad(d.getHours()) + ':00 ' + msFmt(h.ttft) + '</title></circle>';
-      });
-      if (parts.length > 1) lines += '<polyline class="trend-line' + dim + '" data-t="' + esc(c.id) + '" points="' + parts.join(' ') + '" stroke="' + color + '"/>';
+    const id = $('trendTarget').value;
+    const rows = id ? S.cards.filter(c => c.id === id) : S.cards;
+    const count = parseInt($('hours').value, 10);
+    const buckets = Array.from({ length: count }, (_, i) => {
+      const j = 24 - count + i;
+      const values = rows.map(c => c.series?.[j]?.ttft).filter(Number.isFinite);
+      const t = rows[0]?.series?.[j]?.t ?? Date.now() - (count - 1 - i) * 3600000;
+      const avg = values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
+      return { t, avg, peak: values.length ? Math.max(...values) : null };
     });
-    const legend = rows.map((c, idx) => {
-      const color = TREND_COLORS[idx % TREND_COLORS.length];
-      return '<button type="button" data-t="' + esc(c.id) + '" class="' + (trendOff.has(c.id) ? 'off' : '') + '" title="点击聚焦/淡化 ' + esc(c.model) + '"><i style="background:' + color + '"></i>' + esc(c.model) + '</button>';
-    }).join('');
-    box.innerHTML = '<div class="panel-head"><h2>首包趋势（24h · 单位 ms）</h2><div class="trend-legend">' + legend + '</div></div>' +
-      '<div class="trend-body"><div class="trend-svg-wrap"><svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="24 小时首包趋势图">' +
-      grid + '<line class="trend-axis" x1="' + PL + '" y1="' + (H - PB) + '" x2="' + (W - PR) + '" y2="' + (H - PB) + '"/>' +
-      xlab + threshSvg + lines + pts +
-      '</svg></div></div>';
+    const peak = Math.max(...buckets.map(h => h.peak ?? 0));
+    const unit = Math.pow(10, Math.floor(Math.log10(peak || 1)) - 1);
+    const max = Math.max(4, Math.ceil(peak / (4 * unit)) * 4 * unit);
+    const multi = rows.length > 1;
+    const lines = (multi ? drawLine(buckets.map(h => h.peak), max, 'var(--violet)') : '') +
+      drawLine(buckets.map(h => h.avg), max, 'var(--ui-ok)', true);
+    const ticks = [0, 1, 2, 3, 4].map(n => `<div class="tick" style="bottom:${n * 25}%"><span>${msFmt(n * max / 4)}</span></div>`).join('');
+    const labels = Array.from({ length: 5 }, (_, i) => hour(buckets[Math.round(i * (count - 1) / 4)].t));
+    const hints = buckets.map(h => `<span data-tip="${hour(h.t)} · 平均 ${msFmt(h.avg)}${multi ? ' · 最高 ' + msFmt(h.peak) : ''}"></span>`).join('');
+    const p95 = id ? rows[0]?.p95 : S.summary.p95;
+    $('trend').innerHTML = `<div class="trend-key"><span>平均首包</span>${multi ? '<span>最高均值</span>' : ''}<span title="各目标最近 60 次 L3 探测的首包样本">P95 <b>${msFmt(p95)}</b></span></div>
+      ${!buckets.some(h => h.avg != null) ? '<div class="empty">暂无首包数据</div>' : `<div class="plot">${ticks}${plot(lines, true)}<div class="hints">${hints}</div></div><div class="axis">${labels.map(t => `<span>${t}</span>`).join('')}</div>`}`;
   }
 
-  /* ---------- 24h 可用率热力 ---------- */
-  function renderHeat() {
-    const box = $('heat');
-    if (!S) return;
-    if (!(S.cards || []).length) {
-      box.innerHTML = '<div class="panel-head"><h2>24h 可用率热力</h2></div>' + bootHtml('', true);
-      return;
-    }
-    const rows = sortedCards().slice(0, MAX_HEAT_ROWS);
-    const ticks = '<div class="heat-lab"></div>' + rows[0].series.map((h, i) =>
-      i % 4 === 0 ? '<div class="heat-tick">' + pad(new Date(h.t).getHours()) + '</div>' : '<div></div>'
-    ).join('');
-    const body = rows.map((c) => {
-      const cells = (c.series || []).map((h) => {
-        const d = new Date(h.t);
-        const label = pad(d.getHours()) + ':00';
-        if (!h.total) return '<div class="heat-cell" data-t="' + esc(c.id) + '" title="' + esc(c.channel + ' · ' + c.model) + ' ' + label + ' 无数据"></div>';
-        const r = h.up / h.total;
-        const cls = r >= 0.995 ? 'ok' : r >= 0.9 ? 'warn' : 'bad';
-        return '<div class="heat-cell ' + cls + '" data-t="' + esc(c.id) + '" title="' + esc(c.channel + ' · ' + c.model) + ' ' + label + ' 可用率 ' + (r * 100).toFixed(1) + '% · ' + h.total + ' 次"></div>';
-      }).join('');
-      return '<div class="heat-lab" data-t="' + esc(c.id) + '" title="' + esc(c.channel + ' / ' + c.model) + '">' + esc(c.channel + ' · ' + c.model) + '</div>' + cells;
-    }).join('');
-    box.innerHTML = '<div class="panel-head"><h2>24h 可用率热力</h2></div>' +
-      '<div class="heat-body"><div class="heat-grid">' + ticks + body + '</div></div>' +
-      '<div class="heat-foot"><span class="ok"><i></i>≥99.5%</span><span class="warn"><i></i>≥90%</span><span class="bad"><i></i>&lt;90%</span><span class="none"><i></i>无数据</span><span style="margin-left:auto">点击行/格查看证据</span></div>';
-  }
-
-  /* ---------- 抽屉：证据与操作 ---------- */
   function miniTrend(c) {
-    const vals = (c.series || []).map((h) => Number.isFinite(h.ttft) ? h.ttft : null);
-    if (!vals.some((v) => Number.isFinite(v))) return '';
-    const max = niceMax(Math.max.apply(null, vals.filter((v) => Number.isFinite(v))) || 1);
-    const pts = vals.map((v, i) => v == null ? null : ((i / 23) * 100).toFixed(2) + ',' + (92 - (v / max) * 84).toFixed(2)).filter(Boolean).join(' ');
-    return '<svg class="dv-mini" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">' +
-      '<polyline points="' + pts + '" fill="none" stroke="var(--ui-accent)" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>';
+    const vals = (c.series || []).map(h => h.ttft);
+    if (!vals.some(Number.isFinite)) return '';
+    return `<div class="dv-mini">${plot(drawLine(vals, Math.max(1, ...vals.filter(Number.isFinite)), 'var(--ui-ok)'))}</div>`;
   }
 
   function probeRow(p) {
     const st = p.ok ? 'ok' : (p.state === 'degraded' ? 'warn' : 'bad');
-    const label = p.ok ? '成功' : (esc(p.error_kind || '') || p.state || '失败');
+    const label = p.ok ? '成功' : esc(p.error_kind || p.state || '失败');
     return '<div class="dv-probe"><time>' + clockText(p.ts) + '</time>' +
       '<span class="st ' + st + '">' + label + '</span>' +
       '<span class="msg" title="' + esc(p.error_msg || '') + '">' + (Number.isFinite(p.ttft_ms) ? msFmt(p.ttft_ms) + ' · ' : '') + esc(p.error_msg || '正常') + '</span></div>';
@@ -456,9 +359,10 @@
     }
     const probeList = probes && probes.length
       ? probes.slice(0, 8).map(probeRow).join('')
-      : '<div class="dv-calm">最近 24h 内没有 L3 探测记录</div>';    $('drawerBody').innerHTML =
+      : '<div class="dv-calm">最近 24h 内没有 L3 探测记录</div>';
+    $('drawerBody').innerHTML =
       '<div class="dv-sec"><h4>状态</h4><dl class="dv-kv">' +
-      '<dt>状态</dt><dd><span class="ui-status ' + esc(c.state) + '">' + esc(c.stateLabel || STATE_LABEL[c.state] || c.state) + '</span></dd>' +
+      '<dt>状态</dt><dd><span class="ui-status ' + esc(c.state) + '">' + esc(c.stateLabel || STATES[c.state] || c.state) + '</span></dd>' +
       '<dt>健康度</dt><dd>' + Math.round(c.score || 0) + '</dd>' +
       '<dt>24h 可用率</dt><dd class="' + availCls + '">' + pct(c.availability) + '</dd>' +
       '<dt>P95 首包</dt><dd class="' + p95Cls + '">' + msFmt(c.p95) + '</dd>' +
@@ -470,8 +374,7 @@
       '<div class="dv-sec"><h4>最近错误</h4>' + errHtml + '</div>' +
       '<div class="dv-sec"><h4>分层探测</h4>' + levelChain(c) + '</div>' +
       '<div class="dv-sec"><h4>首包走势（24h）</h4>' + (miniTrend(c) || '<div class="dv-calm">暂无趋势数据</div>') + '</div>' +
-      '<div class="dv-sec"><h4>最近探测记录</h4>' + probeList + '</div>' +
-      '<div class="dv-status" id="probeStatus"></div>';
+      '<div class="dv-sec"><h4>最近探测记录</h4>' + probeList + '</div>';
   }
 
   async function loadDrawerProbes(id) {
@@ -491,6 +394,9 @@
     drawerProbes = null;
     $('drawerMask').hidden = false;
     $('drawer').hidden = false;
+    $('drawerBody').scrollTop = 0;
+    $('probeStatus').textContent = '';
+    $('drawerClose').focus();
     fillDrawer(c, null);
     // 带模型上下文跳到诊断页，省去再手填一次模型名
     const ctx = '?model=' + encodeURIComponent(c.model);
@@ -508,16 +414,17 @@
     const probes = await loadDrawerProbes(id);
     if (drawerId !== id) return;
     drawerProbes = probes;
-    fillDrawer(c, probes);
-    if (probing) $('probeStatus').textContent = '正在复测…';
+    fillDrawer(S.cards.find(x => x.id === id) || c, probes);
     // 注意：fillDrawer 只重写 drawerBody，按钮节点不变，这里不能再绑一次，否则点一次会发两次复测
   }
 
   function closeDrawer() {
+    const id = drawerId;
     drawerId = null;
     drawerProbes = null;
     $('drawer').hidden = true;
     $('drawerMask').hidden = true;
+    $('matrix').querySelector(`[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
   }
 
   async function runProbe(id) {
@@ -534,227 +441,213 @@
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok || !j.ok) throw new Error(j.error || ('HTTP ' + res.status));
-      const c = (S && (S.cards || []).find((x) => x.id === id)) || null;
-      if (c) {
-        c.state = j.state || c.state;
-        c.stateLabel = STATE_LABEL[c.state] || c.state;
-        if (Number.isFinite(j.score)) c.score = j.score;
-        c.lastProbeAt = Date.now();
-        if (j.result) {
-          c.lastTtft = j.result.ttft;
-          if (j.result.ok) { c.lastErrorKind = null; c.lastErrorMsg = ''; c.lastErrorLabel = ''; c.lastOkAt = Date.now(); }
-          else { c.lastErrorKind = j.result.errorKind; c.lastErrorMsg = j.result.errorMsg || ''; c.lastErrorLabel = j.result.errorLabel || ''; }
-        }
-        if (st) {
-          const r = j.result || {};
-          st.className = 'dv-status ' + (r.ok ? 'ok' : 'bad');
-          st.textContent = '复测完成：' + (r.ok ? '成功' : (r.errorLabel || '失败')) +
-            (Number.isFinite(r.ttft) ? ' · 首包 ' + msFmt(r.ttft) : '') +
-            (r.errorMsg ? ' · ' + r.errorMsg : '');
-        }
-        updateRow({ targetId: id, state: c.state, score: c.score, lastProbeAt: c.lastProbeAt, lastErrorKind: c.lastErrorKind, lastErrorMsg: c.lastErrorMsg, lastErrorLabel: c.lastErrorLabel, lastTtft: c.lastTtft, consecutiveFail: c.consecutiveFail, availability: null, ttftAvg: c.ttftAvg });
-        if (drawerId === id) fillDrawer(c, drawerProbes);
-        if (st) {
-          st.className = 'dv-status ' + ((j.result && j.result.ok) ? 'ok' : 'bad');
-          const r = j.result || {};
-          st.textContent = '复测完成：' + (r.ok ? '成功' : (r.errorLabel || '失败')) +
-            (Number.isFinite(r.ttft) ? ' · 首包 ' + msFmt(r.ttft) : '') +
-            (r.errorMsg ? ' · ' + r.errorMsg : '');
-        }
+      const c = S.cards.find(x => x.id === id);
+      const r = j.result || {};
+      if (c) updateRow({
+        targetId: id, state: j.state || c.state, score: j.score ?? c.score, lastProbeAt: Date.now(),
+        lastTtft: r.ttft, lastErrorKind: r.errorKind, lastErrorLabel: r.errorLabel, lastErrorMsg: r.errorMsg || ''
+      });
+      if (drawerId !== id) return;
+      st.className = 'dv-status ' + (r.ok ? 'ok' : 'bad');
+      st.textContent = '复测完成：' + (r.ok ? '成功' : (r.errorLabel || '失败')) +
+        (Number.isFinite(r.ttft) ? ' · 首包 ' + msFmt(r.ttft) : '') + (r.errorMsg ? ' · ' + r.errorMsg : '');
+      const probes = await loadDrawerProbes(id);
+      if (drawerId === id && c) {
+        drawerProbes = probes;
+        fillDrawer(S.cards.find(x => x.id === id) || c, probes);
       }
     } catch (err) {
-      if (st) { st.className = 'dv-status bad'; st.textContent = '复测失败：' + (err.message || err); }
+      if (drawerId === id) { st.className = 'dv-status bad'; st.textContent = '复测失败：' + (err.message || err); }
     } finally {
       probing = false;
-      if (btn) btn.disabled = false;
+      btn.disabled = false;
     }
   }
 
-  /* ---------- 总渲染 ---------- */
   function renderAll() {
+    const select = $('trendTarget');
+    const selected = select.value;
+    const options = '<option value="">全部目标</option>' + S.cards.map(c =>
+      `<option value="${esc(c.id)}">${esc(c.channel)} · ${esc(c.model)}</option>`).join('');
+    if (trendOptions !== options) {
+      trendOptions = options;
+      select.innerHTML = options;
+      select.value = S.cards.some(c => c.id === selected) ? selected : '';
+    }
     renderKpis();
-    renderFilters();
-    renderQueue();
     renderMatrix();
+    renderQueue();
     renderTrend();
-    renderHeat();
     updateClock();
+    if (drawerId) {
+      const card = S.cards.find(c => c.id === drawerId);
+      if (card) fillDrawer(card, drawerProbes);
+      else closeDrawer();
+    }
   }
 
   function updateClock() {
-    const now = new Date();
-    $('clock').textContent = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+    $('clock').textContent = clockText(Date.now());
     if (!receivedAt) return;
-    const delay = Math.max(0, Math.round((Date.now() - receivedAt) / 1000));
-    const el = $('delay');
-    el.textContent = delay + 's';
-    el.className = delay > 60 ? 'stale' : '';
+    $('delay').textContent = ago(receivedAt);
+    $('delay').classList.toggle('down', Date.now() - receivedAt > 60000);
+    for (const t of $('matrix').querySelectorAll('[data-ts]')) {
+      const text = ago(Number(t.dataset.ts));
+      if (t.textContent !== text) t.textContent = text;
+    }
   }
 
-  /* ---------- 数据加载 ---------- */
+  function snapshot(data) {
+    if (!Array.isArray(data.cards) || !data.summary) throw new Error('监控数据格式异常');
+    if (data.generatedAt < S?.generatedAt) return;
+    S = data;
+    receivedAt = Date.now();
+    setLive(eventSource?.readyState === 1 ? 'up' : 'degraded');
+    renderAll();
+  }
+
   async function load() {
+    if (loading) return;
+    loading = true;
+    $('refresh').disabled = true;
     try {
-      const res = await fetch(API('/api/monitor/overview'), { cache: 'no-store' });
+      const res = await fetch(API('/api/monitor/overview'), { cache: 'no-store', signal: AbortSignal.timeout(15000) });
       if (!res.ok) {
         const j = await res.json().catch(() => ({}));
         throw new Error(j.error || ('HTTP ' + res.status));
       }
-      S = await res.json();
-      delete S._err;
-      receivedAt = Date.now();
-      setLive('on');
-      renderAll();
+      snapshot(await res.json());
     } catch (err) {
-      setLive('bad');
-      if (!S) {
+      setLive('down');
+      if (!S || S._err) {
         S = { cards: [], incidents: [], summary: {}, _err: err.message || String(err) };
         renderAll();
       }
+    } finally {
+      loading = false;
+      $('refresh').disabled = false;
     }
   }
 
   function connect() {
-    try {
-      eventSource = new EventSource(API('/api/monitor/stream'));
-      eventSource.addEventListener('overview', (e) => {
-        try {
-          S = JSON.parse(e.data);
-          delete S._err;
-          receivedAt = Date.now();
-          setLive('on');
-          renderAll();
-        } catch { /* 单帧解析失败忽略 */ }
-      });
-      eventSource.addEventListener('state', (e) => {
-        try { updateRow(JSON.parse(e.data)); } catch { /* 忽略 */ }
-      });
-      eventSource.addEventListener('probe', (e) => {
-        try { flashRow(JSON.parse(e.data).targetId); } catch { /* 忽略 */ }
-      });
-      eventSource.addEventListener('incident', () => {
-        page = 0;
-        load();
-      });
-      eventSource.onerror = () => setLive('warn');
-    } catch {
-      /* EventSource 不可用时靠轮询 */
-    }
+    if (!window.EventSource) return;
+    eventSource = new EventSource(API('/api/monitor/stream'));
+    const on = (type, fn) => eventSource.addEventListener(type, e => {
+      let data;
+      try { data = JSON.parse(e.data); } catch { return; }
+      fn(data);
+    });
+    on('overview', snapshot);
+    on('state', updateRow);
+    on('probe', d => flashRow(d.targetId));
+    on('incident', load);
+    eventSource.onerror = () => setLive(receivedAt ? 'degraded' : 'down');
   }
 
-  /* ---------- 交互 ---------- */
   function exitKiosk() {
     document.body.classList.remove('kiosk');
-    try {
-      const u = new URL(location.href);
-      u.searchParams.delete('kiosk');
-      history.replaceState(null, '', u.pathname + u.search + u.hash);
-    } catch { /* 忽略 */ }
-    if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(() => {});
-    }
+    const u = new URL(location.href);
+    u.searchParams.delete('kiosk');
+    history.replaceState(null, '', u.pathname + u.search + u.hash);
+    document.exitFullscreen?.().catch(() => {});
   }
 
-  function setPaused(v) {
-    paused = v;
-    document.body.classList.toggle('motion-paused', v);
-    const btn = $('motionToggle');
-    if (btn) btn.textContent = v ? '继续动效' : '暂停动效';
+  function fullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else document.documentElement.requestFullscreen?.().catch(() => {});
+  }
+
+  function motion(value) {
+    paused = value;
+    document.body.classList.toggle('motion-paused', paused);
+    const button = $('motion');
+    button.setAttribute('aria-pressed', paused);
+    button.title = paused ? '恢复动效 (P)' : '暂停动效 (P)';
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = ico(paused ? 'play' : 'voice');
+    orbit?.pause(paused);
+  }
+
+  async function initOrbit() {
+    try {
+      const { startOrbit } = await import('/wall-orbit.js');
+      orbit = await startOrbit({ canvas: $('earth'), tip: $('orbitTip'), reset: $('recenter'), open: openDrawer, labels: STATES });
+      orbit.pause(paused);
+      orbit.update(S?.cards || []);
+      $('orbit').classList.add('ready');
+    } catch {
+      $('orbit').classList.add('offline');
+    }
   }
 
   function bindEvents() {
-    $('stateFilters').addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-f]');
+    for (const el of document.querySelectorAll('[data-icon]')) el.innerHTML = ico(el.dataset.icon);
+    motion(paused);
+    $('motion').onclick = () => motion(!paused);
+    $('distribution').onclick = e => {
+      const key = e.target.closest('[data-state]')?.dataset.state;
+      if (key) $('stateFilters').querySelector(`[data-f="${key}"]`).click();
+    };
+    for (const list of [$('matrix'), $('events')]) {
+      list.onpointerover = e => orbit?.focus(e.target.closest('[data-id]')?.dataset.id);
+      list.onpointerleave = () => orbit?.focus(null);
+    }
+    $('stateFilters').innerHTML = Object.entries({ all: '全部', ...STATES }).map(([key, label]) =>
+      `<button class="${key}" data-f="${key}">${label}<span>0</span></button>`).join('');
+    const reset = () => { page = 0; if (S) renderMatrix(true); };
+    $('stateFilters').onclick = e => {
+      const btn = e.target.closest('button');
       if (!btn) return;
       stateFilter = btn.dataset.f;
-      page = 0;
-      renderFilters();
-      renderMatrix();
-    });
-    $('searchInput').addEventListener('input', (e) => {
-      search = e.target.value;
-      page = 0;
-      renderMatrix();
-    });
-    $('motionToggle').addEventListener('click', () => setPaused(!paused));
-    $('kioskExit').addEventListener('click', exitKiosk);
-    $('drawerClose').innerHTML = ico('close');
-    $('drawerClose').addEventListener('click', closeDrawer);
-    $('drawerMask').addEventListener('click', closeDrawer);
-
-    const locate = (e) => {
-      const el = e.target.closest('[data-t]');
-      if (!el || !el.dataset.t) return false;
-      openDrawer(el.dataset.t);
-      return true;
+      reset();
     };
-    $('matrix').addEventListener('click', (e) => {
-      const row = e.target.closest('.mx-row');
+    $('feedMode').onclick = e => {
+      const btn = e.target.closest('button');
+      if (btn && S) { feedMode = btn.dataset.mode; renderQueue(); $('events').scrollTop = 0; }
+    };
+    $('searchInput').oninput = reset;
+    $('sort').onchange = $('pageSize').onchange = reset;
+    $('prev').onclick = () => { if (page > 0) { page--; renderMatrix(true); } };
+    $('next').onclick = () => { if (S) { page++; renderMatrix(true); } };
+    $('hours').onchange = $('trendTarget').onchange = () => { if (S) renderTrend(); };
+    $('refresh').onclick = load;
+    $('collapse').onclick = () => {
+      const hidden = $('overview').hidden = !$('overview').hidden;
+      $('collapse').setAttribute('aria-expanded', !hidden);
+      $('collapse').title = hidden ? '展开概览' : '收起概览';
+      $('collapse').setAttribute('aria-label', $('collapse').title);
+    };
+    $('density').onclick = () => $('density').setAttribute('aria-pressed', document.body.classList.toggle('compact'));
+    $('fullscreen').onclick = fullscreen;
+    $('fullscreen').hidden = !document.fullscreenEnabled;
+    document.onfullscreenchange = () => {
+      $('fullscreen').title = document.fullscreenElement ? '退出全屏 (F)' : '全屏 (F)';
+      $('fullscreen').setAttribute('aria-label', $('fullscreen').title);
+    };
+    $('kioskExit').onclick = exitKiosk;
+    $('drawerClose').innerHTML = ico('close');
+    $('drawerClose').onclick = $('drawerMask').onclick = closeDrawer;
+    $('matrix').onclick = $('events').onclick = e => {
+      const row = e.target.closest('[data-id]');
       if (row) openDrawer(row.dataset.id);
-    });
-    $('matrix').addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter' && e.key !== ' ') return;
-      const row = e.target.closest('.mx-row');
-      if (row) { e.preventDefault(); openDrawer(row.dataset.id); }
-    });
-    $('incidents').addEventListener('click', locate);
-    $('events').addEventListener('click', locate);
-    $('heat').addEventListener('click', locate);
-    $('trend').addEventListener('click', (e) => {
-      const pt = e.target.closest('.trend-pt');
-      if (pt) { openDrawer(pt.dataset.t); return; }
-      const leg = e.target.closest('.trend-legend button');
-      if (leg) {
-        const id = leg.dataset.t;
-        if (trendOff.has(id)) trendOff.delete(id); else trendOff.add(id);
-        renderTrend();
-      }
-    });
-    $('matrix').addEventListener('mouseenter', () => { matrixHover = true; }, true);
-    $('matrix').addEventListener('mouseleave', () => { matrixHover = false; }, true);
-    $('heat').addEventListener('mouseenter', () => { heatHover = true; }, true);
-    $('heat').addEventListener('mouseleave', () => { heatHover = false; }, true);
-
-    document.addEventListener('keydown', (e) => {
-      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+    };
+    document.addEventListener('keydown', e => {
+      if (e.target.closest('input, textarea, select') || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Escape') {
-        if (drawerId) { closeDrawer(); return; }
-        if (document.body.classList.contains('kiosk')) exitKiosk();
-        return;
+        if (drawerId) closeDrawer();
+        else if (document.body.classList.contains('kiosk')) exitKiosk();
       }
-      const k = e.key.toLowerCase();
-      if (k === 'f') {
-        if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
-        else document.exitFullscreen().catch(() => {});
-      }
-      if (k === 'p') setPaused(!paused);
-    });
-
-    window.addEventListener('resize', () => {
-      page = 0;
-      renderMatrix();
-      renderTrend();
-      renderHeat();
+      if (e.key.toLowerCase() === 'f') fullscreen();
+      if (e.key.toLowerCase() === 'p') motion(!paused);
     });
   }
 
-  /* ---------- 启动 ---------- */
   bindEvents();
-  setPaused(paused);
+  updateClock();
   load();
   connect();
+  initOrbit();
   setInterval(load, 30000);
   setInterval(updateClock, 1000);
-  // 大屏轮播：有抽屉打开或悬停矩阵/热力时暂停，避免打断查看
-  // 调试/截图用只读入口：注入演示数据后手动触发一次重绘，不影响正常轮询与 SSE。
-  window.__llmWall = {
-    render: (state) => { if (state) { S = state; receivedAt = Date.now(); } renderAll(); },
-    state: () => S
-  };
-  setInterval(() => {
-    if (paused || !S || drawerId || matrixHover || heatHover) return;
-    if (pageCount() > 1) {
-      page = (page + 1) % pageCount();
-      renderMatrix();
-    }
-  }, 15000);
+  window.__llmWall = { render: snapshot, state: () => S };
 })();

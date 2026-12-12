@@ -1,4 +1,5 @@
 import express from 'express';
+import { mountWallAssets } from './wall-assets.js';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
 import { createGzip } from 'zlib';
@@ -254,6 +255,7 @@ app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verif
 
 // UI 共享模块处于活跃重构期，禁用一小时强缓存，避免本地联调拿到旧脚本。
 app.use('/ui', express.static(join(__dirname, 'public', 'ui'), { maxAge: 0, etag: true }));
+mountWallAssets(app);
 
 /**
  * 页面本身一律 no-store。

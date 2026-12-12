@@ -52,7 +52,6 @@
   document.body.dataset.page = page;
   const sharedStyles = ['tokens.css', 'components.css', 'shell.css'];
   if (page !== 'monitor' && page !== 'wall') sharedStyles.push('workbench.css');
-  if (page === 'wall') sharedStyles.push('charts.css');
   sharedStyles.forEach(name => {
     if (document.querySelector('link[data-ui-style="' + name + '"]')) return;
     const link = document.createElement('link');
@@ -61,14 +60,6 @@
     link.dataset.uiStyle = name;
     document.head.appendChild(link);
   });
-  if (page === 'wall' && !document.querySelector('script[data-ui-script="charts.js"]')) {
-    const chartScript = document.createElement('script');
-    chartScript.src = '/ui/charts.js';
-    chartScript.defer = true;
-    chartScript.async = false;
-    chartScript.dataset.uiScript = 'charts.js';
-    document.head.appendChild(chartScript);
-  }
   const aside = document.createElement('aside');
   aside.className = 'ui-sidebar';
   aside.setAttribute('aria-label', '主导航');
@@ -77,11 +68,20 @@
     '<div class="ui-sidebar-foot"><button class="ui-nav-link" type="button" id="uiLegacy" style="width:100%;border:0;background:transparent;cursor:pointer">' + ico('history') + '<span>返回原版页面</span></button></div>';
   const top = document.createElement('header');
   top.className = 'ui-topbar';
-  top.innerHTML = '<button class="ui-icon-btn ui-menu-toggle" id="uiMenu" type="button" aria-label="打开导航" aria-expanded="false">' + ico('menu') + '</button>' +
+  top.innerHTML = '<button class="ui-icon-btn ui-menu-toggle" id="uiMenu" type="button" aria-label="打开导航" aria-expanded="false">' + ico('menu') + '</button>';
+  if (page === 'wall') {
+    top.appendChild($('wallHeader'));
+    aside.querySelector('.ui-sidebar-foot').prepend($('backLink'));
+    aside.id = 'wallNav';
+    top.querySelector('#uiMenu').setAttribute('aria-controls', aside.id);
+  } else {
+    top.insertAdjacentHTML('beforeend',
     '<div class="ui-page-id"><div class="eyebrow">' + esc(current.eyebrow) + '</div><h1>' + esc(current.title) + '</h1></div><div class="ui-topbar-spacer"></div>' +
     '<div class="ui-context"><label for="uiChannel">当前渠道</label><select class="ui-channel-select" id="uiChannel" aria-label="全局渠道上下文"><option value="">未选择渠道</option></select></div>' +
     '<button class="ui-btn ghost ui-command-open" id="uiCommandOpen" type="button" aria-label="打开命令面板">' + ico('search') + '<span>搜索与跳转</span><kbd>⌘ K</kbd></button>' +
-    '<a class="ui-icon-btn ui-legacy-link" id="uiLegacyTop" href="?legacy=1" title="打开原版页面" aria-label="打开原版页面">' + ico('external') + '</a>';
+    '<a class="ui-icon-btn ui-legacy-link" id="uiLegacyTop" href="?legacy=1" title="打开原版页面" aria-label="打开原版页面">' + ico('external') + '</a>');
+    top.querySelector('#uiLegacyTop').href = legacyUrl();
+  }
   const backdrop = document.createElement('div');
   backdrop.className = 'ui-mobile-backdrop';
   document.body.prepend(top);
@@ -89,14 +89,21 @@
   document.body.appendChild(backdrop);
   // 每个页面都有重构前的静态备份，统一指向 /legacy/<page>.html
   function legacyUrl() { return '/legacy/' + page + '.html'; }
-  $('uiLegacyTop').href = legacyUrl();
   $('uiLegacy').addEventListener('click', () => { location.href = legacyUrl(); });
-  function setMenu(open) { document.body.classList.toggle('ui-nav-open', open); $('uiMenu').setAttribute('aria-expanded', String(open)); }
+  function setMenu(open) {
+    document.body.classList.toggle('ui-nav-open', open);
+    $('uiMenu').setAttribute('aria-expanded', String(open));
+    if (page === 'wall') {
+      if (open) aside.querySelector('[aria-current]')?.focus();
+      else if (aside.contains(document.activeElement)) $('uiMenu').focus();
+    }
+  }
   $('uiMenu').addEventListener('click', () => setMenu(!document.body.classList.contains('ui-nav-open')));
   backdrop.addEventListener('click', () => setMenu(false));
 
   function $(id) { return document.getElementById(id); }
   function localChannels() {
+    if (page === 'wall') return [];
     try { const list = JSON.parse(localStorage.getItem('llm-channels-v1') || '[]'); return Array.isArray(list) ? list : []; } catch { return []; }
   }
   let contextChannels = localChannels();
@@ -108,8 +115,8 @@
     try { last = localStorage.getItem('llm-last-channel-v1') || ''; } catch {}
     select.value = contextChannels.some(c => c.id === old) ? old : (contextChannels.some(c => c.id === last) ? last : '');
   }
-  renderContext();
-  select.addEventListener('change', () => {
+  if (select) renderContext();
+  select?.addEventListener('change', () => {
     const cfg = contextChannels.find(c => c.id === select.value);
     if (!cfg || !window.LLMCommon) return;
     const mapPage = page === 'index' ? 'index' : page;
@@ -151,12 +158,13 @@
   mask.addEventListener('click', e => { if (e.target === mask) closeCommand(); const btn = e.target.closest('[data-command]'); if (btn) { const command = filtered[Number(btn.dataset.command)]; closeCommand(); if (command) command.run(); } });
   input.addEventListener('input', () => { selected = 0; renderCommands(); });
   document.addEventListener('keydown', e => {
+    if (page === 'wall' && document.body.classList.contains('kiosk')) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); mask.hidden ? openCommand() : closeCommand(); return; }
     if (e.key === 'Escape') { if (!mask.hidden) closeCommand(); setMenu(false); }
     if (mask.hidden) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); selected = (selected + (e.key === 'ArrowDown' ? 1 : -1) + filtered.length) % Math.max(1, filtered.length); renderCommands(); }
     if (e.key === 'Enter' && filtered[selected]) { e.preventDefault(); const command = filtered[selected]; closeCommand(); command.run(); }
   });
-  window.addEventListener('storage', e => { if (e.key === 'llm-channels-v1') { contextChannels = localChannels(); renderContext(); } });
+  window.addEventListener('storage', e => { if (select && e.key === 'llm-channels-v1') { contextChannels = localChannels(); renderContext(); } });
   window.LLMUI = Object.assign(window.LLMUI || {}, { openCommand, currentPage: page, navigate: href => { location.href = href; } });
 })();

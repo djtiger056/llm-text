@@ -5,61 +5,88 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>中控台 · 渠道运行控制室</title>
   <link rel="icon" href="data:,">
+  <link rel="preload" as="font" type="font/woff2" crossorigin href="/wall-assets/rajdhani.woff2">
+  <link rel="stylesheet" href="/ui/tokens.css" data-ui-style="tokens.css">
+  <link rel="stylesheet" href="/ui/components.css" data-ui-style="components.css">
+  <link rel="stylesheet" href="/ui/shell.css" data-ui-style="shell.css">
   <link rel="stylesheet" href="/wall-new.css">
-<!-- Load shell styles before first paint; dynamic CSS caused oversized filled SVG flashes. -->
-<link rel="stylesheet" href="/ui/tokens.css" data-ui-style="tokens.css">
-<link rel="stylesheet" href="/ui/components.css" data-ui-style="components.css">
-<link rel="stylesheet" href="/ui/shell.css" data-ui-style="shell.css">
 </head>
 <body class="wall" data-page="wall">
-  <div class="wall-wrap" id="wallWrap">
-    <header class="statusbar" aria-label="全局状态">
-      <div class="sb-live"><i class="sb-dot" id="liveDot"></i><span id="liveText">连接中</span></div>
-      <div class="sys-badge" id="sysBadge">系统自检中</div>
-      <div class="sb-kpis" id="kpis"></div>
-      <div class="sb-controls kiosk-hide">
-        <button class="ui-btn sm ghost" id="motionToggle" type="button" title="暂停/继续动效（P 键）">暂停动效</button>
-        <a class="ui-btn sm ghost" href="/monitor.html">渠道管理</a>
-        <a class="ui-btn sm ghost" id="backLink" href="/index.html">测速工具</a>
-      </div>
-      <div class="sb-meta">
-        <span class="sb-delay">延迟 <b id="delay">—</b></span>
-        <span class="sb-clock" id="clock">--:--:--</span>
-        <button class="ui-btn sm ghost kiosk-only" id="kioskExit" type="button" title="退出大屏模式（Esc）">退出大屏</button>
-      </div>
-    </header>
-
-    <main class="wall-grid" id="wallGrid">
-      <section class="panel queue-panel" aria-label="事件队列">
-        <div class="panel-head">
-          <h2>待处理事件</h2>
-          <span class="count" id="incCount">0 条</span>
-        </div>
-        <div class="queue-list" id="incidents"></div>
-        <div class="panel-head sub">
-          <h3>最近异常</h3>
-        </div>
-        <div class="queue-list slim" id="events"></div>
-      </section>
-
-      <section class="panel matrix-panel" aria-label="渠道模型健康矩阵">
-        <div class="panel-head">
-          <h2>渠道 × 模型健康矩阵</h2>
-          <div class="matrix-tools kiosk-hide">
-            <div class="sb-filters" id="stateFilters" role="group" aria-label="按状态筛选"></div>
-            <input class="sb-search" id="searchInput" type="search" placeholder="搜索渠道 / 模型…" aria-label="搜索渠道或模型" autocomplete="off">
-          </div>
-          <span class="page-info" id="pageText">1/1</span>
-        </div>
-        <div class="matrix" id="matrix"></div>
-      </section>
-    </main>
-
-    <section class="timeline" aria-label="联动时间轴">
-      <div class="panel trend-panel" id="trend" aria-label="首包趋势"></div>
-      <div class="panel heat-panel" id="heat" aria-label="24 小时可用率"></div>
-    </section>
+  <div id="wallHeader">
+    <div class="wordmark">
+      <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="#37e6be" d="M16 1 31 9 16 17 1 9Z"/>
+        <path fill="#22bda9" d="m1 12 15 8 15-8v5l-15 8-15-8Z"/>
+        <path fill="#4f859b" d="m1 20 15 8 15-8v4l-15 8-15-8Z"/>
+      </svg>LLM OPS
+    </div>
+    <h1>实时运行中控台<small>LLM OPERATIONS CENTER</small></h1>
+    <span id="liveText" role="status">连接中</span>
+    <span class="sync-age">更新于 <span id="delay">—</span></span>
+    <time id="clock">--:--:--</time>
+    <button id="motion" data-icon="voice" title="暂停动效 (P)" aria-label="暂停动效" aria-pressed="false"></button>
+    <button id="refresh" data-icon="refresh" title="刷新概览" aria-label="刷新概览"></button>
+    <button id="uiCommandOpen" data-icon="search" class="kiosk-hide" title="搜索与跳转 (Ctrl + K)" aria-label="搜索与跳转"></button>
+    <button id="fullscreen" data-icon="expand" title="全屏 (F)" aria-label="全屏"></button>
+    <button class="kiosk-only" id="kioskExit" title="退出大屏 (Esc)">退出大屏</button>
   </div>
+  <a class="ui-nav-link" id="backLink" href="/index.html">返回测速工具</a>
+  <main class="wall-wrap">
+    <div id="overview">
+      <div id="orbit" aria-label="监控目标拓扑">
+        <canvas id="earth" aria-label="监控目标三维拓扑，节点位置不代表地理位置"></canvas>
+        <div id="orbitTip" hidden></div>
+        <div class="orbit-caption"><span>链路拓扑</span><b id="orbitCount"></b></div>
+        <button id="recenter" data-icon="history" aria-label="重置视角" title="重置视角"></button>
+      </div>
+      <section class="health" aria-label="运行概览">
+        <header><h2><i data-icon="speed"></i>运行概览</h2><span id="sysBadge"></span></header>
+        <div id="kpis"></div>
+        <div class="distribution" id="distribution"></div>
+      </section>
+      <section class="performance" aria-label="首包趋势">
+        <header>
+          <h2><i data-icon="activity"></i>首包趋势</h2>
+          <select id="trendTarget" aria-label="趋势监控目标"><option value="">全部目标</option></select>
+          <select id="hours" aria-label="趋势时间范围"><option>6h</option><option>12h</option><option selected>24h</option></select>
+        </header>
+        <div id="trend"></div>
+      </section>
+      <section class="feed" aria-label="事件与探测">
+        <header><h2><i data-icon="history"></i>实时动态</h2>
+          <div class="switch" id="feedMode" role="group" aria-label="动态类型">
+            <button data-mode="incidents" aria-pressed="true">异常 <b id="incCount"></b></button><button data-mode="probes" aria-pressed="false">探测</button>
+          </div>
+        </header>
+        <div id="events"></div>
+      </section>
+    </div>
+    <section class="matrix-panel" aria-label="渠道模型健康矩阵">
+      <div class="toolbar">
+        <h2><i data-icon="grid"></i>渠道监控</h2>
+        <div id="stateFilters" role="group" aria-label="按状态筛选"></div>
+        <label class="search"><i data-icon="search"></i><input id="searchInput" type="search" placeholder="搜索渠道或模型" aria-label="搜索渠道或模型" autocomplete="off"></label>
+        <select id="sort" aria-label="排序方式">
+          <option value="original">默认排序</option><option value="severity">异常优先</option><option value="name">渠道名称</option>
+          <option value="score">健康度最低</option><option value="availability">可用率最低</option><option value="p95">P95 最高</option><option value="lastProbeAt">最近探测</option>
+        </select>
+        <button id="density" data-icon="channel" aria-label="紧凑行距" title="紧凑行距" aria-pressed="false"></button>
+        <button id="collapse" data-icon="arrow" aria-label="收起概览" title="收起概览" aria-expanded="true" aria-controls="overview"></button>
+      </div>
+      <div class="mx-head mx-grid">
+        <span>渠道</span><span>模型</span><span>状态</span><span>健康度</span>
+        <span class="history-head">24h 可用率 <small>−24h<span></span>现在</small></span>
+        <span>P95 首包</span><span>最近探测</span><span class="detail">探测结果</span>
+      </div>
+      <div id="matrix"><div class="empty">正在读取监控数据…</div></div>
+      <footer>
+        <span id="totalText" aria-live="polite"></span>
+        <div class="legend"><span class="up">≥99.5%</span><span class="degraded">≥90%</span><span class="down">&lt;90%</span><span class="unknown">无数据</span></div>
+        <select id="pageSize" aria-label="每页目标数"><option value="0">显示全部</option><option value="10">10 条 / 页</option><option value="20">20 条 / 页</option><option value="50">50 条 / 页</option></select>
+        <button id="prev" title="上一页" aria-label="上一页" data-icon="arrow"></button><span id="pageText"></span><button id="next" title="下一页" aria-label="下一页" data-icon="arrow"></button>
+      </footer>
+    </section>
+  </main>
 
   <div class="drawer-mask" id="drawerMask" hidden></div>
   <aside class="drawer" id="drawer" role="dialog" aria-modal="false" aria-label="证据与操作" hidden>
@@ -68,11 +95,13 @@
       <button class="ui-icon-btn" id="drawerClose" type="button" aria-label="关闭抽屉"></button>
     </div>
     <div class="drawer-body" id="drawerBody"></div>
-    <div class="drawer-foot" id="drawerFoot"></div>
+    <div class="dv-status" id="probeStatus" role="status"></div>
+    <div class="drawer-foot kiosk-hide" id="drawerFoot"></div>
   </aside>
 
   <script src="/ui/icons.js" defer></script>
   <script src="/ui/shell.js" defer></script>
+  <script src="/wall-assets/topojson-client.min.js" defer></script>
   <script src="/wall-app.js" defer></script>
 </body>
 </html>
