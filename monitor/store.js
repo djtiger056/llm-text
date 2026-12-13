@@ -12,6 +12,10 @@ import { statSync } from 'fs';
 import { DB_FILE, LOG_DIR, RETENTION_DAYS, ROLLUP_RETENTION_DAYS } from './config.js';
 import { encrypt, decrypt } from './crypto.js';
 import { normalizeEndpoint } from '../llm-endpoint.js';
+import {
+  cleanPrice, costCents, dayKeyOf, dayStart, usageOf,
+  parseCostTz, DEFAULT_COST_TZ, DAY_MS
+} from './pricing.js';
 
 const MINUTE = 60;
 
@@ -67,8 +71,22 @@ export const DEFAULT_SETTINGS = {
   archiveLogs: true,
   allowPrivate: false,
   probePrompt: '只回复 OK',
+  /**
+   * 费用单价（¥ / 百万 token）。0 = 未知，探测照常进行，只是那次费用记 0。
+   *
+   * 分三层：全局默认 → 渠道覆盖 → 模型目标覆盖，就近生效。
+   * 只有 L3 真实生成与 L4 工具调用会产生费用；L1/L2 不发计费请求，永远记 0。
+   */
   costPerMTokIn: 0,
-  costPerMTokOut: 0
+  costPerMTokOut: 0,
+  /** 最外层单价口径：渠道/目标都没填时套用全局 */
+  costGlobalEnabled: true,
+  /** 费用页「今天/近 7 天/近 30 天」额外展示的成本口径日界，默认跟随进程本地时区 */
+  costTz: DEFAULT_COST_TZ,
+  /** 费用页是否把「按字符估算的 token」算进来（关掉只统计上游真实回传的 usage） */
+  costIncludeEstimated: true,
+  /** 费用页单日柱状/表格的可查询天数上限 */
+  costRetentionDays: RETENTION_DAYS
 };
 
 function clampNumber(v, min, max, fallback) {
@@ -101,8 +119,12 @@ export function normalizeSettings(raw) {
     archiveLogs: s.archiveLogs !== false,
     allowPrivate: !!s.allowPrivate,
     probePrompt: String(s.probePrompt || DEFAULT_SETTINGS.probePrompt).slice(0, 200),
-    costPerMTokIn: clampNumber(s.costPerMTokIn, 0, 1e6, 0),
-    costPerMTokOut: clampNumber(s.costPerMTokOut, 0, 1e6, 0)
+    costPerMTokIn: cleanPrice(s.costPerMTokIn),
+    costPerMTokOut: cleanPrice(s.costPerMTokOut),
+    costGlobalEnabled: s.costGlobalEnabled !== false,
+    costTz: parseCostTz(s.costTz),
+    costIncludeEstimated: s.costIncludeEstimated !== false,
+    costRetentionDays: Math.round(clampNumber(s.costRetentionDays, 1, 3650, RETENTION_DAYS))
   };
 }
 
@@ -244,7 +266,117 @@ CREATE TABLE IF NOT EXISTS qq_chats (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (app_id, kind, openid)
 );
+
+-- 自动探测的费用账本：按「目标 × 本地日」累加。
+-- 单独的日粒度表而不是在 rollups 上加列，是因为 rollups 会被保留期清理、
+-- 且按分钟桶存，拿它算「每天花了多少」要扫几十万行；
+-- 这张表一天一个目标一行，几千个目标也只几万行，保留期也比明细长（费用是账，不能随手清）。
+CREATE TABLE IF NOT EXISTS cost_daily (
+  target_id TEXT NOT NULL REFERENCES targets(id) ON DELETE CASCADE,
+  day INTEGER NOT NULL,
+  day_start INTEGER NOT NULL,
+  probes INTEGER NOT NULL DEFAULT 0,
+  billed_requests INTEGER NOT NULL DEFAULT 0,
+  tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out INTEGER NOT NULL DEFAULT 0,
+  estimated_probes INTEGER NOT NULL DEFAULT 0,
+  cost_cents REAL NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (target_id, day)
+);
+CREATE INDEX IF NOT EXISTS idx_cost_daily_day ON cost_daily(day);
 `;
+
+/* ---------------- 费用预测 ---------------- */
+
+/** 目标每天大约被 L3 / L4 各探测多少次 —— 与 scheduler.dueLevels 的节奏对齐 */
+function probesPerDay(levels, intervalSec, deepIntervalSec) {
+  const set = new Set(String(levels || '').split(',').map((s) => s.trim()));
+  // 故障/恢复中会按 downIntervalSec（默认 60s）加快，但那是偶发，
+  // 预测只用正常节奏，偏高会吓人、偏低会漏算，正常节奏更接近真实账单。
+  const l3 = set.has('l3') ? 86400 / Math.max(30, Number(intervalSec) || 300) : 0;
+  const l4 = set.has('l4') ? 86400 / Math.max(600, Number(deepIntervalSec) || 21600) : 0;
+  return { l3, l4, total: l3 + l4 };
+}
+
+/**
+ * 自动探测的日消耗预测。
+ *
+ * 先在内存库上一次性算出「每个目标最近一次 L3 / L4 的 token 用量」，
+ * 再按目标自己的探测节奏外推。没有历史的目标用「一次最小生成」的保守值
+ * （输入按 prompt 长度估，输出按 max_tokens 的一半估），这样多开一个模型前
+ * 就能看到它大概会烧多少钱。
+ */
+function reportForecast(store, cards, byTarget, settings, now) {
+  const blank = { targets: 0, probesPerDay: 0, tokensInPerDay: 0, tokensOutPerDay: 0, costCentsPerDay: 0, costYuanPerDay: 0, samples: 0 };
+  if (!cards.length) return { ...blank, currency: 'CNY', note: '还没有监控目标' };
+
+  // 最近一次 L3 / L4 的 token 用量：只查一次，避免 N 个目标 N 次查询
+  const sampleStmt = store.db.prepare(`
+    SELECT target_id, level, tokens_in, tokens_out FROM (
+      SELECT target_id, level, tokens_in, tokens_out, ts,
+             ROW_NUMBER() OVER (PARTITION BY target_id, level ORDER BY ts DESC) AS rn
+      FROM probes WHERE level IN ('l3','l4') AND ts >= ?
+    ) WHERE rn = 1`);
+  const samples = new Map();
+  for (const row of sampleStmt.all(now - 14 * DAY_MS)) {
+    const item = samples.get(row.target_id) || {};
+    item[row.level] = {
+      tokensIn: Math.max(0, Number(row.tokens_in) || 0),
+      tokensOut: Math.max(0, Number(row.tokens_out) || 0)
+    };
+    samples.set(row.target_id, item);
+  }
+
+  // 无历史时的保守估算：输入 = prompt 字符数 / 1.5 + 40（chat 模板开销），输出 = max_tokens/2
+  const promptChars = String(settings.probePrompt || '只回复 OK').length;
+  const fallbackIn = Math.max(16, Math.round(promptChars / 1.5) + 40);
+
+  let sum = { ...blank };
+  let priced = 0;
+  for (const card of cards) {
+    if (!card.enabled || !card.channel_enabled) continue;
+    const target = byTarget.get(card.id);
+    if (!target) continue;
+    const pace = probesPerDay(card.levels, card.interval_sec, card.deep_interval_sec);
+    if (!pace.total) continue;
+    const sample = samples.get(card.id) || {};
+    const l3 = sample.l3;
+    const l4 = sample.l4;
+    const l3In = l3 && l3.tokensIn ? l3.tokensIn : fallbackIn;
+    const l3Out = l3 && l3.tokensOut ? l3.tokensOut : Math.max(1, Math.round((Number(card.max_tokens) || 512) / 2));
+    // L4 的 prompt 里有 tools 定义，输入普遍比 L3 大；没有样本时按 3 倍估
+    const l4In = l4 && l4.tokensIn ? l4.tokensIn : l3In * 3;
+    const l4Out = l4 && l4.tokensOut ? l4.tokensOut : 8;
+    const tokensInPerDay = pace.l3 * l3In + pace.l4 * l4In;
+    const tokensOutPerDay = pace.l3 * l3Out + pace.l4 * l4Out;
+    const cents = costCents({
+      tokensIn: tokensInPerDay,
+      tokensOut: tokensOutPerDay,
+      priceIn: target.effectivePriceIn,
+      priceOut: target.effectivePriceOut
+    });
+    if (target.effectivePriceIn || target.effectivePriceOut) priced++;
+    sum.targets += 1;
+    sum.probesPerDay += pace.total;
+    sum.tokensInPerDay += tokensInPerDay;
+    sum.tokensOutPerDay += tokensOutPerDay;
+    sum.costCentsPerDay += cents;
+    if (l3 || l4) sum.samples += 1;
+  }
+
+  return {
+    ...sum,
+    currency: 'CNY',
+    // 四舍五入到分以下两位，前端直接展示
+    costYuanPerDay: Math.round(sum.costCentsPerDay) / 100,
+    costYuanPerMonth: Math.round(sum.costCentsPerDay * 30.4) / 100,
+    pricedTargets: priced,
+    note: priced
+      ? '按各目标最近一次 L3 / L4 的真实 token 用量 × 当前探测间隔外推'
+      : '还没有配置单价，填上单价后这里会给出每天/每月的大致开销'
+  };
+}
 
 export class MonitorStore {
   constructor(file = DB_FILE) {
@@ -263,6 +395,20 @@ export class MonitorStore {
   /** 旧库升级：probes.raw 是后加的列，SCHEMA 的 CREATE TABLE IF NOT EXISTS 不会补 */
   _migrate() {
     this._ensureColumns('probes', [['raw', 'TEXT']]);
+    // 渠道 / 模型目标各自的单价（¥/M tokens），0 = 未设置，回落到全局或上一级
+    this._ensureColumns('channels', [
+      ['cost_in', 'REAL NOT NULL DEFAULT 0'],
+      ['cost_out', 'REAL NOT NULL DEFAULT 0']
+    ]);
+    this._ensureColumns('targets', [
+      ['cost_in', 'REAL NOT NULL DEFAULT 0'],
+      ['cost_out', 'REAL NOT NULL DEFAULT 0']
+    ]);
+    // 老版本可能已经建过 cost_daily，补列（只有本次新增的列需要兜底）
+    this._ensureColumns('cost_daily', [
+      ['billed_requests', 'INTEGER NOT NULL DEFAULT 0'],
+      ['estimated_probes', 'INTEGER NOT NULL DEFAULT 0']
+    ]);
     // 通知出口的事件订阅与最近发送结果是后加的，老库里没有
     this._ensureColumns('notify_targets', [
       ['events', "TEXT NOT NULL DEFAULT 'down,recover'"],
@@ -385,14 +531,17 @@ export class MonitorStore {
       group_name: String(input.group || '默认').trim() || '默认',
       enabled: input.enabled === false ? 0 : 1,
       notes: String(input.notes || ''),
+      cost_in: cleanPrice(input.costIn),
+      cost_out: cleanPrice(input.costOut),
       created_at: now,
       updated_at: now
     };
     this.db.prepare(`INSERT INTO channels
-      (id,name,base_url,api_key_enc,provider,group_name,enabled,notes,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+      (id,name,base_url,api_key_enc,provider,group_name,enabled,notes,cost_in,cost_out,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       row.id, row.name, row.base_url, row.api_key_enc, row.provider,
-      row.group_name, row.enabled, row.notes, row.created_at, row.updated_at
+      row.group_name, row.enabled, row.notes, row.cost_in, row.cost_out,
+      row.created_at, row.updated_at
     );
     return id;
   }
@@ -410,6 +559,8 @@ export class MonitorStore {
     if (patch.group != null) add('group_name', String(patch.group).trim() || '默认');
     if (patch.enabled != null) add('enabled', patch.enabled ? 1 : 0);
     if (patch.notes != null) add('notes', String(patch.notes));
+    if (patch.costIn != null) add('cost_in', cleanPrice(patch.costIn));
+    if (patch.costOut != null) add('cost_out', cleanPrice(patch.costOut));
     if (!sets.length) return true;
     add('updated_at', Date.now());
     vals.push(id);
@@ -437,8 +588,8 @@ export class MonitorStore {
     const now = Date.now();
     const id = randomUUID();
     this.db.prepare(`INSERT INTO targets
-      (id,channel_id,model,interval_sec,timeout_ms,max_tokens,levels,deep_interval_sec,enabled,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+      (id,channel_id,model,interval_sec,timeout_ms,max_tokens,levels,deep_interval_sec,enabled,cost_in,cost_out,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       id,
       channelId,
       String(input.model || '').trim(),
@@ -448,6 +599,8 @@ export class MonitorStore {
       String(input.levels || 'l1,l2,l3'),
       Math.round(clampNumber(input.deepIntervalSec, 600, 604800, 21600)),
       input.enabled === false ? 0 : 1,
+      cleanPrice(input.costIn),
+      cleanPrice(input.costOut),
       now,
       now
     );
@@ -468,6 +621,8 @@ export class MonitorStore {
     if (patch.levels != null) add('levels', String(patch.levels));
     if (patch.deepIntervalSec != null) add('deep_interval_sec', Math.round(clampNumber(patch.deepIntervalSec, 600, 604800, current.deep_interval_sec)));
     if (patch.enabled != null) add('enabled', patch.enabled ? 1 : 0);
+    if (patch.costIn != null) add('cost_in', cleanPrice(patch.costIn));
+    if (patch.costOut != null) add('cost_out', cleanPrice(patch.costOut));
     if (!sets.length) return true;
     add('updated_at', Date.now());
     vals.push(id);
@@ -644,6 +799,289 @@ export class MonitorStore {
     return this.db.prepare(`SELECT ts, error_kind, error_msg FROM probes
       WHERE target_id = ? AND ok = 0 AND ts >= ? ORDER BY ts DESC LIMIT ?`)
       .all(targetId, fromTs, limit);
+  }
+
+  /* ---------------- 探测费用 ---------------- */
+
+  /**
+   * 单价解析：模型目标 > 渠道 > 全局默认。返回 ¥/M tokens。
+   *
+   * 为什么不让调用方自己挑：三处价格都可能为 0（未填），
+   * 判定规则散在 scheduler / api / 前端会各写一份，最后一定对不上。
+   */
+  priceFor(targetRow) {
+    const t = targetRow || {};
+    const settings = this.getSettings();
+    const pick = (...vals) => {
+      for (const v of vals) {
+        const n = cleanPrice(v);
+        if (n > 0) return n;
+      }
+      return 0;
+    };
+    const channel = t.channel_id ? (this.getChannel(t.channel_id) || {}) : {};
+    const useGlobal = settings.costGlobalEnabled !== false;
+    return {
+      in: pick(t.cost_in, channel.cost_in, useGlobal ? settings.costPerMTokIn : 0),
+      out: pick(t.cost_out, channel.cost_out, useGlobal ? settings.costPerMTokOut : 0),
+      source: cleanPrice(t.cost_in) || cleanPrice(t.cost_out) ? 'target'
+        : (cleanPrice(channel.cost_in) || cleanPrice(channel.cost_out) ? 'channel'
+          : (useGlobal && (settings.costPerMTokIn || settings.costPerMTokOut) ? 'global' : 'none'))
+    };
+  }
+
+  /**
+   * 记一次探测的费用。
+   *
+   * 只有真的产生计费请求的层才会计入：L1 是 DNS/TCP/TLS + HEAD，L2 是 GET /models，
+   * 上游都不收费；把它们也记成「探测次数」会让「每天花了多少」看起来很多却对不上账。
+   * L3 / L4 以及它们的兜底请求才是真花钱的部分（兜底由 usageOf 合并）。
+   */
+  bumpCost(result, target) {
+    const r = result || {};
+    const level = String(r.level || '');
+    if (level !== 'l3' && level !== 'l4') return null;
+    const t = target || this.getTarget(r.target_id);
+    if (!t) return null;
+
+    const usage = usageOf(r);
+    // L3 空响应 / 被截断时上游照样计费（input 也计价），所以这里不按 ok 过滤。
+    // 唯一的例外是两个 token 都为 0 —— 那种情况是请求根本没到上游（网络层失败）。
+    if (!usage.tokensIn && !usage.tokensOut) return null;
+
+    const price = this.priceFor(t);
+    const cents = costCents({
+      tokensIn: usage.tokensIn,
+      tokensOut: usage.tokensOut,
+      priceIn: price.in,
+      priceOut: price.out
+    });
+    const ts = Number(r.ts) || Date.now();
+    const tz = this.getSettings().costTz;
+    const day = dayKeyOf(ts, tz);
+    const start = dayStart(ts, tz);
+    const estimated = usage.estimated ? 1 : 0;
+
+    this.db.prepare(`INSERT INTO cost_daily
+      (target_id,day,day_start,probes,billed_requests,tokens_in,tokens_out,estimated_probes,cost_cents,updated_at)
+      VALUES (?,?,?,1,?,?,?,?,?,?)
+      ON CONFLICT(target_id,day) DO UPDATE SET
+        probes = probes + 1,
+        billed_requests = billed_requests + excluded.billed_requests,
+        tokens_in = tokens_in + excluded.tokens_in,
+        tokens_out = tokens_out + excluded.tokens_out,
+        estimated_probes = estimated_probes + excluded.estimated_probes,
+        cost_cents = cost_cents + excluded.cost_cents,
+        day_start = excluded.day_start,
+        updated_at = excluded.updated_at`).run(
+      t.id, day, start, usage.billedRequests, usage.tokensIn, usage.tokensOut,
+      estimated, cents, Date.now()
+    );
+
+    return {
+      ts,
+      targetId: t.id,
+      channelId: t.channel_id || null,
+      channel: t.channel_name || t.name || '',
+      model: t.model || '',
+      level,
+      tokensIn: usage.tokensIn,
+      tokensOut: usage.tokensOut,
+      estimated: !!usage.estimated,
+      billedRequests: usage.billedRequests,
+      priceIn: price.in,
+      priceOut: price.out,
+      priceSource: price.source,
+      costCents: cents,
+      costYuan: cents / 100
+    };
+  }
+
+  /** 某个目标最近 N 天的费用（含今天），用于模型行的「今日 ¥x.xx」 */
+  targetCostSummary(targetId, { days = 1, tz, now = Date.now() } = {}) {
+    const zone = tz || this.getSettings().costTz;
+    const fromDay = dayKeyOf(dayStart(now, zone) - (Math.max(1, days) - 1) * DAY_MS, zone);
+    const row = this.db.prepare(`SELECT
+        COALESCE(SUM(probes),0) AS probes,
+        COALESCE(SUM(tokens_in),0) AS tokensIn,
+        COALESCE(SUM(tokens_out),0) AS tokensOut,
+        COALESCE(SUM(estimated_probes),0) AS estimated,
+        COALESCE(SUM(cost_cents),0) AS cents
+      FROM cost_daily WHERE target_id = ? AND day >= ?`).get(targetId, fromDay);
+    return {
+      days,
+      probes: Number(row.probes || 0),
+      tokensIn: Number(row.tokensIn || 0),
+      tokensOut: Number(row.tokensOut || 0),
+      estimatedProbes: Number(row.estimated || 0),
+      costCents: Number(row.cents || 0),
+      costYuan: Number(row.cents || 0) / 100
+    };
+  }
+
+  listCostDays(targetId, { days = 30, tz, now = Date.now() } = {}) {
+    const zone = tz || this.getSettings().costTz;
+    const n = Math.min(3650, Math.max(1, Math.round(Number(days) || 30)));
+    const from = dayStart(now, zone) - (n - 1) * DAY_MS;
+    const fromDay = dayKeyOf(from, zone);
+    const sql = targetId
+      ? 'SELECT * FROM cost_daily WHERE target_id = ? AND day >= ? ORDER BY day ASC'
+      : 'SELECT * FROM cost_daily WHERE day >= ? ORDER BY day ASC';
+    return (targetId ? this.db.prepare(sql).all(targetId, fromDay) : this.db.prepare(sql).all(fromDay))
+      .map((r) => ({
+        day: Number(r.day),
+        dayStart: Number(r.day_start),
+        targetId: r.target_id,
+        probes: Number(r.probes || 0),
+        billedRequests: Number(r.billed_requests || 0),
+        tokensIn: Number(r.tokens_in || 0),
+        tokensOut: Number(r.tokens_out || 0),
+        estimatedProbes: Number(r.estimated_probes || 0),
+        costCents: Number(r.cost_cents || 0),
+        costYuan: Number(r.cost_cents || 0) / 100
+      }));
+  }
+
+  /**
+   * 费用总览：给「费用」页与 /costs 接口。
+   *
+   * 返回「按本地日铺满的空序列」而不是只回有数据的日子：否则前端画柱状图
+   * 要把 0 值补齐，补错一格整张图就错位（ha.js 里踩过同类坑）。
+   */
+  costReport({ days = 30, tz, now = Date.now() } = {}) {
+    const settings = this.getSettings();
+    const zone = tz || settings.costTz;
+    const n = Math.min(3650, Math.max(1, Math.round(Number(days) || 30)));
+    const todayStart = dayStart(now, zone);
+    const fromStart = todayStart - (n - 1) * DAY_MS;
+    const rows = this.listCostDays(null, { days: n, tz: zone, now });
+    const cards = this.listCards();
+    const byTarget = new Map();
+    for (const row of cards) {
+      const price = this.priceFor(row);
+      byTarget.set(row.id, {
+        targetId: row.id,
+        channelId: row.channel_id,
+        channel: row.channel_name,
+        model: row.model,
+        enabled: !!(row.enabled && row.channel_enabled),
+        levels: String(row.levels || '').split(',').map((s) => s.trim()).filter(Boolean),
+        intervalSec: Number(row.interval_sec) || 300,
+        priceIn: cleanPrice(row.cost_in),
+        priceOut: cleanPrice(row.cost_out),
+        effectivePriceIn: price.in,
+        effectivePriceOut: price.out,
+        priceSource: price.source,
+        probes: 0,
+        billedRequests: 0,
+        tokensIn: 0,
+        tokensOut: 0,
+        estimatedProbes: 0,
+        costCents: 0
+      });
+    }
+    const blank = () => ({ probes: 0, billedRequests: 0, tokensIn: 0, tokensOut: 0, estimatedProbes: 0, costCents: 0 });
+    const bucket = new Map();
+    for (let t = fromStart; t <= todayStart; t += DAY_MS) {
+      // items 是「这天各个模型花了多少」，前端点开某一天就能看到是谁在烧钱；
+      // 不按天再查一次库，顺手在这里累出来。
+      bucket.set(t, { day: t, ...blank(), items: new Map() });
+    }
+    const total = blank();
+    for (const r of rows) {
+      // day_start 是写入当时的日界；用户改了 costTz 之后老行可能落在空隙里。
+      // 这里用 day 反推出属于当前时区的哪一天，但不做四舍五入到半天 —— 日界变化最多几小时，
+      // 老数据的归属只影响个别边界，宁可落在相邻日也不要整行丢弃。
+      let key = dayKeyOf(r.dayStart, zone) === r.day ? r.dayStart : null;
+      if (key == null) {
+        const guess = dayStart(r.dayStart, zone);
+        key = bucket.has(guess) ? guess : null;
+      }
+      const add = (into) => {
+        into.probes += r.probes;
+        into.billedRequests += r.billedRequests;
+        into.tokensIn += r.tokensIn;
+        into.tokensOut += r.tokensOut;
+        into.estimatedProbes += r.estimatedProbes;
+        into.costCents += r.costCents;
+      };
+      const hit = key == null ? null : bucket.get(key);
+      if (hit) {
+        add(hit);
+        const card = byTarget.get(r.targetId);
+        if (card) {
+          const item = hit.items.get(r.targetId) || {
+            targetId: r.targetId, channel: card.channel, model: card.model, ...blank(),
+            effectivePriceIn: card.effectivePriceIn, effectivePriceOut: card.effectivePriceOut
+          };
+          add(item);
+          hit.items.set(r.targetId, item);
+        }
+      }
+      add(total);
+      const card = byTarget.get(r.targetId);
+      if (card) add(card);
+    }
+
+    const weekFrom = todayStart - 6 * DAY_MS;
+    const today = bucket.get(todayStart) || { ...blank(), day: todayStart, items: new Map() };
+    const monthFrom = todayStart - 29 * DAY_MS;
+    const sum7 = blank();
+    const sum30 = blank();
+    for (const [day, b] of bucket) {
+      if (day >= monthFrom) { sum30.costCents += b.costCents; sum30.probes += b.probes; }
+      if (day >= weekFrom) { sum7.costCents += b.costCents; sum7.probes += b.probes; }
+    }
+    const series = Array.from(bucket.values())
+      .sort((a, b) => a.day - b.day)
+      // Map 不能直接 JSON 化；转成按花费倒序的数组，前端拿到就能渲染
+      .map((d) => ({ ...d, items: Array.from(d.items.values()).sort((a, b) => b.costCents - a.costCents) }));
+    const activeDays = series.filter((d) => d.probes > 0).length;
+    const targets = Array.from(byTarget.values()).sort((a, b) => b.costCents - a.costCents);
+
+    // 「按当前单价，一天会花多少」：用这个目标历史平均的每次探测 token 数 × 每天探测次数推算。
+    // 让用户填完价格立刻看到量级，而不必等一天。
+    const forecast = reportForecast(this, cards, byTarget, settings, now);
+
+    return {
+      tz: zone === 'local' ? 'local' : zone,
+      days: n,
+      from: fromStart,
+      todayStart,
+      currency: 'CNY',
+      pricing: {
+        enabled: settings.costGlobalEnabled !== false,
+        in: settings.costPerMTokIn,
+        out: settings.costPerMTokOut,
+        includeEstimated: settings.costIncludeEstimated !== false,
+        unit: '¥/M tokens',
+        // 三处都没填时前端要提示「填价格才看得到金额」，而不是显示一堆 0
+        configured: !!(settings.costPerMTokIn || settings.costPerMTokOut
+          || cards.some((c) => cleanPrice(c.cost_in) || cleanPrice(c.cost_out)))
+      },
+      today: {
+        day: todayStart,
+        probes: today.probes || 0,
+        billedRequests: today.billedRequests || 0,
+        tokensIn: today.tokensIn || 0,
+        tokensOut: today.tokensOut || 0,
+        estimatedProbes: today.estimatedProbes || 0,
+        costCents: today.costCents || 0,
+        costYuan: (today.costCents || 0) / 100
+      },
+      last7: { costCents: sum7.costCents, costYuan: sum7.costCents / 100, probes: sum7.probes },
+      last30: { costCents: sum30.costCents, costYuan: sum30.costCents / 100, probes: sum30.probes },
+      total: {
+        ...total,
+        costYuan: total.costCents / 100,
+        // 折合每天：只按「有探测的日子」摊，停了一周不会把历史成本摊成很便宜
+        avgPerDayYuan: activeDays ? total.costCents / 100 / activeDays : 0,
+        activeDays
+      },
+      forecast,
+      series,
+      targets
+    };
   }
 
   /* ---------------- 事件 ---------------- */
@@ -890,6 +1328,11 @@ export class MonitorStore {
     const a = this.db.prepare('DELETE FROM probes WHERE ts < ?').run(probeCut).changes;
     const b = this.db.prepare('DELETE FROM rollups WHERE bucket < ?').run(Math.floor(rollupCut / 1000)).changes;
     const c = this.db.prepare('DELETE FROM incidents WHERE ended_at IS NOT NULL AND ended_at < ?').run(incidentCut).changes;
+    // 费用账本单独一个保留期：它是「账」，默认至少留两年，
+    // 跟着明细一年就删掉会让「上个月花了多少」变成查不到。
+    const costDays = Math.max(90, Number(settings.costRetentionDays) || days);
+    const costCut = now - costDays * 86400_000;
+    const d = this.db.prepare('DELETE FROM cost_daily WHERE day_start < ?').run(costCut).changes;
     // 高可用调用链与探测明细同寿命；故障/恢复事件至少留 180 天
     let haRequests = 0;
     let haEvents = 0;
@@ -904,10 +1347,12 @@ export class MonitorStore {
       probes: Number(a),
       rollups: Number(b),
       incidents: Number(c),
+      costs: Number(d),
       haRequests: Number(haRequests),
       haEvents: Number(haEvents),
       retentionDays: days,
-      rollupDays
+      rollupDays,
+      costDays
     };
   }
 
@@ -925,7 +1370,12 @@ export class MonitorStore {
       logDir: LOG_DIR,
       probes: Number(span.n || 0),
       oldestTs: span.oldest ? Number(span.oldest) : null,
-      newestTs: span.newest ? Number(span.newest) : null
+      newestTs: span.newest ? Number(span.newest) : null,
+      costDays: Number(this.db.prepare('SELECT COUNT(*) AS n FROM cost_daily').get().n || 0),
+      costOldest: (() => {
+        const r = this.db.prepare('SELECT MIN(day_start) AS t FROM cost_daily').get();
+        return r && r.t ? Number(r.t) : null;
+      })()
     };
   }
 

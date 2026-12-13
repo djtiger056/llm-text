@@ -60,6 +60,18 @@ export function createMonitor() {
     }
     broadcast('state', s);
   });
+  scheduler.events.on('cost', (c) => {
+    // 记一笔开销就推一次：大屏 / 费用页不用轮询也能看到「今天花了多少」在涨
+    broadcast('cost', {
+      targetId: c.targetId,
+      level: c.level,
+      ts: c.ts,
+      tokensIn: c.tokensIn,
+      tokensOut: c.tokensOut,
+      estimated: c.estimated,
+      costYuan: c.costYuan
+    });
+  });
   scheduler.events.on('incident', (e) => {
     broadcast('incident', {
       type: e.type,

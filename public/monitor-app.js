@@ -66,6 +66,43 @@
     return (v / 1073741824).toFixed(2) + ' GB';
   };
 
+  /* ---------- 费用格式 ----------
+     「今天 ¥0.0035」这种量级很常见（一次 L3 探测也就几毫厘），
+     固定两位小数会全变成 ¥0.00，所以按量级换精度：
+       ≥100 元 整数，≥1 元 两位，≥0.01 三位，其余四位但不显示成 0。 */
+  function yuan(yuanValue, opts = {}) {
+    const v = Number(yuanValue) || 0;
+    if (opts.signed && v > 0 && v < 0.00005) return '<0.0001';
+    if (!v) return '0';
+    const abs = Math.abs(v);
+    if (abs >= 100) return v.toFixed(0);
+    if (abs >= 1) return v.toFixed(2);
+    if (abs >= 0.01) return v.toFixed(3);
+    if (abs >= 0.0001) return v.toFixed(4);
+    return v.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+  }
+  const money = (yuanValue, opts = {}) => '¥' + yuan(yuanValue, opts);
+  const int = (n) => (Number(n) || 0).toLocaleString('en-US');
+  const shortTokens = (n) => {
+    const v = Number(n) || 0;
+    if (v >= 1e8) return (v / 1e8).toFixed(1) + '亿';
+    if (v >= 1e4) return (v / 1e4).toFixed(1) + '万';
+    return int(v);
+  };
+  /* 日界是本地日：直接取这一天 0 点的本地时间，别用 UTC 切 */
+  const dayText = (ts) => {
+    if (!ts) return '—';
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getMonth() + 1 + '/' + p(d.getDate());
+  };
+  const weekdayText = (ts) => ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][new Date(ts).getDay()];
+  const isToday = (ts) => {
+    const a = new Date(ts);
+    const b = new Date();
+    return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  };
+
   /* ---------- 探测结果渲染：接口有驼峰 / 下划线两种返回，这里统一 ---------- */
   function normalizeProbe(r) {
     r = r || {};
@@ -102,6 +139,21 @@
     ].filter(Boolean).map(esc).join('<br>') + '</div>' +
       (p.sample ? '<div class="hist-sample">sample：' + esc(p.sample) + '</div>' : '') +
       rawBlock(p.raw, openRaw);
+  }
+
+  /** 手动复测的结果里带这次花的钱：手动探测也在花用户的额度，要能看见 */
+  function costLineHtml(cost) {
+    if (!cost || !Array.isArray(cost.items) || !cost.items.length) return '';
+    const detail = cost.items.map((i) => i.level.toUpperCase() + ' ' +
+      int(i.tokensIn) + ' in / ' + int(i.tokensOut) + ' out' +
+      (i.estimated ? '（估算）' : '') +
+      (i.billedRequests > 1 ? ' · ' + i.billedRequests + ' 次请求' : '') +
+      ' → ' + money(i.costYuan)).join('<br>');
+    const noPrice = !cost.priceIn && !cost.priceOut;
+    return '<div class="m-hint" style="margin-top:8px;">本次费用：<b>' +
+      (noPrice ? '未配置单价' : money(cost.totalYuan)) + '</b>' +
+      (noPrice ? '（在「设置」或渠道里填单价后即可折算）' : (' · 按 ' + esc(cost.priceSource === 'target' ? '模型' : cost.priceSource === 'channel' ? '渠道' : '全局') + ' 单价')) +
+      '<div style="margin-top:4px;line-height:1.6;">' + detail + '</div></div>';
   }
 
   /* ---------- 弹窗 ---------- */
@@ -184,6 +236,9 @@
   let editingProbeBaseline = {};
   let editingNotify = null;
   let currentTab = 'channels';
+  let costs = null;
+  let costDays = 30;
+  let costLoading = false;
 
   function targetInfo(id) {
     for (const c of channels) {
@@ -228,7 +283,9 @@
       intervalSec: Number($('f-interval').value) || 300,
       timeoutMs: Number($('f-timeout').value) || 30000,
       maxTokens: Number($('f-max').value) || 512,
-      levels
+      levels,
+      costIn: Number($('f-cost-in').value) || 0,
+      costOut: Number($('f-cost-out').value) || 0
     };
   }
 
@@ -247,6 +304,10 @@
     $('f-interval').value = 300;
     $('f-timeout').value = 30000;
     $('f-max').value = 512;
+    $('f-cost-in').value = '';
+    $('f-cost-out').value = '';
+    $('f-cost-in').placeholder = '0 = 未设置';
+    $('f-cost-out').placeholder = '0 = 未设置';
     ['l1', 'l2', 'l3'].forEach((l) => { $('lv-' + l).checked = true; });
     $('lv-l4').checked = false;
     $('cancelEdit').hidden = true;
@@ -274,13 +335,24 @@
       $(field).value = current.length && !mixed ? current[0] : '';
       $(field).placeholder = mixed ? '各模型不同；留空保留' : '留空保留';
     }
+    // 单价：渠道自己有就显示出渠道价；各模型填了不同价格时提示「各模型不同」，
+    // 避免用户以为改这里会把模型单独设过的价格一起改掉。
+    for (const [field, prop] of [['f-cost-in', 'costIn'], ['f-cost-out', 'costOut']]) {
+      const own = Number(c[prop]) || 0;
+      const modelPrices = c.targets.map((t) => Number(t[prop]) || 0);
+      const diff = modelPrices.some((v) => v !== own);
+      $(field).value = own || '';
+      $(field).placeholder = own ? '0 = 不修改' : (diff ? '各模型已单独设置' : '0 = 跟随全局');
+    }
     const currentLevels = c.targets[0] ? c.targets[0].levels : 'l1,l2,l3';
     ['l1', 'l2', 'l3', 'l4'].forEach((l) => { $('lv-' + l).checked = String(currentLevels).split(',').includes(l); });
     editingProbeBaseline = {
       intervalSec: $('f-interval').value,
       timeoutMs: $('f-timeout').value,
       maxTokens: $('f-max').value,
-      levels: ['l1', 'l2', 'l3', 'l4'].filter((l) => $('lv-' + l).checked).join(',')
+      levels: ['l1', 'l2', 'l3', 'l4'].filter((l) => $('lv-' + l).checked).join(','),
+      costIn: $('f-cost-in').value,
+      costOut: $('f-cost-out').value
     };
     $('cancelEdit').hidden = false;
     openDrawer();
@@ -366,6 +438,28 @@
     sel.value = groupFilter;
   }
 
+  /**
+   * 模型行的「今日花费」。
+   * 单价为 0 时不显示任何金额（显示 ¥0 会让人以为「探测不要钱」），
+   * 只给一个可点的提示，引导去填价格。
+   */
+  function targetCostHtml(t) {
+    const priced = !!(t.effectiveCostIn || t.effectiveCostOut);
+    if (!priced) {
+      if (!t.todayCostProbes) return '';
+      return '<button class="mon-target-cost" type="button" data-act="price" data-id="' + esc(t.id) +
+        '" title="已探测 ' + t.todayCostProbes + ' 次，但还没填单价，无法折算费用">' +
+        t.todayCostProbes + ' 次 · 待填单价</button>';
+    }
+    const txt = '今日 ' + money(t.todayCostYuan) + (t.todayCostEstimated ? '（含估算）' : '');
+    return '<button class="mon-target-cost priced" type="button" data-act="target-cost" data-id="' + esc(t.id) +
+      '" title="点开看这个模型每天花了多少">' + esc(txt) + '</button>';
+  }
+
+  function channelCostOf(c) {
+    return (c.targets || []).reduce((s, t) => s + (Number(t.todayCostYuan) || 0), 0);
+  }
+
   function targetRow(c, t) {
     const err = t.lastErrorKind ? ((t.lastErrorLabel || t.lastErrorKind) + (t.lastErrorMsg ? ' · ' + t.lastErrorMsg : '')) : '';
     const p95 = t.p95Ms || t.p95;
@@ -376,6 +470,7 @@
       '<span class="mon-badge ' + stateClsOf(t.state) + '">' + esc(t.stateLabel || STATE_LABEL[t.state] || t.state) + '</span>' +
       '<span class="mon-target-metric">' + esc(metric) + '</span>' +
       '<span class="mon-target-metric">' + (t.lastProbeAt ? ago(t.lastProbeAt) + '前探测' : '未探测') + '</span>' +
+      targetCostHtml(t) +
       '<span class="mon-target-err" title="' + esc(err) + '">' + esc(err || (t.enabled ? '' : '已停用')) + '</span>' +
       '<span class="mon-grow"></span>' +
       '<button class="mon-btn sm" data-act="test" data-id="' + esc(t.id) + '">复测</button>' +
@@ -384,6 +479,7 @@
         '<button class="mon-icon-btn" type="button" data-menu-toggle aria-label="更多操作" aria-haspopup="true" aria-expanded="false">⋯</button>' +
         '<div class="mon-menu" hidden>' +
           '<button type="button" data-act="edit-target" data-id="' + esc(t.id) + '">探测间隔 / 超时</button>' +
+          '<button type="button" data-act="price" data-id="' + esc(t.id) + '">单价（费用折算）</button>' +
           '<button type="button" data-act="toggle-target" data-id="' + esc(t.id) + '" data-enabled="' + (t.enabled ? 1 : 0) + '">' + (t.enabled ? '停用这个模型' : '启用这个模型') + '</button>' +
           '<button type="button" class="danger" data-act="del-target" data-id="' + esc(t.id) + '">删除模型</button>' +
         '</div>' +
@@ -395,6 +491,7 @@
     const st = channelStats(c);
     const issues = st.down + st.degraded + st.recovering;
     const worst = channelWorst(st);
+    const spend = channelCostOf(c);
     const inner = st.total
       ? c.targets.slice().sort((a, b) => (STATE_ORDER[a.state] ?? 9) - (STATE_ORDER[b.state] ?? 9)).map((t) => targetRow(c, t)).join('')
       : '<div class="mon-empty-inline">这个渠道还没有模型，在下面输入模型名即可开始探测。</div>';
@@ -407,11 +504,13 @@
             '<span class="mon-badge ' + (c.enabled ? 'ok' : 'mute') + '">' + (c.enabled ? '启用' : '停用') + '</span>' +
             '<span class="mon-badge mute">' + esc(c.provider || 'auto') + '</span>' +
             (issues ? '<span class="mon-badge ' + stateClsOf(worst) + '">' + issues + ' 个待处理</span>' : '') +
+            (spend > 0 ? '<span class="mon-channel-cost" title="这个渠道下所有模型今天的探测开销">今日 <b>' + money(spend) + '</b></span>' : '') +
           '</div>' +
           '<div class="mon-channel-sub">' +
             '<code title="' + esc(c.baseUrl) + '">' + esc(c.baseUrl) + '</code>' +
             '<span>' + esc(c.group || '默认') + '</span>' +
             '<span>Key ' + esc(c.keyMasked || '未设置') + '</span>' +
+            ((c.costIn || c.costOut) ? '<span>单价 ' + money(c.costIn) + ' / ' + money(c.costOut) + ' 每百万</span>' : '') +
           '</div>' +
         '</div>' +
         '<span class="mon-grow"></span>' +
@@ -494,6 +593,258 @@
     renderChannels();
   }
 
+  /* ---------- 费用页 ---------- */
+  /**
+   * 费用页的所有数字都来自 /costs。
+   *
+   * 为什么不复用 /overview：overview 是给大屏用的，2 秒缓存 + 每张卡片都带 24 个
+   * 小时桶，再塞费用进去会把它撑得更大；而且费用要能按 7/14/30/90 天切，与 overview 无关。
+   */
+  async function loadCosts() {
+    if (costLoading) return;
+    costLoading = true;
+    try {
+      const d = await api('/costs?days=' + encodeURIComponent(costDays));
+      costs = d;
+      renderCosts();
+    } catch (err) {
+      const box = $('costKpis');
+      if (box) box.innerHTML = '<div class="cost-empty" style="grid-column:1/-1;">费用数据加载失败：' + esc(err.message) + '</div>';
+    } finally {
+      costLoading = false;
+    }
+  }
+
+  function renderCosts() {
+    const d = costs;
+    if (!d) return;
+    const p = d.pricing || {};
+    const configured = !!p.configured;
+    const kpis = [
+      ['今天', money(d.today.costYuan), configured
+        ? ((d.today.probes || 0) + ' 次生成 · ' + shortTokens(d.today.tokensIn) + ' in / ' + shortTokens(d.today.tokensOut) + ' out' + (d.today.estimatedProbes ? ' · 含估算' : ''))
+        : '还没有填单价，先看下面的「待填单价」提示'],
+      ['近 7 天', money(d.last7.costYuan), (d.last7.probes || 0) + ' 次生成'],
+      ['近 30 天', money(d.last30.costYuan), (d.last30.probes || 0) + ' 次生成'],
+      ['按当前配置预估', money(d.forecast.costYuanPerDay) + ' / 天',
+        '约 ' + money(d.forecast.costYuanPerMonth) + ' / 月 · ' + (d.forecast.probesPerDay || 0).toFixed(0) + ' 次生成/天']
+    ];
+    $('costKpis').innerHTML = kpis.map(([label, value, hint], i) =>
+      '<div class="cost-kpi' + (i === 0 ? ' accent' : '') + (i === 3 && !configured ? ' warn' : '') + '">' +
+        '<span class="cost-kpi-label">' + esc(label) + '</span>' +
+        '<span class="cost-kpi-value">' + value + '</span>' +
+        '<span class="cost-kpi-hint">' + esc(hint) + '</span>' +
+      '</div>').join('');
+
+    $('costHint').textContent = configured
+      ? ('只统计 L3 真实生成与 L4 工具调用（L1/L2 不发计费请求）；日界 ' +
+        (d.tz === 'local'
+          ? '本地时区'
+          : (() => {
+            // 固定偏移按 ±H:MM 显示：+5.5 小时写成 +05:30，别让人以为自己选错了
+            const abs = Math.abs(Number(d.tz));
+            const h = String(Math.floor(abs / 3600000)).padStart(2, '0');
+            const m = String(Math.round((abs % 3600000) / 60000)).padStart(2, '0');
+            return (Number(d.tz) >= 0 ? '+' : '-') + h + ':' + m + ' 时区';
+          })()) +
+        (p.includeEstimated ? '；上游没回 usage 时按字符估算' : '；只统计上游真实回传的 usage') + '。')
+      : '还没填单价：费用会全部显示为 0。到「设置 → 默认单价」填一次，或给个别渠道 / 模型单独填。';
+    renderCostChart(d.series || []);
+    renderCostRank(d.targets || []);
+    renderCostDays(d.series || []);
+  }
+
+  /** 柱状图：一天一根，高度按所选区间的最大值归一。用 title 属性做悬浮提示，不引图表库。 */
+  function renderCostChart(series) {
+    const el = $('costChart');
+    const legend = $('costLegend');
+    if (!el) return;
+    if (!series.length) {
+      el.innerHTML = '';
+      legend.innerHTML = '';
+      return;
+    }
+    const max = Math.max(...series.map((d) => Number(d.costYuan) || 0), 0);
+    const peak = series.reduce((best, d) => ((Number(d.costYuan) || 0) > (Number(best.costYuan) || 0) ? d : best), series[0]);
+    el.innerHTML = series.map((d) => {
+      const v = Number(d.costYuan) || 0;
+      // 有金额但极小的日子也要看得见：给 2% 的高度下限，否则「花了 0.0001 元」和 0 长得一样
+      const h = v > 0 ? Math.max(2, (v / (max || 1)) * 100) : 0;
+      const cls = [
+        'cost-bar-wrap',
+        isToday(d.day) ? 'today' : '',
+        v > 0 ? '' : 'empty',
+        peak && peak.day === d.day && v > 0 && series.length > 2 ? 'peak' : ''
+      ].filter(Boolean).join(' ');
+      const tip = dayText(d.day) + ' ' + (isToday(d.day) ? '（今天）' : weekdayText(d.day)) + '\n' +
+        (v > 0 ? money(v) : '没有开销') + '\n' +
+        (d.probes || 0) + ' 次生成 · ' + int(d.tokensIn) + ' in / ' + int(d.tokensOut) + ' out' +
+        (d.estimatedProbes ? '\n含 ' + d.estimatedProbes + ' 次估算' : '');
+      return '<div class="' + cls + '" title="' + esc(tip) + '">' +
+        '<div class="cost-bar" style="height:' + h.toFixed(2) + '%"></div></div>';
+    }).join('');
+    legend.innerHTML = '<span>' + esc(dayText(series[0].day)) + '</span>' +
+      '<span>最高 ' + (max > 0 ? money(max) + ' · ' + esc(dayText(peak.day)) : '所选区间还没有开销') + '</span>' +
+      '<span>' + esc(dayText(series[series.length - 1].day)) + (isToday(series[series.length - 1].day) ? '（今天）' : '') + '</span>';
+  }
+
+  function renderCostRank(targets) {
+    const el = $('costRank');
+    if (!el) return;
+    const priced = targets.filter((t) => t.costCents > 0 || (t.effectivePriceIn || t.effectivePriceOut));
+    if (!priced.length) {
+      el.innerHTML = '<div class="cost-empty">所选区间还没有花钱的探测。<br>' +
+        (settings.costPerMTokIn || settings.costPerMTokOut
+          ? '等下一次 L3 探测落库后这里就会出现。'
+          : '先到「设置」填默认单价，或给渠道单独填单价。') + '</div>';
+      return;
+    }
+    const max = Math.max(...priced.map((t) => Number(t.costCents) || 0), 1);
+    el.innerHTML = priced.slice(0, 24).map((t) => {
+      const pct = Math.max(1, (Number(t.costCents) || 0) / max * 100);
+      const noPrice = !t.effectivePriceIn && !t.effectivePriceOut;
+      return '<div class="cost-rank-row' + (t.enabled ? '' : ' off') + '" title="' +
+        esc(t.channel + ' / ' + t.model + '\n' + (t.probes || 0) + ' 次生成 · ' + int(t.tokensIn) + ' in / ' + int(t.tokensOut) + ' out') + '">' +
+        '<div class="cost-rank-name"><b>' + esc(t.model) + '</b><span>' + esc(t.channel) + (t.enabled ? '' : ' · 已停用') + '</span></div>' +
+        '<div class="cost-rank-bar"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
+        '<div class="cost-rank-value">' + (noPrice ? '—' : money(t.costCents / 100)) + '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function renderCostDays(series) {
+    const el = $('costDays');
+    if (!el) return;
+    const daysWithData = series.filter((d) => d.probes > 0);
+    $('costDayHint').textContent = daysWithData.length
+      ? ('有 ' + daysWithData.length + ' 天产生了生成类探测 · 点某一天展开各模型的明细')
+      : '所选区间还没有生成类探测';
+    if (!series.length) {
+      el.innerHTML = '<div class="cost-empty">还没有数据</div>';
+      return;
+    }
+    const max = Math.max(...series.map((d) => Number(d.costYuan) || 0), 0);
+    // 倒序：最近的一天在最上面，和「每天都想知道今天花了多少」的直觉一致
+    const rows = series.slice().reverse().map((d) => {
+      const v = Number(d.costYuan) || 0;
+      const items = (d.items || []).slice().sort((a, b) => b.costCents - a.costCents);
+      const pct = max > 0 ? Math.max(v > 0 ? 1 : 0, (v / max) * 100) : 0;
+      const meta = (d.probes || 0) + ' 次生成' +
+        (d.estimatedProbes ? ' · 估算 ' + d.estimatedProbes + ' 次' : '') +
+        (d.billedRequests && d.billedRequests > d.probes ? ' · ' + d.billedRequests + ' 次请求' : '');
+      return '<details class="cost-day">' +
+        '<summary>' +
+          '<span class="cost-day-date">' + esc(dayText(d.day)) + ' ' + esc(weekdayText(d.day)) + (isToday(d.day) ? ' · 今天' : '') + '</span>' +
+          '<span class="cost-day-amount' + (v > 0 ? '' : ' zero') + '">' + money(v) + '</span>' +
+          '<span class="cost-day-track"><i style="width:' + pct.toFixed(1) + '%"></i></span>' +
+          '<span class="cost-day-meta">' + esc(meta) + '</span>' +
+          '<span class="cost-day-meta">' + int(d.tokensIn) + ' in / ' + int(d.tokensOut) + ' out</span>' +
+        '</summary>' +
+        '<div class="cost-day-body">' + (items.length
+          ? items.map((i) => '<div class="cost-day-item">' +
+              '<span>' + esc(i.channel) + ' / ' + esc(i.model) + (i.estimatedProbes ? ' <span style="opacity:.7">（含估算）</span>' : '') + '</span>' +
+              '<span class="tok">' + int(i.tokensIn) + ' / ' + int(i.tokensOut) + '</span>' +
+              '<span class="amt">' + ((i.effectivePriceIn || i.effectivePriceOut) ? money(i.costCents / 100) : '未填单价') + '</span>' +
+            '</div>').join('')
+          : '<div class="m-hint">这一天没有生成类探测（L1/L2 不计费）</div>') +
+        '</div>' +
+      '</details>';
+    });
+    el.innerHTML = rows.join('');
+  }
+
+  /* ---------- 单价与单目标费用 ---------- */
+
+  /**
+   * 给单个模型填单价。
+   *
+   * 用 prompt() 而不是弹窗表单，理由与上面「探测间隔 / 超时」一致：
+   * 这是低频的两字段编辑，做一套弹窗只为省两次按键不划算；
+   * 但这套 prompt 必须能「清空」—— 填 0 表示回落到渠道 / 全局价，
+   * 否则用户给某个模型填错价后没法改回去。
+   */
+  async function openPriceDialog(t) {
+    const globalHint = settings.costPerMTokIn || settings.costPerMTokOut
+      ? ('全局 ' + settings.costPerMTokIn + ' / ' + settings.costPerMTokOut)
+      : '未设置全局价';
+    const inV = prompt(
+      '输入价（¥/百万 token）\n填 0 表示跟随渠道 / 全局（当前' + globalHint + '）',
+      String(t.costIn || '')
+    );
+    if (inV == null) return;
+    const outV = prompt(
+      '输出价（¥/百万 token）\n填 0 表示跟随渠道 / 全局',
+      String(t.costOut || '')
+    );
+    if (outV == null) return;
+    await api('/targets/' + t.id, {
+      method: 'PATCH',
+      body: JSON.stringify({ costIn: Number(inV) || 0, costOut: Number(outV) || 0 })
+    });
+    toast('单价已保存，历史记录会按新单价重新折算', 'ok');
+    costs = null;
+    await loadChannels();
+    if (currentTab === 'costs') loadCosts();
+  }
+
+  /** 单目标的每日费用：柱状 + 逐日列表，用来回答「这个模型一天烧多少」 */
+  async function openTargetCost(targetId, label) {
+    openModal('每日费用 · ' + label,
+      '<div class="hist-toolbar">' +
+        '<select class="m-input" id="costTargetRange">' +
+          '<option value="7">近 7 天</option>' +
+          '<option value="14">近 14 天</option>' +
+          '<option value="30" selected>近 30 天</option>' +
+          '<option value="90">近 90 天</option>' +
+        '</select>' +
+        '<span class="m-hint" id="costTargetHint">加载中…</span>' +
+      '</div>' +
+      '<div id="costTargetBody"><div class="m-hint">加载中…</div></div>');
+    const load = async () => {
+      const sel = $('costTargetRange');
+      if (!sel) return;
+      $('costTargetHint').textContent = '加载中…';
+      try {
+        const d = await api('/costs?targetId=' + encodeURIComponent(targetId) + '&days=' + sel.value);
+        const series = (d.series || []).slice().reverse();
+        const priced = d.pricing && (d.pricing.effectiveIn || d.pricing.effectiveOut);
+        $('costTargetHint').textContent = priced
+          ? ('区间合计 ' + money(d.total.costYuan) + ' · 单价 ¥' + d.pricing.effectiveIn + ' / ¥' + d.pricing.effectiveOut + ' 每百万')
+          : '这个模型还没有单价，金额按 0 计算';
+        const max = Math.max(...series.map((x) => Number(x.costYuan) || 0), 0);
+        $('costTargetBody').innerHTML =
+          '<div class="cost-chart" style="height:140px;">' + series.map((x) => {
+            const v = Number(x.costYuan) || 0;
+            const h = v > 0 ? Math.max(2, (v / (max || 1)) * 100) : 0;
+            const tip = dayText(x.day) + '\n' + (v > 0 ? money(v) : '没有开销') + '\n' +
+              (x.probes || 0) + ' 次生成 · ' + int(x.tokensIn) + ' in / ' + int(x.tokensOut) + ' out';
+            return '<div class="cost-bar-wrap' + (isToday(x.day) ? ' today' : '') + (v > 0 ? '' : ' empty') + '" title="' + esc(tip) + '">' +
+              '<div class="cost-bar" style="height:' + h.toFixed(2) + '%"></div></div>';
+          }).join('') + '</div>' +
+          '<div class="cost-chart-legend"><span>' + esc(dayText(series[series.length - 1].day)) + '</span>' +
+          '<span>' + (max > 0 ? '最高 ' + money(max) : '没有开销') + '</span>' +
+          '<span>' + esc(dayText(series[0].day)) + ' 今天</span></div>' +
+          '<div class="cost-days" style="margin-top:10px;">' + series.map((x) => {
+            const v = Number(x.costYuan) || 0;
+            return '<div class="cost-day"><summary style="display:grid;">' +
+              '<span class="cost-day-date">' + esc(dayText(x.day)) + ' ' + esc(weekdayText(x.day)) + '</span>' +
+              '<span class="cost-day-amount' + (v > 0 ? '' : ' zero') + '">' + money(v) + '</span>' +
+              '<span class="cost-day-meta">' + (x.probes || 0) + ' 次生成' + (x.estimatedProbes ? ' · 估算 ' + x.estimatedProbes : '') + '</span>' +
+              '<span class="cost-day-meta">' + int(x.tokensIn) + ' in / ' + int(x.tokensOut) + ' out</span>' +
+            '</div>';
+          }).join('') + '</div>' +
+          (d.pricing && d.pricing.source === 'none'
+            ? '<div class="m-hint" style="margin-top:10px;">还没有可用的单价：先点「⋯ → 单价」给这个模型填，或在「设置」里填默认单价（历史记录会一起重算）。</div>'
+            : '');
+      } catch (err) {
+        $('costTargetHint').textContent = '';
+        $('costTargetBody').innerHTML = '<div class="m-hint">加载失败：' + esc(err.message) + '</div>';
+      }
+    };
+    $('costTargetRange').addEventListener('change', load);
+    await load();
+  }
+
   function renderIncidents() {
     const rows = incidents.slice(0, 200);
     $('incBody').innerHTML = rows.length ? rows.map((i) => {
@@ -572,6 +923,10 @@
         '<span class="storage-v">' + fmtBytes(s.dbBytes) + '</span></div>' +
       '<div class="storage-line"><span class="storage-k">时间跨度</span>' +
         '<span class="storage-v" style="margin-left:0;">' + esc(span) + '</span></div>' +
+      '<div class="storage-line"><span class="storage-k">费用账本</span>' +
+        '<span class="storage-v" style="margin-left:0;">' +
+          ((s.costDays || 0) + ' 个「目标 × 天」记录' + (s.costOldest ? ' · 最早 ' + fullTime(s.costOldest).slice(0, 10) : '')) +
+        '</span></div>' +
       '<div class="storage-line"><span class="storage-k">JSONL 归档</span>' +
         '<code>' + esc(s.logDir || '—') + '</code>' +
         '<span class="storage-v">' + esc(logSpan) + '</span></div>';
@@ -590,6 +945,17 @@
     $('s-retention').value = settings.retentionDays ?? 365;
     $('s-rollup').value = settings.rollupRetentionDays ?? 400;
     $('s-prompt').value = settings.probePrompt || '只回复 OK';
+    $('s-cost-in').value = settings.costPerMTokIn || '';
+    $('s-cost-out').value = settings.costPerMTokOut || '';
+    // costTz 在服务端会被归一化成 'local' 或毫秒偏移，回填时还原成用户填过的写法
+    const tz = settings.costTz;
+    $('s-cost-tz').value = (tz === 'local' || tz == null)
+      ? 'local'
+      : ((Number(tz) >= 0 ? '+' : '-') + String(Math.floor(Math.abs(Number(tz)) / 3600000)).padStart(2, '0') +
+        ':' + String(Math.round((Math.abs(Number(tz)) % 3600000) / 60000)).padStart(2, '0'));
+    $('s-cost-retention').value = settings.costRetentionDays ?? 365;
+    $('s-cost-global').checked = settings.costGlobalEnabled !== false;
+    $('s-cost-estimated').checked = settings.costIncludeEstimated !== false;
     $('s-raw').checked = settings.saveRaw !== false;
     $('s-archive').checked = settings.archiveLogs !== false;
     $('s-paused').checked = !!settings.paused;
@@ -1003,6 +1369,7 @@
     if (tab === 'incidents') loadIncidents().catch((e) => toast(e.message, 'err'));
     if (tab === 'notify') loadNotify().catch((e) => toast(e.message, 'err'));
     if (tab === 'settings') loadSettings().catch((e) => toast(e.message, 'err'));
+    if (tab === 'costs') loadCosts();
   }
 
   document.querySelectorAll('.mon-tab').forEach((btn) => {
@@ -1021,11 +1388,15 @@
           intervalSec: $('f-interval').value,
           timeoutMs: $('f-timeout').value,
           maxTokens: $('f-max').value,
-          levels: ['l1', 'l2', 'l3', 'l4'].filter((l) => $('lv-' + l).checked).join(',')
+          levels: ['l1', 'l2', 'l3', 'l4'].filter((l) => $('lv-' + l).checked).join(','),
+          costIn: $('f-cost-in').value,
+          costOut: $('f-cost-out').value
         };
         for (const key of Object.keys(currentProbe)) {
           if (currentProbe[key] === editingProbeBaseline[key] || currentProbe[key] === '') continue;
-          body[key] = key === 'levels' ? currentProbe[key] : Number(currentProbe[key]);
+          if (key === 'levels') body[key] = currentProbe[key];
+          else if (key === 'costIn' || key === 'costOut') body[key] = Number(currentProbe[key]) || 0;
+          else body[key] = Number(currentProbe[key]);
         }
         await api('/channels/' + editing, { method: 'PATCH', body: JSON.stringify(body) });
         toast('渠道已更新', 'ok');
@@ -1297,6 +1668,13 @@
         saveRaw: $('s-raw').checked,
         archiveLogs: $('s-archive').checked,
         probePrompt: $('s-prompt').value.trim() || '只回复 OK',
+        // 单价留空 = 0（未设置），不能传 NaN 让服务端 fallback 到旧值
+        costPerMTokIn: Number($('s-cost-in').value) || 0,
+        costPerMTokOut: Number($('s-cost-out').value) || 0,
+        costTz: $('s-cost-tz').value.trim() || 'local',
+        costRetentionDays: Number($('s-cost-retention').value) || 365,
+        costGlobalEnabled: $('s-cost-global').checked,
+        costIncludeEstimated: $('s-cost-estimated').checked,
         paused: $('s-paused').checked,
         alertEnabled: $('s-alert').checked,
         alertDegraded: $('s-alertdegraded').checked,
@@ -1306,6 +1684,10 @@
       settings = d.settings || settings;
       toast('设置已保存，下个探测周期生效', 'ok');
       await loadSettings();
+      // 单价 / 时区一变，费用页与渠道行上的金额立刻会变（历史记录按新单价重算）
+      costs = null;
+      if (currentTab === 'costs') loadCosts();
+      loadChannels().catch(() => {});
     } catch (err) { toast(err.message, 'err'); }
   });
 
@@ -1321,7 +1703,7 @@
       renderStorage();
       const c = d.cleaned || {};
       toast('清理完成：明细 ' + (c.probes || 0) + ' 条 / 聚合 ' + (c.rollups || 0) +
-        ' 行 / 事件 ' + (c.incidents || 0) + ' 条' +
+        ' 行 / 事件 ' + (c.incidents || 0) + ' 条 / 费用 ' + (c.costs || 0) + ' 行' +
         (c.logs && c.logs.files ? ' / 归档 ' + c.logs.files + ' 个文件' : ''), 'ok');
     } catch (err) {
       toast(err.message, 'err');
@@ -1448,7 +1830,8 @@
           openModal('L3 测试 · ' + label,
             '<div class="probe-card">' + probeHtml(d.result, true) + '</div>' +
             '<div class="m-hint" style="margin-top:8px;">state=' + esc(d.state || '—') +
-            ' · 分数 ' + (d.score ?? '—') + ' · 这次结果已写入历史</div>');
+            ' · 分数 ' + (d.score ?? '—') + ' · 这次结果已写入历史</div>' +
+            costLineHtml(d.cost));
         } catch (err) {
           toast(err.message, 'err');
         } finally {
@@ -1461,6 +1844,12 @@
       if (act === 'history') {
         const t = targetInfo(id);
         return openHistory(id, t ? (t.channelName + ' / ' + t.model) : id);
+      }
+
+      if (act === 'price' || act === 'target-cost') {
+        const t = targetInfo(id);
+        if (!t) return;
+        return act === 'price' ? openPriceDialog(t) : openTargetCost(id, t.channelName + ' / ' + t.model);
       }
 
       if (act === 'edit-target') {
@@ -1558,11 +1947,34 @@
     }
   });
 
+  /* ---------- 费用页的工具栏 ---------- */
+  $('costRange').addEventListener('change', (e) => {
+    costDays = Number(e.target.value) || 30;
+    costs = null;
+    renderCostsSkeleton();
+    loadCosts();
+  });
+  $('costRefresh').addEventListener('click', () => {
+    costs = null;
+    renderCostsSkeleton();
+    loadCosts();
+  });
+
+  function renderCostsSkeleton() {
+    // 切换区间时先清空，避免旧数字在新区间里停留一瞬，看起来像「刚算错了」
+    if (!$('costKpis')) return;
+    $('costKpis').innerHTML = '<div class="cost-empty" style="grid-column:1/-1;">正在统计…</div>';
+    $('costChart').innerHTML = '';
+    $('costLegend').innerHTML = '';
+    $('costRank').innerHTML = '';
+    $('costDays').innerHTML = '';
+  }
+
   refreshAll();
-  /* 侧栏「系统」分组深链：?tab=notify / settings / incidents */
+  /* 侧栏「系统」分组深链：?tab=notify / settings / incidents；?tab=costs 直达费用页 */
   {
     const initTab = new URLSearchParams(location.search).get('tab');
-    if (initTab === 'incidents' || initTab === 'notify' || initTab === 'settings') switchTab(initTab);
+    if (initTab === 'incidents' || initTab === 'notify' || initTab === 'settings' || initTab === 'costs') switchTab(initTab);
   }
   /* 带 ?new=1 直达新增抽屉（中控台空状态的「添加渠道」用它少跳一步） */
   if (new URLSearchParams(location.search).get('new') === '1') {
@@ -1575,4 +1987,6 @@
     const el = document.activeElement;
     if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return; // 正在输入时不要重绘，避免清空
     if (currentTab === 'channels' && !editing) loadChannels().catch(() => {});
+    // 费用页也刷新：自动探测每几分钟就有一笔，放着不动会看着像「不再增长了」
+    if (currentTab === 'costs') loadCosts();
   }, 20000);

@@ -219,6 +219,7 @@ export class MonitorScheduler {
 
     const state = rowToState(t);
     const results = [];
+    const costs = [];
     let decisive = null;
     let primary = null;
 
@@ -241,6 +242,19 @@ export class MonitorScheduler {
 
         this.store.insertProbe(result);
         this.archiveProbe(t, result, settings);
+        // 费用账本：只有 L3/L4 真的发起了计费请求，L1/L2 不发（见 store.bumpCost）。
+        // 放在 insertProbe 之后，是因为 hedge 的用量标记要先落进 flags 才能对账；
+        // 任何异常都不能影响探测主流程 —— 记不上账比探测失败轻。
+        try {
+          const cost = this.store.bumpCost ? this.store.bumpCost(result, t) : null;
+          if (cost) {
+            cost.channel = t.channel_name;
+            costs.push(cost);
+            this.events.emit('cost', cost);
+          }
+        } catch (err) {
+          this.logger.error('[monitor] 记录探测费用失败:', err && err.message ? err.message : err);
+        }
         this.events.emit('probe', {
           targetId: t.id,
           level,
@@ -334,7 +348,8 @@ export class MonitorScheduler {
       this.events.emit('state', payload);
 
       this.syncIncident(t, next, decisive, state.state);
-      return { state: next, result: decisive, results };
+      // costs 里已经含本次每一层的费用（L3 与 L4 可能是两笔），手动探测返回给页面展示
+      return { state: next, result: decisive, results, costs };
     } finally {
       this.active.delete(t.id);
       this.inFlight = Math.max(0, this.inFlight - 1);
@@ -463,11 +478,16 @@ export class MonitorScheduler {
       totalMs: result.total_ms ?? null,
       tokensIn: result.tokens_in ?? null,
       tokensOut: result.tokens_out ?? null,
+      // 费用相关的标记也要能事后对账：hedge 双花、token 是否估算
+      flags: {
+        ...(result.flags || {}),
+        tokensEstimated: !!(result.flags && result.flags.tokensEstimated),
+        hedgeFallback: !!(result.flags && (result.flags.hedgeSalvaged || result.flags.streamTokensIn || result.flags.streamTokensOut))
+      },
       errorKind: result.error_kind || null,
       errorMsg: result.error_msg || '',
       sample: result.sample || '',
-      raw: result.raw || '',
-      flags: result.flags || {}
+      raw: result.raw || ''
     }, LOG_DIR);
   }
 
@@ -480,8 +500,8 @@ export class MonitorScheduler {
         this.logger.log(`[monitor] 清理归档日志：${logs.files} 个文件 / ${(logs.bytes / 1048576).toFixed(1)}MB`);
       }
     }).catch(() => { /* 归档清理失败不影响主库 */ });
-    if (result.probes || result.rollups || result.incidents) {
-      this.logger.log(`[monitor] 清理旧数据：probes=${result.probes} rollups=${result.rollups} incidents=${result.incidents}`);
+    if (result.probes || result.rollups || result.incidents || result.costs) {
+      this.logger.log(`[monitor] 清理旧数据：probes=${result.probes} rollups=${result.rollups} incidents=${result.incidents} costs=${result.costs || 0}`);
     }
     return result;
   }

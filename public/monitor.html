@@ -35,6 +35,7 @@
 
   <nav class="mon-tabs" aria-label="管理台分区">
     <button class="mon-tab on" data-tab="channels">渠道与模型</button>
+    <button class="mon-tab" data-tab="costs" title="自动探测每天花了多少钱">费用</button>
     <button class="mon-tab" data-tab="incidents">事件</button>
     <button class="mon-tab" data-tab="notify">通知出口</button>
     <button class="mon-tab" data-tab="settings">设置</button>
@@ -95,6 +96,8 @@
         </div>
         <div class="m-field c3"><label>分组</label><input class="m-input" id="f-group" placeholder="默认"></div>
         <div class="m-field c6"><label>模型（逗号分隔，可一次加多个）</label><input class="m-input" id="f-models" placeholder="gpt-5.5, claude-opus-4.8"></div>
+        <div class="m-field c3"><label title="上游按 token 计费；自动探测每次 L3 都会真实生成一次，这里填单价才能算出每天花了多少钱">输入价（¥/百万 token）</label><input class="m-input" id="f-cost-in" type="number" min="0" step="0.01" placeholder="0 = 未设置"></div>
+        <div class="m-field c3"><label title="输出 token 通常比输入贵 2~8 倍，按上游报价填">输出价（¥/百万 token）</label><input class="m-input" id="f-cost-out" type="number" min="0" step="0.01" placeholder="0 = 未设置"></div>
         <div class="m-field c3"><label>探测间隔（秒）</label><input class="m-input" id="f-interval" type="number" min="30" value="300"></div>
         <div class="m-field c3"><label title="只限制 DNS/TCP/TLS 与响应头之前的等待；上游开始响应后按流式总预算（至少 120s）放行">连不上超时（毫秒）</label><input class="m-input" id="f-timeout" type="number" min="1000" value="30000"></div>
         <div class="m-field c3"><label>max_tokens</label><input class="m-input" id="f-max" type="number" min="1" max="512" value="512"></div>
@@ -116,6 +119,49 @@
       </div>
     </aside>
   </div>
+
+  <section class="panel" id="p-costs">
+    <div class="cost-kpis" id="costKpis"></div>
+    <div class="cost-grid">
+      <div class="m-card cost-card">
+        <div class="cost-card-head">
+          <div>
+            <h2>每天的开销</h2>
+            <p class="m-hint" id="costHint">自动探测每次 L3 都会真实生成一次，这里按上游 usage 折算成钱。</p>
+          </div>
+          <div class="cost-controls">
+            <select class="mon-select" id="costRange" aria-label="时间范围">
+              <option value="7">近 7 天</option>
+              <option value="14">近 14 天</option>
+              <option value="30" selected>近 30 天</option>
+              <option value="90">近 90 天</option>
+            </select>
+            <button class="mon-btn sm" type="button" id="costRefresh">刷新</button>
+          </div>
+        </div>
+        <div class="cost-chart" id="costChart"></div>
+        <div class="cost-chart-legend" id="costLegend"></div>
+      </div>
+      <div class="m-card cost-card">
+        <div class="cost-card-head">
+          <div>
+            <h2>消耗排行</h2>
+            <p class="m-hint">按所选区间内的费用排序；停用的目标也列出来，方便对比</p>
+          </div>
+        </div>
+        <div class="cost-rank" id="costRank"></div>
+      </div>
+    </div>
+    <div class="m-card cost-card">
+      <div class="cost-card-head">
+        <div>
+          <h2>逐日明细</h2>
+          <p class="m-hint" id="costDayHint">每天一行，点开可看当天各模型花了多少</p>
+        </div>
+      </div>
+      <div class="cost-days" id="costDays"></div>
+    </div>
+  </section>
 
   <section class="panel" id="p-incidents">
     <div class="m-card" style="padding:12px 14px;">
@@ -226,7 +272,13 @@
         <div class="m-field"><label>明细保留天数（默认 365）</label><input class="m-input" id="s-retention" type="number" min="1" max="3650"></div>
         <div class="m-field"><label>聚合保留天数（不会短于明细）</label><input class="m-input" id="s-rollup" type="number" min="30" max="3650"></div>
         <div class="m-field" style="grid-column:1/-1;"><label>探测 Prompt</label><input class="m-input" id="s-prompt" placeholder="只回复 OK"></div>
+        <div class="m-field"><label title="全局默认单价：渠道 / 模型没单独填价格时用它折算费用；0 = 未设置，费用记 0">默认输入价（¥/百万 token）</label><input class="m-input" id="s-cost-in" type="number" min="0" step="0.01" placeholder="0"></div>
+        <div class="m-field"><label title="输出 token 通常是输入价的 2~8 倍">默认输出价（¥/百万 token）</label><input class="m-input" id="s-cost-out" type="number" min="0" step="0.01" placeholder="0"></div>
+        <div class="m-field"><label title="fixed：+08:00 / -05:30 / UTC+8；local：跟随进程时区。只影响费用按天切分">费用日界（时区）</label><input class="m-input" id="s-cost-tz" placeholder="local 或 +08:00" spellcheck="false"></div>
+        <div class="m-field"><label title="费用账本单独保留，不跟明细一起删；最少 90 天">费用保留天数</label><input class="m-input" id="s-cost-retention" type="number" min="90" max="3650"></div>
         <div class="m-field" style="grid-column:1/-1; gap:8px;">
+          <label class="check-line"><input type="checkbox" id="s-cost-global"> 渠道 / 模型没填价格时套用上面的默认单价</label>
+          <label class="check-line"><input type="checkbox" id="s-cost-estimated"> 上游没回 usage 时按字符估算 token 并计入费用（关掉只统计真实回传的用量）</label>
           <label class="check-line"><input type="checkbox" id="s-raw"> 保存上游原始返回（排查 4xx/5xx、空回复时能看到真实报文）</label>
           <label class="check-line"><input type="checkbox" id="s-archive"> <span>同时写 JSONL 归档（<code>data/monitor/logs</code>，按天一个文件，SQLite 之外再留一份）</span></label>
           <label class="check-line"><input type="checkbox" id="s-paused"> 暂停全部探测（大屏继续显示最后状态）</label>

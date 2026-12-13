@@ -12,6 +12,7 @@ import { addClient, clientCount } from './hub.js';
 import { logStats, pruneLogs } from './archive.js';
 import { syncGateways, gatewayStatuses, ensureGateway, qqSecret } from './qq-official.js';
 import { createHaApiRouter } from './ha-api.js';
+import { cleanPrice, dayStart } from './pricing.js';
 
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 const bad = (res, msg) => res.status(400).json({ ok: false, error: msg });
@@ -110,10 +111,16 @@ function channelView(store, c) {
     notes: c.notes,
     hasKey: !!key,
     keyMasked: maskKey(key),
+    // 单价（¥/M tokens），0 = 未设置，回落到全局
+    costIn: cleanPrice(c.cost_in),
+    costOut: cleanPrice(c.cost_out),
     createdAt: c.created_at,
     updatedAt: c.updated_at,
     targets: store.listTargets(c.id).map((t) => {
       const s = store.getState(t.id) || {};
+      const effective = store.priceFor({ ...t, channel_id: c.id });
+      // 模型行要直接显示「今天花了多少」，否则用户得进费用页才能对上号
+      const cost = store.targetCostSummary ? store.targetCostSummary(t.id, { days: 1 }) : null;
       return {
         id: t.id,
         model: t.model,
@@ -123,6 +130,14 @@ function channelView(store, c) {
         levels: t.levels,
         deepIntervalSec: t.deep_interval_sec,
         enabled: !!t.enabled,
+        costIn: cleanPrice(t.cost_in),
+        costOut: cleanPrice(t.cost_out),
+        effectiveCostIn: effective.in,
+        effectiveCostOut: effective.out,
+        costSource: effective.source,
+        todayCostYuan: cost ? cost.costYuan : 0,
+        todayCostProbes: cost ? cost.probes : 0,
+        todayCostEstimated: cost ? cost.estimatedProbes > 0 : false,
         state: s.state || 'unknown',
         stateLabel: STATE_LABELS[s.state] || s.state || '未探测',
         score: s.score || 0,
@@ -352,7 +367,9 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       apiKey: String(b.apiKey || ''),
       provider: ['auto', 'openai', 'anthropic'].includes(b.provider) ? b.provider : 'auto',
       group: String(b.group || '默认').slice(0, 30),
-      notes: String(b.notes || '').slice(0, 300)
+      notes: String(b.notes || '').slice(0, 300),
+      costIn: cleanPrice(b.costIn),
+      costOut: cleanPrice(b.costOut)
     });
 
     const models = parseModels(b);
@@ -365,7 +382,9 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
           timeoutMs: b.timeoutMs || settings.probeTimeoutMs,
           maxTokens: b.maxTokens,
           levels: b.levels,
-          deepIntervalSec: b.deepIntervalSec
+          deepIntervalSec: b.deepIntervalSec,
+          costIn: cleanPrice(b.costIn),
+          costOut: cleanPrice(b.costOut)
         });
       } catch (err) {
         if (!/UNIQUE/i.test(String(err && err.message))) throw err;
@@ -389,6 +408,18 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
     const targetPatch = {};
     for (const key of ['intervalSec', 'timeoutMs', 'maxTokens', 'levels', 'deepIntervalSec']) {
       if (b[key] != null) targetPatch[key] = b[key];
+    }
+    // 渠道级单价可以「下沉」到模型：用户直接在渠道表单填单价，期望的是这个渠道都按这个价算。
+    // 只覆盖还没单独设过价格的模型 —— 已经手填过价格的模型不能被他人的批量操作抹掉。
+    if (b.costIn != null || b.costOut != null) {
+      const inV = cleanPrice(b.costIn);
+      const outV = cleanPrice(b.costOut);
+      for (const target of store.listTargets(c.id)) {
+        const patch = {};
+        if (b.costIn != null && !cleanPrice(target.cost_in)) patch.costIn = inV;
+        if (b.costOut != null && !cleanPrice(target.cost_out)) patch.costOut = outV;
+        if (Object.keys(patch).length) store.updateTarget(target.id, patch);
+      }
     }
     if (Object.keys(targetPatch).length) {
       for (const target of store.listTargets(c.id)) {
@@ -459,6 +490,7 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
     invalidate();
     if (!out) return res.status(409).json({ ok: false, error: '探测未执行（可能已在运行）' });
     const r = out.result;
+    const price = store.priceFor ? store.priceFor(t) : { in: 0, out: 0, source: 'none' };
     res.json({
       ok: true,
       level: r.level,
@@ -479,6 +511,21 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
         sample: r.sample,
         raw: r.raw || '',
         flags: r.flags
+      },
+      // 这次手动探测花了多少：手动复测同样花用户的钱，页面上要能看见
+      cost: {
+        items: (out.costs || []).map((c) => ({
+          level: c.level,
+          tokensIn: c.tokensIn,
+          tokensOut: c.tokensOut,
+          estimated: c.estimated,
+          billedRequests: c.billedRequests,
+          costYuan: c.costYuan
+        })),
+        totalYuan: (out.costs || []).reduce((s, c) => s + c.costYuan, 0),
+        priceIn: price.in,
+        priceOut: price.out,
+        priceSource: price.source
       }
     });
   }));
@@ -566,6 +613,62 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       logNewest: logs.newest
     };
   }
+
+  /**
+   * 探测开销（自动探测每天花了多少钱）。
+   *
+   * 口径：
+   * - 只有 L3 真实生成与 L4 工具调用计入，L1/L2 不发计费请求；
+   * - token 用量优先取上游 usage，没回 usage 时按字符估算并标记 estimated；
+   * - 每天按设置里的 costTz（默认进程本地时区）切分，不是 UTC；
+   * - 单价的生效顺序是 模型 > 渠道 > 全局，0 表示未填、那次费用记 0。
+   *
+   * 查询参数：
+   *   days=7|14|30|90|max   区间（默认 30，最多 365）
+   *   targetId=...          只看单个模型目标
+   */
+  router.get('/costs', auth, (req, res) => {
+    const raw = String(req.query.days || '30');
+    const days = /^(max|all)$/i.test(raw)
+      ? 365
+      : Math.min(365, Math.max(1, Number(raw) || 30));
+    const targetId = String(req.query.targetId || '');
+    if (targetId && !store.getTarget(targetId)) {
+      return res.status(404).json({ ok: false, error: '模型目标不存在' });
+    }
+    const report = store.costReport({ days });
+    if (!targetId) return res.json({ ok: true, ...report });
+
+    // 单目标视图：只保留该目标的每日明细，供给模型行的「费用」抽屉
+    const t = store.getTarget(targetId);
+    const rows = store.listCostDays(targetId, { days });
+    const byDay = new Map(rows.map((r) => [dayStart(r.dayStart, report.tz), r]));
+    const blank = () => ({ probes: 0, billedRequests: 0, tokensIn: 0, tokensOut: 0, estimatedProbes: 0, costCents: 0, costYuan: 0 });
+    const own = report.series.map((d) => ({ day: d.day, ...blank(), ...(byDay.get(d.day) || {}) }));
+    const sum = own.reduce((acc, d) => {
+      acc.probes += d.probes;
+      acc.billedRequests += d.billedRequests || 0;
+      acc.tokensIn += d.tokensIn;
+      acc.tokensOut += d.tokensOut;
+      acc.estimatedProbes += d.estimatedProbes || 0;
+      acc.costCents += d.costCents;
+      return acc;
+    }, blank());
+    const price = store.priceFor(t);
+    return res.json({
+      ok: true,
+      targetId,
+      channel: t.channel_name,
+      model: t.model,
+      tz: report.tz,
+      days,
+      currency: 'CNY',
+      pricing: { ...report.pricing, effectiveIn: price.in, effectiveOut: price.out, source: price.source },
+      today: own[own.length - 1],
+      total: { ...sum, costYuan: sum.costCents / 100 },
+      series: own
+    });
+  });
 
   router.get('/settings', auth, wrap(async (req, res) => {
     res.json({ ok: true, settings: store.getSettings(), storage: await storageView() });

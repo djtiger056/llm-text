@@ -428,6 +428,184 @@ body.mon::before { display: none; }
 .mon .m-modal-head { padding: 16px 20px; }
 .mon .m-modal-body { padding: 16px 20px 32px; }
 
+/* ---------- 费用 ---------- */
+
+/* KPI 用与健康摘要一致的瓦片样式，但数值是钱：等宽字体 + 更小的单位后缀 */
+.cost-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.cost-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius);
+  background: var(--ui-surface);
+}
+.cost-kpi-label { color: var(--ui-text-muted); font-size: 11px; letter-spacing: .04em; }
+.cost-kpi-value {
+  font: 600 22px/1.15 var(--ui-font-mono);
+  letter-spacing: -0.02em;
+  color: var(--ui-text);
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.cost-kpi-value small { font-size: 12px; font-weight: 500; color: var(--ui-text-muted); }
+.cost-kpi.accent .cost-kpi-value { color: var(--ui-accent-strong); }
+.cost-kpi-hint { color: var(--ui-text-muted); font-size: 11px; line-height: 1.5; }
+.cost-kpi.warn { border-color: rgba(243, 189, 91, .4); }
+.cost-kpi.warn .cost-kpi-value { color: var(--ui-warn); }
+
+.cost-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.cost-card { padding: 14px 16px; display: flex; flex-direction: column; min-width: 0; }
+.cost-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.cost-card-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+.cost-card-head .m-hint { margin: 4px 0 0; font-size: 11.5px; line-height: 1.5; }
+.cost-controls { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
+.cost-controls .mon-select { height: 28px; font-size: 12px; }
+
+/* 柱状图：纯 CSS/div 绘制，避免为一页引入图表库；每根柱子是「一天」 */
+.cost-chart {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 190px;
+  padding: 8px 2px 0;
+  border-bottom: 1px solid var(--ui-border);
+  /* 4 条水平参考线，靠 repeating-linear-gradient 画，不额外加 DOM */
+  background-image: repeating-linear-gradient(
+    to top,
+    var(--ui-border) 0,
+    var(--ui-border) 1px,
+    transparent 1px,
+    transparent 25%
+  );
+}
+.cost-bar-wrap {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 2px;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  cursor: default;
+}
+.cost-bar {
+  width: 100%;
+  /* 柱子是从下往上长的：必须 align-self: flex-end，否则百分比高度会从行顶算起 */
+  position: relative;
+  align-self: flex-end;
+  flex: none;
+  border-radius: 2px 2px 0 0;
+  /* 只用 background-color，不用渐变：DOM 渲染时渐变最容易被外部主题脚本（暗色扩展）
+     抹成 none，颜色一丢整根柱子就看不见了；纯色在任何情况下都稳。 */
+  background-color: var(--ui-accent);
+  /* 只过渡不透明度：给 height 加 transition 时，同一帧里刚插入的柱子会从 0 开始插值，
+     而页面每 20 秒整块重绘一次，柱子就永远停在 0 高度（踩过：数值都对、图却是空的）。 */
+  transition: opacity .12s ease;
+  min-height: 0;
+}
+
+/* hover 只调不透明度，不改 background —— 否则会覆盖上面的纯色，悬停反而看不见柱子 */
+.cost-bar-wrap:hover .cost-bar { opacity: .82; }
+/* 今天多加一条描边：柱状图里最容易被误读成「和昨天一样高」的那根 */
+.cost-bar-wrap.today .cost-bar { outline: 1px solid var(--ui-accent-strong); outline-offset: 1px; }
+.cost-bar-wrap.empty .cost-bar { background-color: rgba(148, 163, 184, .18); }
+.cost-bar-wrap.peak .cost-bar { background-color: var(--ui-warn); }
+.cost-bar-wrap.future { opacity: .35; }
+.cost-chart-legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--ui-text-muted);
+  font-size: 11px;
+}
+
+.cost-rank { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; max-height: 260px; }
+.cost-rank-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px 46px;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border-radius: var(--ui-radius-sm);
+  font-size: 12px;
+}
+.cost-rank-row:hover { background: var(--ui-surface-raised); }
+.cost-rank-name { min-width: 0; }
+.cost-rank-name b { display: block; font-weight: 500; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cost-rank-name span { display: block; color: var(--ui-text-muted); font-size: 11px; font-family: var(--ui-font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cost-rank-bar { height: 6px; border-radius: 3px; background: rgba(148, 163, 184, .16); overflow: hidden; }
+.cost-rank-bar i { display: block; height: 100%; background-color: var(--ui-accent); border-radius: 3px; }
+.cost-rank-value { text-align: right; font-family: var(--ui-font-mono); color: var(--ui-text); }
+.cost-rank-row.off { opacity: .55; }
+
+.cost-days { display: flex; flex-direction: column; }
+.cost-day {
+  border-bottom: 1px solid var(--ui-border);
+}
+.cost-day:last-child { border-bottom: 0; }
+.cost-day > summary {
+  display: grid;
+  grid-template-columns: 110px 74px 84px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 4px;
+  cursor: pointer;
+  font-size: 12.5px;
+  list-style: none;
+}
+.cost-day > summary::-webkit-details-marker { display: none; }
+.cost-day > summary:hover { background: var(--ui-surface-raised); }
+.cost-day-date { font-family: var(--ui-font-mono); color: var(--ui-text-secondary); }
+.cost-day-amount { font-family: var(--ui-font-mono); font-weight: 600; }
+.cost-day-amount.zero { color: var(--ui-text-muted); font-weight: 400; }
+.cost-day-track { height: 8px; border-radius: 4px; background: rgba(148, 163, 184, .16); overflow: hidden; }
+.cost-day-track i { display: block; height: 100%; background-color: var(--ui-accent); border-radius: 4px; }
+.cost-day-meta { color: var(--ui-text-muted); font-size: 11px; white-space: nowrap; }
+.cost-day-body { padding: 4px 4px 12px 118px; }
+.cost-day-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px 100px;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--ui-text-secondary);
+}
+.cost-day-item .amt { text-align: right; font-family: var(--ui-font-mono); color: var(--ui-text); }
+.cost-day-item .tok { text-align: right; font-family: var(--ui-font-mono); color: var(--ui-text-muted); }
+.cost-empty { padding: 26px 12px; text-align: center; color: var(--ui-text-muted); font-size: 12.5px; line-height: 1.7; }
+.cost-empty code { background: rgba(148, 163, 184, .14); padding: 1px 5px; border-radius: 4px; }
+
+/* 渠道卡片与模型行上的「今日花费」：小、灰、不抢状态色 */
+.mon-target-cost {
+  color: var(--ui-text-muted);
+  font-size: 11.5px;
+  font-family: var(--ui-font-mono);
+  white-space: nowrap;
+}
+.mon-target-cost.priced { color: var(--ui-text-secondary); }
+.mon-channel-cost { color: var(--ui-text-muted); font-size: 11.5px; white-space: nowrap; }
+.mon-channel-cost b { font-family: var(--ui-font-mono); font-weight: 600; color: var(--ui-text-secondary); }
+
 /* ---------- 事件 / 通知 / 设置 ---------- */
 .mon .inc-table { font-size: 12.5px; }
 .mon .inc-table th { color: var(--ui-text-muted); font-size: 11px; letter-spacing: .02em; }
@@ -439,6 +617,7 @@ body.mon::before { display: none; }
 /* ---------- 响应式 ---------- */
 @media (max-width: 1280px) {
   .mon-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cost-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 900px) {
   .mon-wrap { padding: calc(var(--ui-topbar, 0px) + 16px) 14px 48px; }
@@ -450,6 +629,11 @@ body.mon::before { display: none; }
   .mon-target-err { max-width: 100%; white-space: normal; }
   .mon-channel-sub code { max-width: 100%; }
   .mon-drawer-panel { width: 100%; }
+  .cost-grid { grid-template-columns: minmax(0, 1fr); }
+  .cost-day > summary { grid-template-columns: 92px 70px minmax(0, 1fr) auto; }
+  /* 窄屏去掉中间的条形，只留金额 + 元信息，否则日期和金额会被挤成两行 */
+  .cost-day-track { display: none; }
+  .cost-day-body { padding-left: 8px; }
 }
 @media (max-width: 520px) {
   .mon-strip { grid-template-columns: 1fr 1fr; }
@@ -457,6 +641,11 @@ body.mon::before { display: none; }
   .mon-head-actions .mon-btn { flex: 1; }
   .mon-toolbar { gap: 8px; }
   .mon-target-metric { font-size: 11px; }
+  .cost-kpis { grid-template-columns: 1fr 1fr; }
+  .cost-kpi-value { font-size: 18px; }
+  .cost-bar-wrap { min-width: 1px; }
+  .cost-rank-row { grid-template-columns: minmax(0, 1fr) 46px; }
+  .cost-rank-bar { display: none; }
 }
 
 /* 动效克制：只做状态反馈 */

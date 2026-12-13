@@ -574,6 +574,14 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
         thinkingTtftMs: reasoningChars ? ttft : null,
         budgetMs: totalBudgetMs,
         stallFallbackMs,
+        /**
+         * 计费标记（monitor/pricing.js 依赖这几个字段，改名要同步改那边）：
+         * - hedgeSalvaged：这条结果的内容与 usage 来自兜底请求。如果主流也已经出过字，
+         *   主流那次生成同样被上游计费了 —— 由 extraFlags 补上 streamTokens*，两笔都会记账。
+         * - tokensEstimated：上游没给 usage，token 数是我们按字符估的，费用只是量级参考。
+         */
+        hedgeSalvaged: true,
+        tokensEstimated: !rescued.tokensIn && !rescued.tokensOut,
         ...extraFlags
       }
     };
@@ -616,6 +624,32 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     }
     return null;
   };
+
+  /**
+   * 主流被兜底取代 / 恰好截断时的「另一笔花费」。
+   *
+   * 上游是按请求计费的：兜底请求已经算了一次，被放弃的那条流只要已经出了 token
+   * （或上游已经把 usage 发过来）就同样会被计费。didMainStream 用来区分
+   * 「主流根本没连上」—— 那种情况多算一笔是凭空涨价。
+   */
+  const hedgeFallbackTokens = (didMainStream) => {
+    const f = didMainStream ? metrics.finalize() : null;
+    return {
+      streamTokensIn: f ? (f.inputTokens || 0) : 0,
+      streamTokensOut: f ? (f.outputTokens || 0) : 0,
+      streamTokensEstimated: f ? !f.hasUsage : false
+    };
+  };
+
+  /**
+   * 费用口径：主流已经出过字、兜底也被上游算过一次时，两条请求都要记账。
+   * finalize 在没拿到 usage 时会按字符估一个 outputTokens，所以「估算」要看 hasUsage，
+   * 不能看 outputTokens 是否为 0。
+   * 只有兜底真的拿到结果（hedgeResult）才可能双花；纯流式截断只有一笔。
+   */
+  const streamTokens = (f) => (hedgeController && hedgeResult
+    ? { streamTokensIn: f.inputTokens || 0, streamTokensOut: f.outputTokens || 0, streamTokensEstimated: !f.hasUsage }
+    : {});
 
   try {
     res = await fetch(endpoint, {
@@ -791,7 +825,12 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
         error_msg: !alive ? (errorMsg || (finishReason === 'length' ? 'max_tokens 太小或思考占用配额，没有生成正文' : '上游返回空内容')) : (final.contentChars ? '' : '只返回 reasoning 内容，没有正文'),
         sample: (metrics.contentText || metrics.reasoningText || '').slice(0, 80),
         raw: text.slice(0, RAW_CAP),
-        flags: { streamFallback: true, reasoningOnly: !final.contentChars && final.reasoningChars > 0, finishReason, contentChars: final.contentChars, reasoningChars: final.reasoningChars, model: data?.model || '', headersMs }
+        flags: {
+          streamFallback: true, reasoningOnly: !final.contentChars && final.reasoningChars > 0, finishReason,
+          contentChars: final.contentChars, reasoningChars: final.reasoningChars, model: data?.model || '', headersMs,
+          // 非流式回整包时上游一定给了 usage 才能计价；没给就标记为估算
+          tokensEstimated: !final.inputTokens && !final.outputTokens
+        }
       };
     }
 
@@ -860,7 +899,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     // 等它几秒再下结论，否则会把「流被上游吞了、非流式能出字」误记成 empty。
     if (!alive && hedgePromise) {
       const rescued = await awaitHedge();
-      if (rescued) return hedgeVerdict(rescued, { streamChunks: final.chunkCount });
+      if (rescued) return hedgeVerdict(rescued, { streamChunks: final.chunkCount, ...streamTokens(final) });
     }
     // 流正常结束但零内容：Claude 中转补 system 兜底一次（hl-claude 实测就是这种）
     if (!alive && !errorMsg && finishReason !== 'length' && finishReason !== 'content_filter') {
@@ -920,7 +959,10 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
         answerTtftMs: final.answerTtft,
         thinkingTtftMs: final.thinkingTtft,
         budgetMs: totalBudgetMs,
-        stallFallbackMs
+        stallFallbackMs,
+        // 上游没回 usage 时 finalize 会按字符估算 outputTokens，费用只能按估算记
+        tokensEstimated: !final.hasUsage,
+        ...streamTokens(final)
       }
     };
   } catch (err) {
@@ -930,7 +972,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
     if (noTokenTimer) clearTimeout(noTokenTimer);
     // 非流式兜底已经拿到真实内容：这条流只是被上游挂住了，按成功上报，
     // 并显式标注是 hedge 救回来的，避免下次又以为渠道没输出。
-    if (hedgeResult) return hedgeVerdict(hedgeResult, { streamChunks: metrics.chunkCount });
+    if (hedgeResult) return hedgeVerdict(hedgeResult, { streamChunks: metrics.chunkCount, ...hedgeFallbackTokens(true) });
     // 兜底是在接近预算时（心跳型挂死）才启动的，可能还没算完就撞上主预算；
     // 这里给它最后一点时间，否则刚救回来的内容会白等一场。
     if (hedgePromise) {
@@ -938,7 +980,7 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
         hedgePromise,
         new Promise((r) => setTimeout(() => r(null), 8000))
       ]);
-      if (rescued) return hedgeVerdict(rescued, { streamChunks: metrics.chunkCount });
+      if (rescued) return hedgeVerdict(rescued, { streamChunks: metrics.chunkCount, ...hedgeFallbackTokens(true) });
     }
     // 上游已经回了响应头、只是流太慢被总预算截断：这是「慢」，不是「连不上」。
     // 之前统一按 timeout/down 处理，监控页会把偶发 30~60s 的慢渠道直接标成故障。
@@ -973,7 +1015,10 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
           reasoningChars: final.reasoningChars,
           answerTtftMs: final.answerTtft,
           thinkingTtftMs: final.thinkingTtft,
-          chunkCount: final.chunkCount
+          chunkCount: final.chunkCount,
+          // 被总预算截断的流上游照样按已生成的 token 计费
+          tokensEstimated: !final.hasUsage,
+          ...streamTokens(final)
         }
       };
     }
@@ -1075,7 +1120,7 @@ export async function probeL4({ baseUrl, provider, apiKey, model, timeoutMs = 45
       error_msg: hasCall ? '' : '上游没有返回 tool_calls，可能被静默剥离',
       sample: (choice?.message?.content || '').slice(0, 80),
       raw: text.slice(0, RAW_CAP),
-      flags: { toolCalls: calls.length }
+      flags: { toolCalls: calls.length, tokensEstimated: !(data?.usage?.prompt_tokens || data?.usage?.completion_tokens) }
     };
   } catch (err) {
     const netErr = classifyNetworkError(err, timeoutMs);
