@@ -204,11 +204,13 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       });
       const state = row.state || 'unknown';
       const levelsCfg = String(row.levels || 'l1,l2,l3').split(',').map((s) => s.trim()).filter(Boolean);
-      // 一次取最近 32 条探测，按层取最新一条，供中控台抽屉画 L1→L4 链路
-      const recentAll = store.recentProbesAll(row.id, 32);
+      // 按层各取最近一条：各层频次差得远（L1 每轮都跑，L4 几小时一次），
+      // 用「最近 N 条不分层」取样会让低频层被挤掉，抽屉误显示「暂无记录」
+      const perLevel = store.recentProbesByLevel(row.id);
+      const byLevelMap = new Map(perLevel.map((p) => [p.level, p]));
       const lastByLevel = {};
       for (const lv of ['l1', 'l2', 'l3', 'l4']) {
-        const hit = recentAll.find((p) => p.level === lv);
+        const hit = byLevelMap.get(lv);
         lastByLevel[lv] = hit ? {
           ok: !!hit.ok,
           ts: hit.ts,
@@ -263,7 +265,9 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
       p95: percentile(allTtfts, 0.95),
       probes24h: totalProbes
     };
-    const incidents = store.listIncidents(30, true).map((i) => ({
+    // 只取启用目标上的未结束事件：停用目标已不计入在线状态，也不该继续挂在异常列表里。
+    // （历史事件仍在库里，监控页「事件」标签按原口径能查到，见 GET /incidents）
+    const incidents = store.listOpenIncidentsOfEnabled(30).map((i) => ({
       id: i.id,
       targetId: i.target_id,
       severity: i.severity,
@@ -522,7 +526,14 @@ export function createMonitorRouter({ store, scheduler, alerter, ha }) {
   router.get('/incidents', auth, (req, res) => {
     const openOnly = req.query.open === '1';
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
-    const rows = store.listIncidents(limit, openOnly).map((i) => ({
+    /**
+     * 两个口径，和 /overview 保持一致：
+     *   open=1  「当前异常」——只留启用目标上未结束的事件，与中控台横幅同一份数据；
+     *   不带 open「事件历史」——全量保留，含已结束的与已停用目标上的事件。
+     * 停用目标的历史不删：那一刻确实出过故障，事后追查还要看得到。
+     */
+    const source = openOnly ? store.listOpenIncidentsOfEnabled(limit) : store.listIncidents(limit, false);
+    const rows = source.map((i) => ({
       id: i.id,
       targetId: i.target_id,
       severity: i.severity,

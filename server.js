@@ -10,6 +10,7 @@ import { spawn } from 'child_process';
 import net from 'net';
 import { WebSocketServer, WebSocket as WsClient } from 'ws';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
+import { resolveLogPaths } from './log-paths.js';
 import { ChannelStore, CHANNELS_MAX } from './channels-store.js';
 import { runToolProbes, PROBES, DEFAULT_PROBE_IDS, selectProbes } from './tool-probe.js';
 import {
@@ -64,7 +65,10 @@ if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
 const app = express();
 const PORT = process.env.PORT || 3210;
 // LOG_DIR 可覆盖数据目录：测试用临时目录，避免污染仓库内的 logs/
-const LOG_DIR = process.env.LOG_DIR ? resolve(process.env.LOG_DIR) : join(__dirname, 'logs');
+// 单一来源：日志根目录与它派生出来的各项（logs/<day>、logs/audio、vad-service.log）
+// 都算在这一处，不要再出现第二处 join(__dirname, 'logs')
+const LOG_PATHS = resolveLogPaths({ env: process.env, appDir: __dirname });
+const LOG_DIR = LOG_PATHS.root;
 const speedHistory = new SpeedHistoryStore({ file: join(LOG_DIR, 'speed-history.json') });
 // 渠道档案仓库：服务端持久化，换浏览器 / 换机器打开页面即可拉回（API Key 落盘加密）
 const channelStore = new ChannelStore({ file: join(LOG_DIR, 'channels.json') });
@@ -4039,8 +4043,10 @@ app.post('/api/pipeline/run', async (req, res) => {
  *   - 浏览器侧指标（端到端首音、欠载）跑完由前端补写（append），否则日志只有服务端视角。
  * ========================================================================== */
 
-const LOG_ROOT = join(__dirname, 'logs');
-const LOG_AUDIO_DIR = join(LOG_ROOT, 'audio');
+// 日志根目录沿用顶部 LOG_DIR（唯一来源）：早先这里硬编码 __dirname/logs，
+// 配了 LOG_DIR 也不生效 —— 语音日志照样写进仓库，隔离测试还会污染工作区。
+const LOG_ROOT = LOG_PATHS.root;
+const LOG_AUDIO_DIR = LOG_PATHS.audioDir;
 const LOG_MAX_KEEP = 400; // 超过后按时间删最旧的，避免长期跑测试把磁盘塞满
 
 /** @type {Map<string, {file: string, summary: object}>} */
@@ -5035,7 +5041,7 @@ app.delete('/api/logs', async (req, res) => {
  */
 const VAD_PORT = clampInt(process.env.VAD_PORT, 1024, 65535, 3221);
 const VAD_MODEL = join(__dirname, 'vad_service', 'models', 'silero_vad.onnx');
-const VAD_SERVICE_LOG = join(LOG_ROOT, 'vad-service.log');
+const VAD_SERVICE_LOG = LOG_PATHS.vadServiceLog;
 
 let vadProc = null;
 let vadPython = '';
@@ -5263,7 +5269,7 @@ const asrWs = new WebSocketServer({ noServer: true });
 
 /* 实时 ASR 的事件流水：一次会话一个文件，出问题时不用让用户复述「刚才说了啥」。
  * 上游 result-generated 的中间/最终文本、前端推了多少音频、task-failed 的原始错误，全在里面。 */
-const WS_ASR_DIR = join(__dirname, 'logs', 'ws-asr');
+const WS_ASR_DIR = LOG_PATHS.wsAsrDir;
 const WS_ASR_KEEP = 80;
 
 async function saveAsrWsTrace(trace) {

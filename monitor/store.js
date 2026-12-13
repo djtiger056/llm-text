@@ -335,6 +335,32 @@ export class MonitorStore {
       LEFT JOIN target_state s ON s.target_id = t.id
       WHERE t.enabled = 1 AND c.enabled = 1
       ORDER BY COALESCE(s.next_probe_at, 0) ASC`));
+    /**
+     * 各层最近一条探测：抽屉要同时画 L1→L4，而各层频次差得远
+     * （L1 每轮都跑，L4 几小时一次），按「最近 N 条不分层」取样必然拿不全低频层。
+     * 用窗口函数按层分组取最新一条，一次查询拿齐，也和 limit 解耦。
+     */
+    this._views.set('recentProbesByLevel', q(`
+      SELECT ts, level, ok, state, http_status, ttft_ms, total_ms, error_kind, error_msg
+      FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY level ORDER BY ts DESC) AS rn
+        FROM probes WHERE target_id = ?
+      ) WHERE rn = 1`));
+    /**
+     * 当前异常事件（已停用目标除外）。
+     *
+     * 运行概览把停用目标单列进 disabled、不计入在线状态，异常事件却按全量取 ——
+     * 于是停用的渠道还挂在告警横幅上，两个视图对同一份数据给出两种结论。
+     * 这里只过滤停用目标，事件行本身不删：停用那一刻确实出过故障，事后仍要能查，
+     * 所以「历史事件」查询（listIncidents）保持原样不过滤。
+     */
+    this._views.set('listIncidentsEnabled', q(`
+      SELECT i.*, t.model, c.name AS channel_name, c.base_url
+      FROM incidents i
+      JOIN targets t ON t.id = i.target_id
+      JOIN channels c ON c.id = t.channel_id
+      WHERE t.enabled = 1 AND c.enabled = 1 AND i.ended_at IS NULL
+      ORDER BY i.started_at DESC LIMIT ?`));
   }
 
   /* ---------------- 渠道 ---------------- */
@@ -588,13 +614,19 @@ export class MonitorStore {
 
   /**
    * 取最近若干条「不分层」的探测记录（按时间倒序）。
-   * 中控台抽屉要一次拼出 L1–L4 各层最近结果，用一次查询代替每层一次。
+   * 注意：中控台的分层链路不要用这个 —— 低频层会被高频层挤出窗口，
+   * 要画 L1→L4 请用 recentProbesByLevel。
    */
   recentProbesAll(targetId, limit = 32) {
     return this.db.prepare(`SELECT ts, level, ok, state, http_status, ttft_ms, total_ms,
       error_kind, error_msg FROM probes
       WHERE target_id = ? ORDER BY ts DESC LIMIT ?`)
       .all(targetId, Math.min(200, Math.max(1, limit)));
+  }
+
+  /** 各层最近一条（不受层间频次差异影响），供中控台抽屉画 L1→L4 链路 */
+  recentProbesByLevel(targetId) {
+    return this._views.get('recentProbesByLevel').all(targetId);
   }
 
   /** 探测历史：hours=0 表示不限时间，只受保留期约束 */
@@ -647,6 +679,16 @@ export class MonitorStore {
       ${openOnly ? 'WHERE i.ended_at IS NULL' : ''}
       ORDER BY i.started_at DESC LIMIT ?`;
     return this.db.prepare(sql).all(Math.min(500, Math.max(1, limit)));
+  }
+
+  /**
+   * 「当前异常」视图：只留启用目标上还没结束的事件。
+   *
+   * 与运行概览同口径 —— 停用的目标不计入在线状态，也就不该出现在告警里。
+   * 历史不去动：listIncidents 仍然能查到这些事件，只是不再当成「当前在发生」。
+   */
+  listOpenIncidentsOfEnabled(limit = 50) {
+    return this._views.get('listIncidentsEnabled').all(Math.min(500, Math.max(1, limit)));
   }
 
   markIncidentNotified(id, at = Date.now()) {

@@ -2101,7 +2101,9 @@
     }
 
     function channelNameOf(r) { return (r && r.channelName) ? r.channelName : '未记录'; }
-    function numOrNull(v) { const n = Number(v); return Number.isFinite(n) ? n : null; }
+    // Number(null) 与 Number('') 都是 0：历史里「上游没给这个指标」会被渲染成 0ms / 0 t/s，
+    // 并混进均值把渠道表现拉低。0 是合法实测值，所以只把空值判为缺失（保持单行，便于被测试直接取出验证）。
+    function numOrNull(v) { if (v == null || (typeof v === 'string' && v.trim() === '')) return null; const n = Number(v); return Number.isFinite(n) ? n : null; }
     function avgOf(values) { return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null; }
     function fmtTps(v) { return v == null ? '—' : (Number.isInteger(v) ? String(v) : v.toFixed(1)); }
     function classForTps(v) { return v == null ? '' : v >= 50 ? 'c-good' : v >= 20 ? 'c-warn' : 'c-bad'; }

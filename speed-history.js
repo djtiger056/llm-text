@@ -9,7 +9,21 @@ function str(value, max) {
   return String(value == null ? '' : value).trim().slice(0, max);
 }
 
+/**
+ * 「这个指标没测到」的判据。
+ *
+ * 不能用 Number(value) 顺手判断：Number(null) 和 Number('') 都是 0，
+ * 会把「上游没给 / 这一轮没测出来」写成「首包 0ms、速度 0 t/s」，
+ * 历史均值和榜单也跟着被拉低。0 本身是合法实测值（例如内容在 0ms 窗口内到齐），
+ * 所以只把空值判为缺失，其余交给 Number() 决定。
+ */
+function isBlank(value) {
+  if (value === null || value === undefined) return true;
+  return typeof value === 'string' && value.trim() === '';
+}
+
 function finiteOrNull(value) {
+  if (isBlank(value)) return null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
@@ -20,7 +34,7 @@ function finiteOrZero(value) {
 }
 
 function rateOrNull(value) {
-  if (value === null || value === undefined || value === '') return null;
+  if (isBlank(value)) return null;
   const n = Number(value);
   if (!Number.isFinite(n)) return null;
   return Math.min(Math.max(n, 0), 1);
@@ -116,6 +130,18 @@ export class SpeedHistoryStore {
       ? String(raw.id)
       : 'sh-' + ts.toString(36) + '-' + randomUUID().slice(0, 6);
 
+    const deliveryMode = /^(stream|burst|single|none)$/.test(String(raw.deliveryMode || ''))
+      ? raw.deliveryMode
+      : '';
+    /**
+     * deliveryMode === 'none' 表示流里一个内容增量都没解析到，也就没有首末 token 时间戳。
+     * 采集层此时给的 streamWindow 是兜底的 0（它得有个数给实时面板画），
+     * 但存进历史后会被读成「内容在 0ms 内到齐」，那是另一种含义。
+     * 所以只在这一种分支下把 0 归为「没测到」；其余分支（含 single 的显式 0）原样保留。
+     * 采集层不动：测速页实时面板依赖它拿 0 画分母，改成 null 会连带改展示逻辑。
+     */
+    const streamWindowRaw = deliveryMode === 'none' ? null : raw.streamWindow;
+
     return {
       id,
       ts,
@@ -132,10 +158,8 @@ export class SpeedHistoryStore {
       tpsRaw: finiteOrNull(raw.tpsRaw),
       tpsBasis: raw.tpsBasis === 'measured' || raw.tpsBasis === 'floor' ? raw.tpsBasis : null,
       tpsReason: str(raw.tpsReason, 200),
-      deliveryMode: /^(stream|burst|single|none)$/.test(String(raw.deliveryMode || ''))
-        ? raw.deliveryMode
-        : '',
-      streamWindow: finiteOrNull(raw.streamWindow),
+      deliveryMode,
+      streamWindow: finiteOrNull(streamWindowRaw),
       outputChunks: finiteOrZero(raw.outputChunks),
       reasoningHidden: !!raw.reasoningHidden,
       tokens: finiteOrZero(raw.tokens),
