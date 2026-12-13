@@ -17,7 +17,10 @@ export function buildQueue(run, { count = 8, seed = 11, labeledIds = [] } = {}) 
   const labeled = new Set(labeledIds);
   const byModel = new Map();
   for (const d of run.dialogues) {
-    if (d.status === 'error') continue;
+    // 只收完整对话：error 是模型失败，stopped 是被主动中止的半段对话，
+    // 两者都不该进人工评分队列 —— 拿残缺样本给人打分，评出来的分数会被当成结论。
+    // 盲评队列（buildPairQueue）本来就只收 ok，这里对齐同一口径。
+    if (d.status !== 'ok') continue;
     if (labeled.has(d.id)) continue;
     if (!byModel.has(d.modelLabel)) byModel.set(d.modelLabel, []);
     byModel.get(d.modelLabel).push(d);

@@ -19,6 +19,65 @@ const MAX_DIALOGUES = 3;
 const MIN_TURNS = 6;
 const MAX_TURNS = 10;
 const CALL_TIMEOUT_MS = 120000;
+/**
+ * 中止轮询间隔。
+ *
+ * 老调用方（eval/index.js 的 /stop）只给了一个 isAborted 回调，没有信号可监听，
+ * 所以只能定时问一句。100ms 是「用户按下中止到请求真的被掐断」的可感知上限，
+ * 再密就纯烧 CPU，再疏按钮会有明显迟滞。
+ */
+const ABORT_POLL_MS = 100;
+
+/**
+ * 把调用方的中止约定统一成 AbortSignal。
+ *
+ * 为什么要有这一层：runner 以前在每个请求前才问一次 isAborted，
+ * 一旦某个 fetch 已经在飞，就只能等它自己跑完（最长 CALL_TIMEOUT_MS=2min）。
+ * 做成 scope 之后所有出网调用共享一个 signal，中止能立刻作用于正在飞的请求。
+ * signal 与 isAborted 同时支持：新调用方直接给 signal 就不必轮询，老调用方不用改。
+ */
+function createAbortScope(hooks = {}) {
+  const controller = new AbortController();
+  const isAborted = typeof hooks.isAborted === 'function' ? hooks.isAborted : null;
+  const outer = hooks.signal && typeof hooks.signal.addEventListener === 'function' ? hooks.signal : null;
+  const onOuter = () => controller.abort();
+  if (outer) {
+    if (outer.aborted) controller.abort();
+    else outer.addEventListener('abort', onOuter, { once: true });
+  }
+
+  let timer = null;
+  if (isAborted && !controller.signal.aborted) {
+    timer = setInterval(() => {
+      if (controller.signal.aborted) return;
+      let stop = false;
+      try { stop = !!isAborted(); } catch { stop = false; }
+      if (stop) controller.abort();
+    }, ABORT_POLL_MS);
+    // 轮询不该把进程吊住：真在跑批时 fetch 自己会保持事件循环
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+
+  return {
+    signal: controller.signal,
+    get aborted() { return controller.signal.aborted; },
+    /** 每次出网前调用，把「刚发生的中止」同步过来，少发一个白发的请求 */
+    halted() {
+      if (controller.signal.aborted) return true;
+      if (isAborted) {
+        let stop = false;
+        try { stop = !!isAborted(); } catch { stop = false; }
+        if (stop) { controller.abort(); return true; }
+      }
+      return false;
+    },
+    dispose() {
+      if (timer) clearInterval(timer);
+      timer = null;
+      if (outer) outer.removeEventListener('abort', onOuter);
+    }
+  };
+}
 
 export class EvalInputError extends Error {
   constructor(message) {
@@ -52,12 +111,42 @@ function assertConfig(config) {
   return { models, ids, per, turns };
 }
 
-async function callChat({ url, apiKey, model, messages, maxTokens, temperature, retries = 1 }) {
+/** 把外部中止信号和本次请求自己的超时合成一个 signal（理由同 judge.js 的 linkAbort） */
+function linkAbort(signal, timeoutMs) {
+  const controller = new AbortController();
+  let reason = '';
+  const timer = setTimeout(() => { reason = reason || 'timeout'; controller.abort(); }, timeoutMs);
+  const onOuter = () => { reason = reason || 'user'; controller.abort(); };
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      return { signal: controller.signal, aborted: true, reason: 'user', cleanup: () => {} };
+    }
+    signal.addEventListener('abort', onOuter, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    aborted: false,
+    get reason() { return reason; },
+    cleanup() {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuter);
+    }
+  };
+}
+
+async function callChat({ url, apiKey, model, messages, maxTokens, temperature, retries = 1, signal = null }) {
   const endpoint = normalizeEndpoint(url);
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), CALL_TIMEOUT_MS);
+    // 每一轮 attempt 都重新判一次：中止后连重试都不能发起，
+    // 否则「中止」变成「再试一次也一样烧钱」。
+    if (signal && signal.aborted) return { ok: false, aborted: true, error: '用户中止' };
+    const link = linkAbort(signal, CALL_TIMEOUT_MS);
+    if (link.aborted) {
+      link.cleanup();
+      return { ok: false, aborted: true, error: '用户中止' };
+    }
     const t0 = performance.now();
     try {
       const res = await fetch(endpoint, {
@@ -71,7 +160,7 @@ async function callChat({ url, apiKey, model, messages, maxTokens, temperature, 
           stream: false,
           ...buildThinkingParams({ enabled: false }, url, model)
         }),
-        signal: controller.signal
+        signal: link.signal
       });
       const text = await res.text();
       const latencyMs = Math.round(performance.now() - t0);
@@ -101,17 +190,25 @@ async function callChat({ url, apiKey, model, messages, maxTokens, temperature, 
       };
     } catch (err) {
       const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message)));
+      // 用户中止与超时都抛 AbortError，必须靠 link.reason 区分：
+      // 前者要立刻退出且不重试，后者才是「这次失败了、可以再试」。
+      if (aborted && link.reason === 'user') {
+        lastError = '用户中止';
+        return { ok: false, aborted: true, abortedByUser: true, error: lastError };
+      }
       lastError = aborted ? `请求超时（${CALL_TIMEOUT_MS}ms）` : String(err && err.message ? err.message : err);
     } finally {
-      clearTimeout(timer);
+      link.cleanup();
     }
   }
   return { ok: false, error: lastError || '未知错误' };
 }
 
 /** 模拟用户改写：保留事实，只换口语表达 */
-async function simulateUser(simulator, scriptLine, recentTurns) {
+async function simulateUser(simulator, scriptLine, recentTurns, signal = null) {
   if (!simulator || !simulator.url || !simulator.apiKey || !simulator.model) return scriptLine;
+  // 模拟用户是可选的锦上添花：中止后直接退回脚本台词，不值得为它再发一次请求
+  if (signal && signal.aborted) return scriptLine;
   const context = recentTurns.slice(-4).map(t => `${t.role === 'user' ? '我' : '对方'}：${t.content}`).join('\n');
   const out = await callChat({
     url: simulator.url,
@@ -119,6 +216,7 @@ async function simulateUser(simulator, scriptLine, recentTurns) {
     model: simulator.model,
     maxTokens: 160,
     temperature: 0.8,
+    signal,
     messages: [
       { role: 'system', content: '你在帮测试人员模拟聊天中的用户。只输出一句微信口语，不要引号，不要解释。' },
       {
@@ -148,7 +246,7 @@ function checkProbe(answer, expect) {
   });
 }
 
-async function runOneDialogue({ model, script, persona, scenario, config, runtime, baseline, hooks }) {
+async function runOneDialogue({ model, script, persona, scenario, config, runtime, baseline, hooks, scope }) {
   const turns = [];
   const probeTurns = [];
   const userTurns = [];
@@ -156,15 +254,21 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
   const latencies = [];
   const usages = [];
   let error = null;
+  // 中止不是错误：保留已经跑出来的轮次当证据，但状态要单独标出来，
+  // 否则一次主动取消会被计进「模型失败」，污染汇总与历史列表。
+  let stopped = false;
+  const signal = scope ? scope.signal : null;
+  const halted = () => (scope ? scope.halted() : false);
 
   const context = [{ role: 'system', content: buildSystemPrompt(persona, scenario) }];
 
   for (let i = 0; i < config.turns; i += 1) {
-    if (hooks.isAborted()) { error = '用户中止'; break; }
+    if (halted()) { stopped = true; break; }
     const scriptLine = script.turns[i % script.turns.length];
     const userText = config.userMode === 'llm'
-      ? await simulateUser(runtime.simulator, scriptLine, context.filter(m => m.role !== 'system'))
+      ? await simulateUser(runtime.simulator, scriptLine, context.filter(m => m.role !== 'system'), signal)
       : scriptLine;
+    if (halted()) { stopped = true; break; }
     userTurns.push(userText);
     context.push({ role: 'user', content: userText });
     turns.push({ role: 'user', content: userText, at: Date.now() });
@@ -175,9 +279,11 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
       model: model.model,
       messages: context,
       maxTokens: config.maxTokens,
-      temperature: config.temperature
+      temperature: config.temperature,
+      signal
     });
     if (!out.ok) {
+      if (out.abortedByUser || (signal && signal.aborted)) { stopped = true; break; }
       error = out.error || '生成失败';
       break;
     }
@@ -195,7 +301,7 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
   }
 
   const probes = [];
-  if (!error && !hooks.isAborted()) {
+  if (!error && !stopped && !halted()) {
     const packet = buildProbePacket(persona, script);
     context.push({ role: 'user', content: packet.text });
     turns.push({ role: 'user', content: packet.text, probe: true, at: Date.now() });
@@ -205,7 +311,8 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
       model: model.model,
       messages: context,
       maxTokens: Math.max(200, config.maxTokens),
-      temperature: 0.2
+      temperature: 0.2,
+      signal
     });
     if (out.ok) {
       turns.push({ role: 'assistant', content: out.content, probe: true, latencyMs: out.latencyMs });
@@ -220,6 +327,9 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
           hit: checkProbe(out.content, check.expect)
         });
       }
+    } else if (out.abortedByUser || (signal && signal.aborted)) {
+      // 探针轮被中止不是探针失败：留空即可，别在报告里伪造一条「探针请求失败」
+      stopped = true;
     } else {
       // 探针失败不算整段对话失败，但要在报告里显式暴露
       probes.push({
@@ -241,14 +351,19 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
     probes: probes.filter(p => p.type !== 'probe-error')
   });
 
-  const judge = replies.length
+  // 中止后不再调裁判：裁判是最贵的一次请求，且对话本身已经残缺，
+  // 拿残缺对话去打分只会得到一个误导性的低分。
+  const judge = replies.length && !halted()
     ? await judgeDialogue({
       persona,
       scenario,
       turns: turns.filter(t => !t.probe).map(t => ({ role: t.role, content: t.content })),
-      judges: runtime.judges
+      judges: runtime.judges,
+      signal
     })
     : null;
+
+  if (halted()) stopped = true;
 
   const dialogue = {
     id: randomUUID(),
@@ -259,7 +374,10 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
     scriptId: script.id,
     scriptTitle: script.title,
     personaId: persona.id,
-    status: error ? 'error' : 'ok',
+    // 三态：stopped 是「被主动中止」，既不是模型失败（error）也不是正常完成（ok），
+    // 汇总与盲评只认 ok，避免一次中止把统计口径拉低。
+    status: stopped ? 'stopped' : (error ? 'error' : 'ok'),
+    stoppedByUser: stopped,
     error,
     turns,
     probeAnswer: probeTurns[0] || '',
@@ -272,21 +390,28 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
     },
     usage: usages.length ? usages[usages.length - 1] : null
   };
-  dialogue.score = scoreDialogue(dialogue, { baseline, profile: config.profile });
+  // 被中止的对话不打分：只剩前半段，六维里有几维（连贯性、多样性、探针召回）
+  // 恰恰是靠后面几轮才体现的，给出一个数字等于用残缺样本冒充结论。
+  // 轮次与探针照旧留在 dialogue 里供人工回看，只是没有 score。
+  dialogue.score = stopped ? null : scoreDialogue(dialogue, { baseline, profile: config.profile });
   return dialogue;
 }
 
 function buildSummary(run) {
   const labels = run.config.models.map(m => m.label);
+  // 被中止的对话只有前半段，指标是「半段对话的统计」，
+  // 混进均值会把模型的真实水平拉偏（且中止常发生在答得慢/出错时，偏差不是随机的）。
+  // 所以保留在 run.dialogues 里给用户看证据，但不参与汇总与两两比较。
+  const scored = run.dialogues.filter(d => d.status !== 'stopped');
   const models = labels.map(label => ({
     label,
     model: run.config.models.find(m => m.label === label).model,
-    ...aggregateModel(run.dialogues.filter(d => d.modelLabel === label), run.config.profile)
+    ...aggregateModel(scored.filter(d => d.modelLabel === label), run.config.profile)
   }));
   const comparisons = [];
   for (let i = 0; i < labels.length; i += 1) {
     for (let j = i + 1; j < labels.length; j += 1) {
-      const cmp = compareModels(run.dialogues, labels[i], labels[j], run.config.profile);
+      const cmp = compareModels(scored, labels[i], labels[j], run.config.profile);
       if (cmp) comparisons.push(cmp);
     }
   }
@@ -296,7 +421,9 @@ function buildSummary(run) {
 
 /**
  * @param {object} rawConfig
- * @param {object} hooks  { onEvent(obj), onTurn(obj), isAborted() }
+ * @param {object} hooks  { onEvent(obj), onTurn(obj), onCheckpoint(run), isAborted(), signal }
+ *   isAborted 是历史接口（eval/index.js 的 /stop 用它），signal 是新接口；
+ *   两者都给时任一触发即中止。
  */
 export async function runEvaluation(rawConfig, hooks = {}) {
   const { models, ids, per, turns } = assertConfig(rawConfig);
@@ -349,50 +476,58 @@ export async function runEvaluation(rawConfig, hooks = {}) {
 
   const emit = (obj) => { if (typeof hooks.onEvent === 'function') hooks.onEvent(obj); };
   const total = labeled.length * ids.length * per;
+  const scope = createAbortScope(hooks);
   emit({ type: 'start', runId: run.id, total, config });
 
   let done = 0;
-  for (const model of labeled) {
-    for (const scenarioId of ids) {
-      const scenario = getScenario(scenarioId);
-      for (let k = 0; k < per; k += 1) {
-        if (hooks.isAborted && hooks.isAborted()) {
-          run.status = 'stopped';
-          break;
+  try {
+    for (const model of labeled) {
+      for (const scenarioId of ids) {
+        const scenario = getScenario(scenarioId);
+        for (let k = 0; k < per; k += 1) {
+          if (scope.halted()) {
+            run.status = 'stopped';
+            break;
+          }
+          const script = scenario.scripts[k % scenario.scripts.length];
+          const dialogue = await runOneDialogue({
+            model, script, persona, scenario, config, runtime, baseline, hooks, scope
+          });
+          run.dialogues.push(dialogue);
+          done += 1;
+          // 单段对话被中止时也要立刻停：否则下一段会重新开跑，「中止」等于只停了一段
+          if (dialogue.status === 'stopped') run.status = 'stopped';
+          emit({
+            type: 'dialogue',
+            index: done,
+            total,
+            model: model.label,
+            scenario: scenario.label,
+            script: script.title,
+            status: dialogue.status,
+            total_score: dialogue.score ? dialogue.score.total : null,
+            dims: dialogue.score ? dialogue.score.dims : null,
+            error: dialogue.error,
+            probes: dialogue.probes.map(p => ({ label: p.label, hit: p.hit }))
+          });
+          // 每段落盘：长任务被打断也不至于全丢
+          if (typeof hooks.onCheckpoint === 'function') await hooks.onCheckpoint(run);
         }
-        const script = scenario.scripts[k % scenario.scripts.length];
-        const dialogue = await runOneDialogue({
-          model, script, persona, scenario, config, runtime, baseline, hooks
-        });
-        run.dialogues.push(dialogue);
-        done += 1;
-        emit({
-          type: 'dialogue',
-          index: done,
-          total,
-          model: model.label,
-          scenario: scenario.label,
-          script: script.title,
-          status: dialogue.status,
-          total_score: dialogue.score ? dialogue.score.total : null,
-          dims: dialogue.score ? dialogue.score.dims : null,
-          error: dialogue.error,
-          probes: dialogue.probes.map(p => ({ label: p.label, hit: p.hit }))
-        });
-        // 每段落盘：长任务被打断也不至于全丢
-        if (typeof hooks.onCheckpoint === 'function') await hooks.onCheckpoint(run);
+        if (run.status === 'stopped') break;
       }
       if (run.status === 'stopped') break;
     }
-    if (run.status === 'stopped') break;
-  }
 
-  run.finishedAt = Date.now();
-  run.elapsedMs = run.finishedAt - run.startedAt;
-  if (run.status === 'running') run.status = 'done';
-  run.summary = buildSummary(run);
-  emit({ type: 'summary', runId: run.id, status: run.status, summary: run.summary, elapsedMs: run.elapsedMs });
-  return run;
+    run.finishedAt = Date.now();
+    run.elapsedMs = run.finishedAt - run.startedAt;
+    if (run.status === 'running') run.status = 'done';
+    run.summary = buildSummary(run);
+    emit({ type: 'summary', runId: run.id, status: run.status, summary: run.summary, elapsedMs: run.elapsedMs });
+    return run;
+  } finally {
+    // 无论正常结束还是抛错都要关掉轮询定时器，否则一次跑批会在进程里留一个永不收尾的 interval
+    scope.dispose();
+  }
 }
 
 export { sanitizeKey, keyTail };

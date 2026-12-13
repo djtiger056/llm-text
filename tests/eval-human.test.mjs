@@ -80,6 +80,18 @@ test('盲评队列：分层抽样覆盖低中高分', () => {
   assert.ok(ids.includes('d3'), '应包含高分样本');
 });
 
+test('人工评分队列只收完整对话：中止片段和失败一样不进队', () => {
+  const run = mkRun();
+  // stopped 没有 score，若只排除 error，它会被当成 0 分排进最低档，
+  // 反而比正常对话更容易被抽中 —— 必须显式挡掉。
+  run.dialogues.push({ ...mkDialogue('halted', 'A', 0, 1), status: 'stopped', stoppedByUser: true, score: null });
+  run.dialogues.push({ ...mkDialogue('halted2', 'B', 0, 1), status: 'stopped', stoppedByUser: true, score: null });
+  for (const seed of [3, 5, 11, 23]) {
+    const ids = buildQueue(run, { count: 10, seed }).map(q => q.dialogueId);
+    assert.ok(!ids.includes('halted') && !ids.includes('halted2'), `seed=${seed} 时不该抽到中止片段`);
+  }
+});
+
 test('校准：人工与裁判同序时 rho 为 1，样本数正确', () => {
   const run = mkRun();
   const labels = {

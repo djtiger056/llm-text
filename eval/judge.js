@@ -65,14 +65,45 @@ function clampScore(v) {
 }
 
 /**
+ * 把「外部中止信号」和「本次调用自己的超时」合成一个 signal。
+ *
+ * 为什么不用 AbortSignal.any：它只在 timeout 触发后才知道原因，
+ * 而报告里必须区分「用户中止」与「裁判超时」—— 前者不该记成失败、也不该重试。
+ * 所以这里把 abort 的来源显式记下来。外部 signal 已经中止时返回 aborted=true，
+ * 调用方据此连请求都不发。
+ */
+function linkAbort(signal, timeoutMs) {
+  const controller = new AbortController();
+  let reason = '';
+  const timer = setTimeout(() => { reason = reason || 'timeout'; controller.abort(); }, timeoutMs);
+  const onOuter = () => { reason = reason || 'user'; controller.abort(); };
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      return { signal: controller.signal, aborted: true, reason: 'user', cleanup: () => {} };
+    }
+    signal.addEventListener('abort', onOuter, { once: true });
+  }
+  const cleanup = () => {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onOuter);
+  };
+  return { signal: controller.signal, aborted: false, get reason() { return reason; }, cleanup };
+}
+
+/**
  * 原始裁判调用：返回正文与解析后的 JSON，不做业务校验。
  * 成对比较（pairwise.js）复用这一层，避免再写一份 fetch / 超时 / 思考参数处理。
+ *
+ * signal 是可选的：不传时行为与以前完全一致（只有自身超时）。
  */
-export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs = DEFAULT_TIMEOUT_MS, temperature = 0, maxTokens = 900 }) {
+export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs = DEFAULT_TIMEOUT_MS, temperature = 0, maxTokens = 900, signal = null }) {
   const endpoint = normalizeEndpoint(url);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const link = linkAbort(signal, timeoutMs);
   const t0 = performance.now();
+  if (link.aborted) {
+    return { ok: false, model, elapsed: 0, aborted: true, error: '用户中止' };
+  }
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -85,7 +116,7 @@ export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs =
         stream: false,
         ...buildThinkingParams({ enabled: false }, url, model)
       }),
-      signal: controller.signal
+      signal: link.signal
     });
     const text = await res.text();
     const elapsed = Math.round(performance.now() - t0);
@@ -107,14 +138,21 @@ export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs =
     };
   } catch (err) {
     const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message)));
+    // 中止来源要带到报告里：user 中止不能算「裁判失败」，否则一次主动取消
+    // 会在历史里留下一堆红色错误，还会被当成裁判不可用。
+    const userAborted = aborted && link.reason === 'user';
     return {
       ok: false,
       model,
       elapsed: Math.round(performance.now() - t0),
-      error: aborted ? `裁判超时（${timeoutMs}ms）` : String(err && err.message ? err.message : err)
+      aborted: !!aborted,
+      abortedByUser: userAborted,
+      error: userAborted
+        ? '用户中止'
+        : (aborted ? `裁判超时（${timeoutMs}ms）` : String(err && err.message ? err.message : err))
     };
   } finally {
-    clearTimeout(timer);
+    link.cleanup();
   }
 }
 
@@ -160,9 +198,13 @@ function median(values) {
  * @param {object[]} p.turns      [{role, content}]，不含探针轮
  * @param {object[]} p.judges     [{url, apiKey, model}]，1-3 个
  */
-export async function judgeDialogue({ persona, scenario, turns, judges, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+export async function judgeDialogue({ persona, scenario, turns, judges, timeoutMs = DEFAULT_TIMEOUT_MS, signal = null }) {
   const usable = (judges || []).filter(j => j && j.url && j.apiKey && j.model);
   if (!usable.length) return null;
+  // 已中止就别再发裁判请求：裁判是最贵的一次调用，中止后还要跑完等于白烧钱
+  if (signal && signal.aborted) {
+    return { scores: null, judges: [], aborted: true, error: '用户中止' };
+  }
 
   // 超长对话截尾：保留开头 4 轮建立语境 + 最近 14 轮，中间省略（成本与上下文双约束）
   let view = turns;
@@ -176,12 +218,13 @@ export async function judgeDialogue({ persona, scenario, turns, judges, timeoutM
 
   const messages = buildMessages(persona, scenario, view);
   const pool = usable.slice(0, 3);
-  let settled = await Promise.all(pool.map(j => callJudge({ ...j, messages })));
+  let settled = await Promise.all(pool.map(j => callJudge({ ...j, messages, signal })));
 
   // 全部失败时再给一次机会：最常见的失败是被思考吃光 token 导致 JSON 截断，
   // 翻倍 max_tokens 重试一次，比直接判「裁判不可用」划算。
-  if (!settled.some(r => r.ok)) {
-    settled = await Promise.all(pool.map(j => callJudge({ ...j, messages, maxTokens: 1800, temperature: 0.1 })));
+  // 但中止导致的全失败不能重试 —— 那正好是用户最不想继续烧的那一次。
+  if (!settled.some(r => r.ok) && !settled.some(r => r.abortedByUser) && !(signal && signal.aborted)) {
+    settled = await Promise.all(pool.map(j => callJudge({ ...j, messages, maxTokens: 1800, temperature: 0.1, signal })));
   }
 
   const okList = settled.filter(r => r.ok);

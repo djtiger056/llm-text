@@ -13,6 +13,14 @@ import { computeScore, nextState, severityOf } from './score.js';
 import { MAX_INFLIGHT, PER_HOST_INFLIGHT, TICK_MS, LOG_DIR } from './config.js';
 import { appendProbeLog, pruneLogs } from './archive.js';
 
+/**
+ * 调度抖动下界（scheduleNext 里乘的 0.9 + random*0.2）。
+ * 提到模块级是因为 dueLevels 也要用它做「到期」判定的容差：
+ * 两处必须用同一个数，否则一侧改抖动区间、另一侧还在按老区间判，间隔会再次失真。
+ */
+const JITTER_MIN = 0.9;
+const JITTER_SPAN = 0.2;
+
 function hostOf(baseUrl) {
   try { return new URL(baseUrl).hostname.toLowerCase(); } catch { return 'invalid'; }
 }
@@ -118,15 +126,47 @@ export class MonitorScheduler {
     }
   }
 
-  dueLevels(t, now = Date.now()) {
+  /**
+   * 某一层是否到期。
+   *
+   * L3 走「调度语义」：目标被 tick 捞出来（next_probe_at 已到期）就代表该做一次真实生成，
+   * 不再拿「距上次完成 ≥ 完整间隔」二次卡一遍。
+   * 二次卡的问题有两层：
+   *   1. 抖动本意是打散 tick，却会把 -10% 的那次抖动吃掉，间隔变成 base/0.9（+11%）；
+   *   2. 间隔从「完成时刻」算起、下一次却从「启动时刻」排，中间的探测耗时又被重复计入。
+   * 两者叠加正是报告里 300s 配置跑成 570s 的来源。
+   * 其余层仍按各自节奏：L2 有 300s 地板控成本，L4 是小时级的深探测，
+   * 它们与 next_probe_at 的间隔不是一回事。
+   */
+  dueLevels(t, now = Date.now(), settings = {}) {
     const set = new Set(String(t.levels || 'l1,l2,l3').split(',').map((s) => s.trim()).filter(Boolean));
     const base = Math.max(30_000, (Number(t.interval_sec) || 300) * 1000);
+    // 到期判定统一留一个 tick 的余量：上一次探测的完成时刻落在两次扫描之间，
+    // 不留余量会整整跳过一个 tick。
+    const dueAt = (lastAt, gapMs) => now - (Number(lastAt) || 0) >= gapMs - TICK_MS;
+    // 只有由 next_probe_at 驱动的层才需要抖动补偿：它的间隔被打散过 ±10%，
+    // 再按完整间隔卡一遍会把偏差吃掉。L2/L4 用的是固定地板与小时级间隔，
+    // 补偿只会让它们提前 10% 发请求（L4 提前 36 分钟，白烧钱），所以不给补偿。
+    const dueJittered = (lastAt, gapMs) => now - (Number(lastAt) || 0) >= gapMs * JITTER_MIN - TICK_MS;
+    const scheduled = Number(t.next_probe_at) || 0;
     const out = [];
+    // L1 只是连通性，成本最低，每次扫描都探
     if (set.has('l1')) out.push('l1');
-    if (set.has('l2') && now - (Number(t.last_l2_at) || 0) >= Math.max(300_000, base)) out.push('l2');
-    const l3Gap = t.state === 'down' ? Math.max(300_000, base) : base;
-    if (set.has('l3') && now - (Number(t.last_l3_at) || 0) >= l3Gap) out.push('l3');
-    if (set.has('l4') && now - (Number(t.last_l4_at) || 0) >= (Number(t.deep_interval_sec) || 21600) * 1000) out.push('l4');
+    // L2 要额外发一次请求，保留下限 300s，避免把上游打爆
+    if (set.has('l2') && dueAt(t.last_l2_at, Math.max(300_000, base))) out.push('l2');
+    // 故障/恢复中按全局复探间隔（默认 60s）重探：不能用 300s 地板，
+    // 否则默认 300s 间隔的目标配 60s 复探完全不生效，从故障恢复要等 5 倍时间。
+    const unstable = t.state === 'down' || t.state === 'recovering';
+    const l3Gap = unstable
+      ? Math.min(base, Math.max(15, Number(settings.downIntervalSec) || 60) * 1000)
+      : base;
+    // L3 由 next_probe_at 决定：tick 只把「计划时间已到」的目标捞进来，
+    // 能进来就说明该做一次真实生成了。
+    // 不能再用「距上次完成 ≥ 间隔」卡一遍 —— 那会把抖动与探测耗时重复计入，
+    // 探测本身慢（一次生成几十秒）时还会再多跳过一整轮，间隔被拉长成倍。
+    // 只有计划时间缺失（首次探测 / 老库迁移）时才退回按间隔兜底。
+    if (set.has('l3') && (scheduled ? now >= scheduled : dueJittered(t.last_l3_at, l3Gap))) out.push('l3');
+    if (set.has('l4') && dueAt(t.last_l4_at, (Number(t.deep_interval_sec) || 21600) * 1000)) out.push('l4');
     return out;
   }
 
@@ -142,9 +182,19 @@ export class MonitorScheduler {
 
     const levels = Array.isArray(opts.levels) && opts.levels.length
       ? opts.levels.filter((l) => ['l1', 'l2', 'l3', 'l4'].includes(l))
-      : this.dueLevels(t, now);
+      : this.dueLevels(t, now, settings);
     if (!levels.length) {
-      this.scheduleNext(t, rowToState(t), settings, now);
+      // 没有任何层到期，说明下一次探测还没到 —— 必须把新的 next_probe_at 落库。
+      // 早期实现只排了个临时对象（rowToState(t)），库里的 next_probe_at 仍是过期值，
+      // 于是 tick 每秒都把它当到期任务捞出来、又什么都不做，白烧 CPU 与 SQL 查询。
+      // 基于 rowToState(t) 的完整字段（含 last_l1_at 等）再合并：手动探测时
+      // t 可能比库里的新，所以以调用方传入的 t 为准，而不是直接 getState()。
+      const pending = rowToState(t);
+      this.scheduleNext(t, pending, settings, now);
+      // 库里已经排到更晚的时间就不往回挪：只有「确实过期了」才需要推进。
+      // 手动探测与 tick 重入都可能带着未来的计划再进来，往回挪会让这一行反复被排期。
+      pending.next_probe_at = Math.max(pending.next_probe_at, Number(t.next_probe_at) || 0);
+      this.store.saveState(t.id, pending);
       return null;
     }
 
@@ -258,7 +308,9 @@ export class MonitorScheduler {
           ? ''
           : (decisive.ok ? (state.last_error_msg || '') : (decisive.error_msg || '')),
         last_ttft_ms: decisive.level === 'l3' ? (decisive.ttft_ms ?? state.last_ttft_ms) : state.last_ttft_ms,
-        next_probe_at: 0
+        // 保留旧计划时间传给 scheduleNext 当基准，否则抖动会退化成「每次从 now 重新起算」，
+        // 平均间隔被 tick 取整与探测耗时持续放大 —— 这正是 P2-5 要消除的偏差。
+        next_probe_at: Number(state.next_probe_at) || 0
       };
       this.scheduleNext(t, next, settings, now);
       this.store.saveState(t.id, next);
@@ -300,14 +352,31 @@ export class MonitorScheduler {
     this.store.saveState(targetId, state);
   }
 
+  /**
+   * 排下一次探测时间。
+   *
+   * 抖动（±10%）只负责把 tick 打散，不能改变平均间隔：
+   * 以「上次计划时间」为基准，正的偏差下一轮用负偏差抵回来；
+   * 若以 now 为基准，每次都会把「上一轮多等的 tick 取整 + 探测耗时」叠进去，
+   * 长期看平均间隔只会单调变长（实测 300s 配置跑成 570s）。
+   */
   scheduleNext(t, state, settings = {}, now = Date.now()) {
     // A probe may have started before the user edited its interval.
     const current = (t.id && this.store.getTarget(t.id)) || t;
     const base = Math.max(30_000, (Number(current.interval_sec) || 300) * 1000);
-    // 故障时按设置里的复探间隔加快（默认 60s），但不会比模型自己的间隔更慢
+    // 故障/恢复中按设置里的复探间隔加快（默认 60s），但不会比模型自己的间隔更慢
     const downMs = Math.max(15, Number(settings.downIntervalSec) || 60) * 1000;
-    const wait = state.state === 'down' ? Math.min(base, downMs) : base;
-    state.next_probe_at = Math.round(now + wait * (0.9 + Math.random() * 0.2));
+    const unstable = state.state === 'down' || state.state === 'recovering';
+    const wait = unstable ? Math.min(base, downMs) : base;
+
+    // 只在「上一次计划时间刚到期不久」时拿它当基准（即这次探测就是按那个计划触发的）。
+    // 计划时间在未来（用户刚改过间隔、rescheduleTarget 重排）或已经过期超过一个间隔
+    // （被并发闸门挡掉、暂停后恢复、漏了好几轮）时退回 now，
+    // 否则会按过时基准排到过去，把补探挤成一串突发请求。
+    const planned = Number(state.next_probe_at) || 0;
+    const onSchedule = planned > 0 && planned <= now && now - planned <= wait;
+    const anchor = onSchedule ? planned : now;
+    state.next_probe_at = Math.round(anchor + wait * (JITTER_MIN + Math.random() * JITTER_SPAN));
   }
 
   refreshScore(t, state) {

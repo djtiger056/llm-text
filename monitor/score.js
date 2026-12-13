@@ -99,6 +99,15 @@ export function computeScore({ agg, baselineTtft, recent, intervalSec, lastProbe
 /**
  * 状态转移：带滞回，避免一次抖动就报警。
  * up → degraded → down；恢复要求连续成功 recoverSuccess 次，中间显示 recovering。
+ *
+ * 恢复门槛只对「从 down 爬起来」生效（down / recovering 两个状态都要攒够次数）：
+ * - 早期实现只在 p.state === 'down' 分支里判 ok < okNeed，
+ *   一旦进入 recovering 就走默认分支直接回 up —— 设 recoverSuccess=5 实际 2 次就恢复，
+ *   等于把「连续成功」这个硬规则绕掉了；
+ * - up 与 degraded 之间不做计数：degraded 反映的是最近一次探测的软劣化（首包变慢等），
+ *   不是失败累积；它本身已经是 warning 级，若再要求 N 次才回 up，
+ *   反而把「一次抖动就报警」放大成「一次抖动就报半小时警」，
+ *   与该文件开头「带滞回是因为怕误报，不是为了把告警拖长」的本意相反。
  */
 export function nextState(prev, result, settings) {
   const p = prev || { state: 'unknown', consecutive_fail: 0, consecutive_ok: 0 };
@@ -108,14 +117,16 @@ export function nextState(prev, result, settings) {
   if (!result.ok) {
     const fail = (Number(p.consecutive_fail) || 0) + 1;
     let state;
-    if (fail >= failNeed || p.state === 'down') state = 'down';
-    else if (p.state === 'up' || p.state === 'unknown' || p.state === 'recovering') state = 'degraded';
+    // recovering 再失败：说明刚才那次成功只是侥幸，退回 down 重新开始。
+    // 不能降到 degraded —— 那会让已经判定的 critical 告警降级成 warning，
+    // 用户在「恢复中」看到的告警级别反而比「故障」更轻，属于错误的正向反馈。
+    if (fail >= failNeed || p.state === 'down' || p.state === 'recovering') state = 'down';
     else state = 'degraded';
     return { state, consecutive_fail: fail, consecutive_ok: 0 };
   }
 
   const ok = (Number(p.consecutive_ok) || 0) + 1;
-  if (p.state === 'down') {
+  if (p.state === 'down' || p.state === 'recovering') {
     if (ok < okNeed) return { state: 'recovering', consecutive_fail: 0, consecutive_ok: ok };
     return { state: result.state === 'degraded' ? 'degraded' : 'up', consecutive_fail: 0, consecutive_ok: ok };
   }
