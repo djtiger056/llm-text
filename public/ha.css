@@ -540,6 +540,8 @@
 .ha-chain-hop.ok { border-color: rgba(85, 214, 160, .32); color: var(--ui-ok); }
 .ha-chain-hop.failed { border-color: rgba(255, 124, 115, .32); color: var(--ui-bad); }
 .ha-chain-hop.skipped { border-color: var(--ui-border); color: var(--ui-text-muted); }
+/* 首包后断流：连上了也出了字，但整条流没跑完，用告警色区别于「压根没连上」 */
+.ha-chain-hop.interrupted { border-color: rgba(243, 189, 91, .35); color: var(--ui-warn); }
 .ha-chain-arrow { color: var(--ui-text-muted); font: 9.5px var(--ui-font-mono); }
 .ha-chain-more { color: var(--ui-text-muted); font: 9.5px var(--ui-font-mono); }
 
@@ -679,6 +681,8 @@
 .ha-diag-req .st { flex: none; width: 34px; font-weight: 600; }
 .ha-diag-req .st.ok { color: var(--ui-ok); }
 .ha-diag-req .st.bad { color: var(--ui-bad); }
+.ha-diag-req .st.warn { color: var(--ui-warn); }
+.ha-diag-req .st.mute { color: var(--ui-text-muted); }
 .ha-diag-req .cn { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-secondary); font-family: var(--ui-font-mono); }
 
 /* 详情链（复用） */
@@ -700,6 +704,7 @@
 .ha-step { display: flex; align-items: flex-start; gap: 10px; padding: 9px 10px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-bg); }
 .ha-step.ok { border-color: rgba(85, 214, 160, .28); }
 .ha-step.failed { border-color: rgba(255, 124, 115, .3); }
+.ha-step.interrupted { border-color: rgba(243, 189, 91, .32); }
 .ha-step.skipped { opacity: .8; }
 .ha-step-seq { width: 22px; height: 22px; flex: none; display: grid; place-items: center; border: 1px solid var(--ui-border); border-radius: 5px; color: var(--ui-text-muted); font: 10px var(--ui-font-mono); }
 .ha-step-main { flex: 1; min-width: 0; }

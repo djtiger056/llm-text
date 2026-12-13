@@ -505,11 +505,21 @@ export class HaStore {
    * bucket 是整点毫秒时间戳；没有流量的小时不会出现，由调用方补零。
    */
   hourlyAll(since) {
+    // 口径必须和 stats() 完全一致，否则同一页面会出现两个不等的「失败」数：
+    // - total 是「真实请求数」，rated 是可用率分母（扣掉客户端取消）；
+    // - failed 严格等于 status='failed'，interrupted 单列，两者不合并 ——
+    //   断流和「压根没连上」在调用链上是不同图标（⚠ vs ✕），统计里也不该混；
+    // - aborted（客户端自己取消）既不算成功也不算渠道故障，从 rated 里扣掉，
+    //   否则用户按一次停止就把可用率压低。
+    // 恒等式：ok + failed + interrupted + aborted = total，rated = total - aborted。
     return this.db.prepare(`SELECT service_id,
         (ts / 3600000) * 3600000 AS bucket,
         COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN COALESCE(status, '') <> 'aborted' THEN 1 ELSE 0 END), 0) AS rated,
         COALESCE(SUM(status = 'ok'), 0) AS ok,
         COALESCE(SUM(status = 'failed'), 0) AS failed,
+        COALESCE(SUM(status = 'interrupted'), 0) AS interrupted,
+        COALESCE(SUM(status = 'aborted'), 0) AS aborted,
         COALESCE(SUM(CASE WHEN status = 'ok' AND failures > 0 THEN 1 ELSE 0 END), 0) AS failover,
         AVG(CASE WHEN status = 'ok' THEN ttft_ms END) AS avg_ttft,
         AVG(CASE WHEN status = 'ok' THEN total_ms END) AS avg_ms
@@ -519,17 +529,28 @@ export class HaStore {
       ORDER BY bucket ASC`).all(since);
   }
 
-  /** 成员实际承接统计：只算真实调用链里的 ok / failed，跳过不算承接 */
+  /**
+   * 成员实际承接统计：ok / failed / interrupted 与 stats() 同口径。
+   *
+   * 两条排除规则都写在 WHERE 里，保证 ok + failed + interrupted = total：
+   * - skipped 不算「承接」（成员压根没被调用），以前 COUNT(*) 把它算进 total，
+   *   会凭空拉低成员成功率，和注释里说的「跳过不算承接」正好相反；
+   * - 整个请求被客户端取消（r.status='aborted'）时成员并没有暴露问题，
+   *   这条 attempt 记的是 'interrupted'，留下会被用户的「停止」污染成功率。
+   */
   memberStatsAll(since) {
     return this.db.prepare(`SELECT r.service_id, a.member_id,
         COUNT(*) AS total,
         COALESCE(SUM(a.status = 'ok'), 0) AS ok,
         COALESCE(SUM(a.status = 'failed'), 0) AS failed,
+        COALESCE(SUM(a.status = 'interrupted'), 0) AS interrupted,
         AVG(CASE WHEN a.status = 'ok' THEN a.ttft_ms END) AS avg_ttft,
         AVG(CASE WHEN a.status = 'ok' THEN a.total_ms END) AS avg_ms
       FROM ha_attempts a
       JOIN ha_requests r ON r.id = a.request_id
       WHERE r.ts >= ? AND COALESCE(r.source, 'proxy') <> 'test'
+        AND COALESCE(r.status, '') <> 'aborted'
+        AND COALESCE(a.status, '') <> 'skipped'
       GROUP BY r.service_id, a.member_id`).all(since);
   }
 
@@ -566,8 +587,11 @@ export class HaStore {
     // 自测是主动演练，不该把真实流量的 24h 成功率拉低
     const row = serviceId
       ? this.db.prepare(`SELECT COUNT(*) AS total,
+          COALESCE(SUM(CASE WHEN COALESCE(status, '') <> 'aborted' THEN 1 ELSE 0 END), 0) AS rated,
           COALESCE(SUM(status = 'ok'), 0) AS ok,
           COALESCE(SUM(status = 'failed'), 0) AS failed,
+          COALESCE(SUM(status = 'interrupted'), 0) AS interrupted,
+          COALESCE(SUM(status = 'aborted'), 0) AS aborted,
           COALESCE(SUM(CASE WHEN status = 'ok' AND failures > 0 THEN 1 ELSE 0 END), 0) AS failover,
           COALESCE(SUM(failures), 0) AS attempt_failures,
           COALESCE(SUM(skipped), 0) AS skipped,
@@ -575,8 +599,11 @@ export class HaStore {
           AVG(CASE WHEN status = 'ok' THEN ttft_ms END) AS avg_ttft
         FROM ha_requests WHERE ts >= ? AND service_id = ? AND COALESCE(source, 'proxy') <> 'test'`).get(since, serviceId)
       : this.db.prepare(`SELECT COUNT(*) AS total,
+          COALESCE(SUM(CASE WHEN COALESCE(status, '') <> 'aborted' THEN 1 ELSE 0 END), 0) AS rated,
           COALESCE(SUM(status = 'ok'), 0) AS ok,
           COALESCE(SUM(status = 'failed'), 0) AS failed,
+          COALESCE(SUM(status = 'interrupted'), 0) AS interrupted,
+          COALESCE(SUM(status = 'aborted'), 0) AS aborted,
           COALESCE(SUM(CASE WHEN status = 'ok' AND failures > 0 THEN 1 ELSE 0 END), 0) AS failover,
           COALESCE(SUM(failures), 0) AS attempt_failures,
           COALESCE(SUM(skipped), 0) AS skipped,
@@ -585,20 +612,29 @@ export class HaStore {
         FROM ha_requests WHERE ts >= ? AND COALESCE(source, 'proxy') <> 'test'`).get(since);
     const total = Number(row.total || 0);
     const ok = Number(row.ok || 0);
+    // rated = 计入可用率分母的请求数（扣掉客户端主动取消）
+    const rated = Number(row.rated || 0);
     return {
       total,
+      rated,
       ok,
       failed: Number(row.failed || 0),
+      // 首包后断流与客户端取消单独计数：前者要算进「不可用」，后者不该怪渠道，
+      // 但两者都不能算进 ok，否则可用率会虚高。
+      interrupted: Number(row.interrupted || 0),
+      aborted: Number(row.aborted || 0),
       failover: Number(row.failover || 0),
       attemptFailures: Number(row.attempt_failures || 0),
       skipped: Number(row.skipped || 0),
-      successRate: total ? Math.round((ok / total) * 1000) / 10 : null,
+      successRate: rated ? Math.round((ok / rated) * 1000) / 10 : null,
       avgMs: row.avg_ms == null ? null : Math.round(Number(row.avg_ms)),
       avgTtft: row.avg_ttft == null ? null : Math.round(Number(row.avg_ttft))
     };
   }
 
   markRunningAborted() {
+    // 只收口仍然挂在 running 的行；已经写了 interrupted / aborted 的记录有明确结论，
+    // 不能被这段启动清理改写成「请求未完成」，否则断流统计会被抹掉。
     return this.db.prepare(`UPDATE ha_requests SET status = 'failed', error_kind = 'aborted',
       error_msg = '服务重启前的请求未完成' WHERE status = 'running'`).run().changes;
   }

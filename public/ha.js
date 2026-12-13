@@ -80,8 +80,19 @@
     simulated: '手动模拟',
     client_aborted: '客户端断开',
     stream_interrupted: '流式中断',
+    first_packet_timeout: '等不到首包',
     no_members: '无可用成员'
   };
+  // 请求的三种终态：ok 跑完；interrupted 出了首包但没跑完（算不可用）；aborted 客户端自己取消
+  const REQUEST_STATUS = {
+    ok: ['ok', '成功'],
+    interrupted: ['bad', '中断'],
+    aborted: ['mute', '已取消'],
+    failed: ['bad', '失败'],
+    running: ['mute', '进行中']
+  };
+  // 调用链的 hop：中断用 ✕ 之外的符号，避免和「压根没连上」混在一起
+  const HOP_ICON = { ok: '✓', interrupted: '⚠', skipped: '−', failed: '✕' };
   const FILTERS = [
     { key: 'all', label: '全部' },
     { key: 'healthy', label: '健康' },
@@ -141,16 +152,27 @@
     if (diff < 86400_000) return `${Math.round(diff / 3600_000)} 小时前`;
     return `${Math.round(diff / 86400_000)} 天前`;
   }
+  // rated 是后端给的「可用率分母」：扣掉客户端主动取消（aborted），
+  // interrupted（首包后断流）照样留在分母里，所以半截回答会真的把可用率拉下来。
+  function bucketRate(b) {
+    const rated = b.rated == null ? (Number(b.total) || 0) : Number(b.rated);
+    if (!rated) return null;
+    return Math.round(((Number(b.ok) || 0) / rated) * 1000) / 10;
+  }
   function hourTitle(b) {
     const d = new Date(Number(b.ts));
     const range = `${pad(d.getHours())}:00-${pad(d.getHours())}:59`;
     if (!b.total) return `${range} · 无请求`;
-    const rate = Math.round((b.ok / b.total) * 1000) / 10;
-    return `${range} · ${b.total} 次 · 成功 ${b.ok} · 失败 ${b.failed} · 可用 ${rate}%`;
+    const rate = bucketRate(b);
+    // 失败与中断分开写：和顶部「失败 N / 中断 N」是同一口径
+    const parts = [`成功 ${b.ok}`, `失败 ${b.failed}`];
+    if (Number(b.interrupted)) parts.push(`中断 ${b.interrupted}`);
+    if (Number(b.aborted)) parts.push(`取消 ${b.aborted}`);
+    return `${range} · ${b.total} 次 · ${parts.join(' · ')}${rate != null ? ` · 可用 ${rate}%` : ''}`;
   }
   function heatClass(b) {
-    if (!b.total) return 'none';
-    const rate = (b.ok / b.total) * 100;
+    const rate = bucketRate(b);
+    if (rate == null) return 'none';
     return rate >= 99 ? 'ok' : rate >= 90 ? 'warn' : 'bad';
   }
   function availabilityClass(value) {
@@ -432,6 +454,7 @@
             <b class="ha-stat-v">${fmtNum(stats.total)}</b>
             <span class="ha-stat-sub">成功 ${fmtNum(stats.ok)}</span>
             <span class="ha-stat-sub">失败 ${fmtNum(stats.failed)}</span>
+            ${stats.interrupted ? `<span class="ha-stat-sub" style="color:var(--ui-warn);">中断 ${fmtNum(stats.interrupted)}</span>` : ''}
           </div>
           <div class="ha-stat">
             <span class="ha-stat-k">切换 / 恢复</span>
@@ -590,12 +613,11 @@
     const totals = (state.series || []).reduce((acc, b) => {
       acc.total += Number(b.total) || 0;
       acc.failed += Number(b.failed) || 0;
-      if (b.total) {
-        const rate = Math.round((b.ok / b.total) * 1000) / 10;
-        if (acc.worst == null || rate < acc.worst) acc.worst = rate;
-      }
+      acc.interrupted += Number(b.interrupted) || 0;
+      const rate = bucketRate(b);
+      if (rate != null && (acc.worst == null || rate < acc.worst)) acc.worst = rate;
       return acc;
-    }, { total: 0, failed: 0, worst: null });
+    }, { total: 0, failed: 0, interrupted: 0, worst: null });
     panel.innerHTML = head
       + `<div class="ha-heat-body"><div class="ha-heat-grid"><span class="ha-heat-tick"></span>${ticks}${rows}</div></div>`
       + `<div class="ha-heat-foot">
@@ -603,7 +625,7 @@
           <span><i class="warn"></i>90-99%</span>
           <span><i class="bad"></i>&lt;90%</span>
           <span><i class="none"></i>无请求</span>
-          <span class="ha-heat-sum">24h ${fmtNum(totals.total)} 次 · 失败 ${fmtNum(totals.failed)}${totals.worst != null ? ` · 最低 ${totals.worst}%` : ''}</span>
+          <span class="ha-heat-sum">24h ${fmtNum(totals.total)} 次 · 失败 ${fmtNum(totals.failed)}${totals.interrupted ? ` · 中断 ${fmtNum(totals.interrupted)}` : ''}${totals.worst != null ? ` · 最低 ${totals.worst}%` : ''}</span>
         </div>`;
   }
 
@@ -660,7 +682,8 @@
   /* ---------------- 日志 ---------------- */
 
   function chainHop(status, channel, title) {
-    const icon = status === 'ok' ? '✓' : status === 'failed' ? '✕' : '−';
+    // 首包后断流的 hop 要单独可见：它既不是「成功」，也不是「没连上」
+    const icon = HOP_ICON[status] || '−';
     return `<span class="ha-chain-hop ${esc(status)}" title="${esc(title || channel)}"><span>${esc(channel)}</span><i>${icon}</i></span>`;
   }
   function chainMini(request) {
@@ -677,13 +700,13 @@
     $('chainEmpty').hidden = rows.length > 0;
     $('chainBody').innerHTML = rows.map((r) => {
       const ok = r.status === 'ok';
-      const warn = ok && r.errorKind;
-      const badge = ok ? (warn ? 'warn' : 'ok') : 'bad';
-      const label = ok ? (warn ? '成功·中断' : '成功') : '失败';
+      // 首包后断流曾经被记成「成功·中断」，现在有独立终态，直接在列表上显示清楚：
+      // 用户只收到半截回答，这一行不该看起来像成功。
+      const [badge, label] = REQUEST_STATUS[r.status] || ['bad', r.status || '失败'];
       return `<tr class="${ok ? 'ha-row-ok' : 'ha-row-failed'}" data-request="${esc(r.id)}">
         <td class="t">${fmtTime(r.ts)}</td>
         <td class="model" title="${esc(r.serviceName)}">${esc(r.serviceName)}<small>${esc(r.publicModel)}</small></td>
-        <td><span class="ha-badge ${badge}">${label}</span></td>
+        <td><span class="ha-badge ${badge}">${esc(label)}</span></td>
         <td>${chainMini(r)}</td>
         <td class="num">${fmtMs(r.totalMs)}${r.ttftMs != null ? `<br><span style="color:var(--ui-text-muted);font-size:9.5px;">首包 ${fmtMs(r.ttftMs)}</span>` : ''}</td>
         <td><span class="ha-badge mute">${r.source === 'test' ? '自测' : '代理'}</span></td>
@@ -717,9 +740,11 @@
   function renderSteps(attempts) {
     if (!attempts || !attempts.length) return '<p class="mon-empty-inline">没有尝试记录</p>';
     return attempts.map((a) => {
-      const status = a.status === 'ok' ? 'ok' : (a.status === 'skipped' ? 'skipped' : 'failed');
-      const badge = status === 'ok' ? 'ok' : status === 'skipped' ? 'mute' : 'bad';
-      const label = status === 'ok' ? '成功' : status === 'skipped' ? '跳过' : '失败';
+      // interrupted 是第三态：首包已经写出去了，但整条流没跑完 —— 显示成「中断」而不是
+      // 「成功」（用户只拿到半截）也不是「失败」（毕竟连上了、也出了字）。
+      const status = ['ok', 'skipped', 'interrupted'].includes(a.status) ? a.status : 'failed';
+      const badge = status === 'ok' ? 'ok' : status === 'skipped' ? 'mute' : (status === 'interrupted' ? 'warn' : 'bad');
+      const label = status === 'ok' ? '成功' : status === 'skipped' ? '跳过' : (status === 'interrupted' ? '中断' : '失败');
       const reason = a.reason && MODE_LABEL[a.reason] ? MODE_LABEL[a.reason] : a.reason;
       return `<div class="ha-step ${status}">
         <span class="ha-step-seq">${a.seq}</span>
@@ -749,7 +774,10 @@
         ['服务', r.serviceName],
         ['对外模型', r.publicModel],
         ['来源', r.source === 'test' ? '高可用自测' : '外部代理'],
-        ['结果', r.status === 'ok' ? '成功' : '失败'],
+        ['结果', (REQUEST_STATUS[r.status] || ['bad', '失败'])[1] + (r.errorKind ? `（${MODE_LABEL[r.errorKind] || r.errorKind}）` : '')],
+        // 历史上（修复前）断流被写成 status='ok' + error_kind='stream_interrupted'，
+        // 这次不做数据迁移（那是当时的事实）。上面这行会把原因显式标出来，
+        // 用户看到的是「成功（流式中断）」而不是一个无法解释的绿点。
         ['调用次数', `${r.attempts} 次（失败 ${r.failures} · 跳过 ${r.skipped}）`],
         ['首包 / 总耗时', `${fmtMs(r.ttftMs)} / ${fmtMs(r.totalMs)}`],
         ['客户端', r.clientIp || '—']
@@ -799,14 +827,19 @@
 
     const members = (service.members || []).map((m) => {
       const stat = m.stats24h || {};
+      // 分子分母同口径（memberStatsAll 已排除 skipped 与客户端取消）；
+      // 中断单独挂在 title 上，避免 ok/total 看起来比实际更好
       const rate = stat.total ? `${stat.ok}/${stat.total}` : '无流量';
+      const rateTitle = stat.total
+        ? `${m.channel} 24h 承接：成功 ${stat.ok} · 失败 ${stat.failed}${stat.interrupted ? ` · 中断 ${stat.interrupted}` : ''}（共 ${stat.total}）`
+        : `${m.channel} 24h 没有承接真实流量`;
       return `<div class="ha-diag-member">
         <span class="ha-dot ${esc(m.state)}"></span>
         <div class="ha-diag-member-main">
           <b>${esc(m.channel)} <span class="ha-badge ${(MEMBER_STATE[m.state] || MEMBER_STATE.unknown)[0]}">${esc(memberStateText(m))}</span></b>
           <small title="${esc(prettyError(m.lastErrorMsg))}">${esc(m.model)} · ${esc(m.baseUrl || '')}${m.lastErrorMsg ? ` · ${esc(prettyError(m.lastErrorMsg))}` : ''}</small>
         </div>
-        <div class="ha-diag-member-stat">
+        <div class="ha-diag-member-stat" title="${esc(rateTitle)}">
           <b>${esc(rate)}</b>
           ${m.lastLatencyMs != null ? fmtMs(m.lastLatencyMs) : (m.lastTtft != null ? fmtMs(m.lastTtft) : '—')}
         </div>
@@ -827,11 +860,15 @@
       : '<p class="ha-diag-empty">近 7 天没有故障与恢复事件。</p>';
 
     const requests = detail && detail.requests && detail.requests.length
-      ? detail.requests.map((req) => `<div class="ha-diag-req">
+      ? detail.requests.map((req) => {
+        const [stCls, stLabel] = REQUEST_STATUS[req.status] || ['bad', '失败'];
+        const hops = (req.chain || []).map((a) => `${a.channel}${HOP_ICON[a.status] || '−'}`).join(' → ');
+        return `<div class="ha-diag-req">
           <time>${fmtMinute(req.ts)}</time>
-          <span class="st ${req.status === 'ok' ? 'ok' : 'bad'}">${req.status === 'ok' ? '成功' : '失败'}</span>
-          <span class="cn" title="${esc((req.chain || []).map((a) => a.channel).join(' → '))}">${esc((req.chain || []).map((a) => `${a.channel}${a.status === 'ok' ? '✓' : '✕'}`).join(' → ') || '—')}</span>
-        </div>`).join('')
+          <span class="st ${stCls === 'ok' ? 'ok' : (stCls === 'mute' ? 'mute' : 'bad')}">${esc(stLabel)}</span>
+          <span class="cn" title="${esc((req.chain || []).map((a) => a.channel).join(' → '))}">${esc(hops || '—')}</span>
+        </div>`;
+      }).join('')
       : '<p class="ha-diag-empty">近 7 天没有调用记录。</p>';
 
     $('diagBody').innerHTML = `

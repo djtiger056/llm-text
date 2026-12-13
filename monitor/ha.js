@@ -166,26 +166,182 @@ async function readAll(res) {
   };
 }
 
-/** 首块 SSE 里如果藏着 error，别把它当成功转发给客户端 */
-function looksLikeStreamError(text) {
-  const raw = String(text || '').trim();
-  if (!raw) return false;
-  if (raw.startsWith('{')) {
-    const json = safeJson(raw);
-    if (json && json.error) return true;
+/** 从 SSE 事件里挖出上游错误文案（没有 error 就返回空串） */
+function streamEventError(json) {
+  if (!json || typeof json !== 'object') return '';
+  const err = json.error;
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  return String(err.message || err.msg || err.code || JSON.stringify(err)).slice(0, 400);
+}
+
+/** 这个 delta/message 里有没有真东西（角色声明不算内容） */
+function hasPayloadText(part) {
+  if (!part || typeof part !== 'object') return false;
+  const candidates = [part.content, part.reasoning_content, part.reasoning, part.text];
+  for (const value of candidates) {
+    if (typeof value === 'string' && value.length) return true;
+    if (Array.isArray(value) && value.some((v) => v && (v.text || v.content))) return true;
   }
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const data = trimmed.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    const json = safeJson(data);
-    if (!json) continue;
-    if (json.error) return true;
-    if (json.choices || json.object === 'chat.completion.chunk') return false;
+  // 部分中转站把正文塞进 tool_calls / function_call
+  if (Array.isArray(part.tool_calls) && part.tool_calls.length) return true;
+  if (part.function_call && typeof part.function_call === 'object') return true;
+  if (part.message && typeof part.message === 'object' && hasPayloadText(part.message)) return true;
+  return false;
+}
+
+/**
+ * 判断一个 SSE data 载荷是不是「第一条有效模型响应」。
+ *
+ * 只认真正的内容事件：心跳（`: ping`）、空 data 行、`delta:{}`、
+ * `delta:{role:'assistant'}` 这类开局帧都不算 —— 中转站常常先发几十拍心跳，
+ * 或者先回一个只有 role 的帧再去调上游，此时判定「首包成功」会把
+ * 后面才到的 error 变成既成事实，用户只能拿到半截回答。
+ */
+function isFirstPacketContent(json) {
+  if (!json || typeof json !== 'object') return false;
+  if (streamEventError(json)) return false;
+  if (json.object === 'error' || json.type === 'error') return false;
+  // Anthropic 原生事件：content_block_delta 里才有正文/思考正文
+  const part = json.delta && typeof json.delta === 'object' ? json.delta : null;
+  if (json.type === 'content_block_delta' && hasPayloadText(part)) return true;
+  if (json.type === 'content_block_start' && json.content_block && hasPayloadText(json.content_block)) return true;
+  if (json.type === 'message_delta' && json.delta && json.delta.stop_reason) return true;
+
+  const choices = Array.isArray(json.choices) ? json.choices : null;
+  if (!choices || !choices.length) return false;
+  for (const choice of choices) {
+    if (!choice || typeof choice !== 'object') continue;
+    if (choice.finish_reason) return true;
+    if (hasPayloadText(choice.delta)) return true;
+    if (hasPayloadText(choice.message)) return true;
+    if (typeof choice.text === 'string' && choice.text.length) return true;
   }
   return false;
 }
+
+/**
+ * 首包扫描窗口：把上游的前几块字节累积起来，直到出现第一条有效内容事件。
+ *
+ * 只看第一块是不够的：`: keepalive` 心跳、被 TCP 切开的半个事件、
+ * 只有 role 的开局帧都可能出现在最前面，而真正的 error 紧随其后。
+ * 这里同时保留「已读字节」和客户端能不能用的结论，调用方据此决定
+ * 是继续转发（成功）还是换成员（失败）。
+ */
+class FirstPacketScanner {
+  constructor() {
+    this.chunks = [];
+    this.pending = '';
+    this.error = '';
+    this.ready = false;
+    // 用流式解码器而不是每块 Buffer.toString('utf8')：一个中文字符正好被 TCP
+    // 切在两个 chunk 里时，逐块解码会各自得到 U+FFFD，拼出来的 JSON 就永远是坏的。
+    this.decoder = new TextDecoder('utf-8');
+  }
+
+  get byteLength() {
+    return this.chunks.reduce((n, buf) => n + buf.length, 0);
+  }
+
+  /** 已读字节原样吐给客户端（含心跳，SSE 的 keepalive 语义要保住） */
+  buffer() {
+    return Buffer.concat(this.chunks);
+  }
+
+  /** 喂一块字节；返回是否已经得出结论（成功或抓到 error） */
+  push(value) {
+    if (!value || !value.length) return this.ready;
+    const buf = Buffer.from(value);
+    this.chunks.push(buf);
+    this.pending += this.decoder.decode(buf, { stream: true });
+    this.scan();
+    return this.ready;
+  }
+
+  /** 上游在首包之前就把流关了：把解码器里残留的半截字符吐出来再判断一次 */
+  flush() {
+    if (this.ready) return this.ready;
+    const tail = this.decoder.decode();
+    if (tail) {
+      this.pending += tail;
+      this.scan();
+    }
+    // 最后一帧没有换行结尾（有的站在结束前才发完整事件）
+    if (!this.ready) {
+      const line = this.pending.trim();
+      this.pending = '';
+      if (line && !line.startsWith(':')) {
+        const payload = line.startsWith('data:') ? line.slice(5).trim() : (line.startsWith('{') ? line : '');
+        if (payload && payload !== '[DONE]') {
+          const json = safeJson(payload);
+          if (json) {
+            const error = streamEventError(json);
+            if (error || json.object === 'error' || json.type === 'error') {
+              this.error = error || '上游在 SSE 首包阶段返回了 error';
+              this.ready = true;
+            } else if (isFirstPacketContent(json)) {
+              this.ready = true;
+            }
+          }
+        }
+      }
+    }
+    return this.ready;
+  }
+
+  scan() {
+    if (this.ready) return;
+    let idx;
+    while ((idx = this.pending.indexOf('\n')) >= 0) {
+      const line = this.pending.slice(0, idx).replace(/\r$/, '');
+      this.pending = this.pending.slice(idx + 1);
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith(':')) continue; // 空行 / 注释心跳
+      let payload;
+      if (trimmed.startsWith('data:')) payload = trimmed.slice(5).trim();
+      else if (trimmed.startsWith('{')) payload = trimmed; // 有的站直接吐裸 JSON
+      else continue; // event: / id: / retry: 等字段不影响结论
+      if (!payload || payload === '[DONE]') continue;
+      const json = safeJson(payload);
+      if (!json) continue; // 半截帧：等下一块拼完整再判断
+      const error = streamEventError(json);
+      if (error || json.object === 'error' || json.type === 'error') {
+        this.error = error || '上游在 SSE 首包阶段返回了 error';
+        this.ready = true;
+        return;
+      }
+      if (isFirstPacketContent(json)) {
+        this.ready = true;
+        return;
+      }
+    }
+    // 流里没有换行就直接给了一整包 JSON（少数中转站这么干）
+    const inline = this.pending.trim();
+    if (inline.startsWith('{')) {
+      const json = safeJson(inline);
+      if (json) {
+        const error = streamEventError(json);
+        if (error) {
+          this.error = error;
+          this.ready = true;
+          return;
+        }
+        if (isFirstPacketContent(json)) this.ready = true;
+      }
+    }
+  }
+}
+
+/**
+ * 首包预算占总超时的比例。
+ *
+ * 取 0.8 而不是更小，是因为实测有渠道（gemini 类）要 62s 才吐第一个字，
+ * 而服务默认超时 120s；预算砍到一半会把「慢但能用」记成失败。
+ * 同时留 20% 余量给真正的正文传输，且只发心跳不出字的流不会再挂到客户端超时。
+ */
+const FIRST_PACKET_BUDGET_RATIO = 0.8;
+/** 首包等待和 reader.read() 竞速用的哨兵值（Promise.race 需要可区分的抬头） */
+const TIMEOUT_MARK = Symbol('first-packet-timeout');
 
 const HOUR_MS = 3600_000;
 const DAY_MS = 86400_000;
@@ -200,8 +356,14 @@ function seriesFrom(rows, start, hours = 24) {
     out.push({
       ts,
       total: r ? Number(r.total) || 0 : 0,
+      // rated：可用率分母（口径见 ha-store.hourlyAll），前端只拿它算百分比
+      rated: r ? Number(r.rated ?? r.total) || 0 : 0,
       ok: r ? Number(r.ok) || 0 : 0,
+      // failed 与 interrupted 分开：和服务顶部的「失败 N / 中断 N」同一口径，
+      // 恒等式 ok + failed + interrupted + aborted = total
       failed: r ? Number(r.failed) || 0 : 0,
+      interrupted: r ? Number(r.interrupted) || 0 : 0,
+      aborted: r ? Number(r.aborted) || 0 : 0,
       failover: r ? Number(r.failover) || 0 : 0,
       avgTtft: r && r.avg_ttft != null ? Math.round(Number(r.avg_ttft)) : null,
       avgMs: r && r.avg_ms != null ? Math.round(Number(r.avg_ms)) : null
@@ -210,10 +372,19 @@ function seriesFrom(rows, start, hours = 24) {
   return out;
 }
 
+/**
+ * 可用率：分母用 rated（已扣掉客户端主动取消的请求）。
+ *
+ * interrupted（首包后断流）留在分母里且不算 ok，所以「只收到半截回答」会
+ * 直接拉低可用率 —— 这正是我们希望页面反映的。
+ */
 function availabilityOf(series) {
   let total = 0;
   let ok = 0;
-  for (const b of series || []) { total += b.total; ok += b.ok; }
+  for (const b of series || []) {
+    total += b.rated == null ? (b.total || 0) : b.rated;
+    ok += b.ok || 0;
+  }
   return total ? Math.round((ok / total) * 1000) / 10 : null;
 }
 
@@ -399,6 +570,7 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
         total: Number(row.total) || 0,
         ok: Number(row.ok) || 0,
         failed: Number(row.failed) || 0,
+        interrupted: Number(row.interrupted) || 0,
         avgTtft: row.avg_ttft == null ? null : Math.round(Number(row.avg_ttft)),
         avgMs: row.avg_ms == null ? null : Math.round(Number(row.avg_ms))
       });
@@ -432,12 +604,14 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
     const members = haStore.listMembers(row.id).map((m) => {
       const view = memberView(m);
       const stat = data.members.get(m.id);
+      // 成员成功率分母已排除 skipped / 客户端取消（见 memberStatsAll），所以
+      // ok + failed + interrupted = total，成功率与上面的数字对得上。
       view.stats24h = stat
         ? {
           ...stat,
           successRate: stat.total ? Math.round((stat.ok / stat.total) * 1000) / 10 : null
         }
-        : { total: 0, ok: 0, failed: 0, avgTtft: null, avgMs: null, successRate: null };
+        : { total: 0, ok: 0, failed: 0, interrupted: 0, avgTtft: null, avgMs: null, successRate: null };
       return view;
     });
     const live = members.filter((m) => m.enabled && m.targetEnabled && m.channelEnabled);
@@ -634,15 +808,20 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
     const start = Math.floor(now / HOUR_MS) * HOUR_MS - 23 * HOUR_MS;
     // 全局小时桶要把各服务相加：hourlyAll 是「服务 × 小时」，直接 seriesFrom 会被同小时覆盖
     const series = Array.from({ length: 24 }, (_, i) => ({
-      ts: start + i * HOUR_MS, total: 0, ok: 0, failed: 0, failover: 0, avgTtft: null, avgMs: null
+      ts: start + i * HOUR_MS,
+      total: 0, rated: 0, ok: 0, failed: 0, interrupted: 0, aborted: 0, failover: 0,
+      avgTtft: null, avgMs: null
     }));
     for (const service of services) {
       (service.series || []).forEach((bucket, i) => {
         const target = series[i];
         if (!target) return;
         target.total += bucket.total;
+        target.rated += bucket.rated == null ? bucket.total : bucket.rated;
         target.ok += bucket.ok;
         target.failed += bucket.failed;
+        target.interrupted += bucket.interrupted || 0;
+        target.aborted += bucket.aborted || 0;
         target.failover += bucket.failover;
       });
     }
@@ -997,7 +1176,7 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
       };
     }
 
-    // 流式：只读到「第一块」为止，之前失败都还能换下一个成员
+    // 流式：读到「第一条有效内容事件」为止，之前失败都还能换下一个成员
     const ctype = String(upstream.headers.get('content-type') || '').toLowerCase();
     if (!upstream.ok) {
       let read;
@@ -1052,28 +1231,105 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
     }
 
     const reader = upstream.body.getReader();
-    let first;
-    try { first = await reader.read(); } catch (err) {
-      const e = classifyNetworkError(err, timeoutMs);
-      return { ok: false, errorKind: e.kind, errorMsg: e.msg, totalMs: Date.now() - started };
+    const scanner = new FirstPacketScanner();
+    // 首包预算：只用超时的一部分。上游要是一直只发心跳，客户端会一直干等空页面，
+    // 所以过了预算就当作「没等到首包」换成员，而不是陪它耗到总超时。
+    const firstPacketBudget = Math.max(1000, Math.round(timeoutMs * FIRST_PACKET_BUDGET_RATIO));
+    const deadline = Date.now() + firstPacketBudget;
+    let emptyChunks = 0;
+
+    for (;;) {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        try { await reader.cancel(); } catch { /* 已结束 */ }
+        return {
+          ok: false,
+          httpStatus: upstream.status,
+          errorKind: 'first_packet_timeout',
+          errorMsg: `等待首包内容超时（${firstPacketBudget}ms 内只收到心跳/空帧）`,
+          totalMs: Date.now() - started
+        };
+      }
+      let timer = null;
+      let chunk;
+      try {
+        chunk = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(TIMEOUT_MARK), left);
+            if (typeof timer.unref === 'function') timer.unref();
+          })
+        ]);
+      } catch (err) {
+        clearTimeout(timer);
+        const e = classifyNetworkError(err, timeoutMs);
+        return { ok: false, errorKind: e.kind, errorMsg: e.msg, totalMs: Date.now() - started };
+      } finally {
+        clearTimeout(timer);
+      }
+      if (chunk === TIMEOUT_MARK) {
+        try { await reader.cancel(); } catch { /* 已结束 */ }
+        return {
+          ok: false,
+          httpStatus: upstream.status,
+          errorKind: 'first_packet_timeout',
+          errorMsg: `等待首包内容超时（${firstPacketBudget}ms 内只收到心跳/空帧）`,
+          totalMs: Date.now() - started
+        };
+      }
+      if (!chunk || chunk.done) break;
+      if (!chunk.value || !chunk.value.length) {
+        // 空块不是结束信号，但也不能无限等：连续空块和心跳一样受首包预算约束
+        if ((emptyChunks += 1) > 200) break;
+        continue;
+      }
+      scanner.push(chunk.value);
+      if (scanner.error) {
+        try { await reader.cancel(); } catch { /* 已结束 */ }
+        return {
+          ok: false,
+          httpStatus: upstream.status,
+          errorKind: 'upstream_error',
+          errorMsg: scanner.error,
+          totalMs: Date.now() - started
+        };
+      }
+      if (scanner.ready) break;
     }
-    if (!first || first.done || !first.value || !first.value.length) {
-      return { ok: false, errorKind: 'empty_stream', errorMsg: '上游返回了空流', totalMs: Date.now() - started };
+
+    if (!scanner.ready) {
+      // 流在首包之前就结束了：把最后一帧（可能没带换行）也判一次，
+      // 有的中转站在 res.end() 前才把唯一一个事件吐出来。
+      scanner.flush();
     }
-    const firstBuf = Buffer.from(first.value);
-    if (looksLikeStreamError(firstBuf.toString('utf8'))) {
+    if (!scanner.ready) {
+      // 此时还什么都没写给客户端，这些字节随失败一起丢弃，由调用方换下一个成员 ——
+      // 这正是「首包之前可以自由切换」的前提。
       try { await reader.cancel(); } catch { /* 已结束 */ }
+      if (scanner.error) {
+        return {
+          ok: false,
+          httpStatus: upstream.status,
+          errorKind: 'upstream_error',
+          errorMsg: scanner.error,
+          totalMs: Date.now() - started
+        };
+      }
       return {
         ok: false,
         httpStatus: upstream.status,
-        errorKind: 'upstream_error',
-        errorMsg: '上游在 SSE 首块里返回了 error',
+        errorKind: 'empty_stream',
+        errorMsg: '上游在首包之前就结束了流，没有产生任何有效内容',
         totalMs: Date.now() - started
       };
     }
+
+    const firstBuf = scanner.buffer();
     return {
       ok: true,
       reader,
+      // 首包扫描期间读到的字节（含心跳/空 delta）必须原样转发：有些客户端依赖
+      // keepalive，也有些中转站把真正的正文和心跳写在同一块里。
       first: firstBuf,
       httpStatus: upstream.status,
       contentType: ctype,
@@ -1397,6 +1653,24 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
     };
   }
 
+  /**
+   * 已经出过首包、但没跑完的尝试。
+   *
+   * 单独一个终态而不是塞进 'failed'：调用链上「首包成功、后面断了」和
+   * 「压根没拿到响应」需要区分，前者通常意味着渠道/中转在长连接上不稳定。
+   */
+  function interruptedAttempt(member, seq, out, totalMs, reason) {
+    return {
+      ...okAttempt(member, seq, out, totalMs),
+      status: 'interrupted',
+      reason,
+      errorKind: reason,
+      errorMsg: reason === 'client_aborted'
+        ? '客户端提前断开（服务端已停止转发）'
+        : '上游在首包之后中断了流式传输'
+    };
+  }
+
   function okAttempt(member, seq, out, totalMs) {
     return {
       seq,
@@ -1456,9 +1730,18 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
     const failed = attempts.filter((a) => a.status === 'failed').length;
     const skipped = attempts.filter((a) => a.status === 'skipped').length;
     const totalMs = extra.totalMs ?? (Date.now() - startedAt);
-    const ok = !!winner;
+    // interrupted：已经出过首包之后断流（上游/网络），客户端只拿到半截回答；
+    // aborted：客户端自己断开，不是渠道的问题。
+    // 两者都不能记 'ok' —— 可用率只统计真正跑完的请求，否则页面会显示 100% 可用，
+    // 而用户看到的却是半截回答。注意 'interrupted' 也已经由 markAttemptFailure()
+    // 计入成员失败（见 executeStream），这里只负责请求行的口径。
+    const interrupted = extra.interrupted || null;
+    const ok = !!winner && !interrupted;
+    const status = interrupted === 'client_aborted'
+      ? 'aborted'
+      : (interrupted ? 'interrupted' : (ok ? 'ok' : 'failed'));
     haStore.finishRequest(reqId, {
-      status: ok ? 'ok' : 'failed',
+      status,
       winnerMemberId: winner ? winner.id : null,
       winnerTargetId: winner ? winner.target_id : null,
       winnerLabel: winner ? `${winner.channel_name} / ${winner.model}` : '',
@@ -1467,11 +1750,16 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
       skipped,
       ttftMs: extra.ttftMs ?? null,
       totalMs,
-      httpStatus: ok ? 200 : 503,
-      errorKind: ok ? (extra.errorKind || null) : (error?.errorKind || 'all_failed'),
-      errorMsg: ok ? (extra.errorMsg || '') : (error?.errorMsg || '所有渠道均不可用')
+      // 首包已经写给出去了，HTTP 层确实是 200；状态字段才是「有没有跑完」的真相
+      httpStatus: ok || interrupted ? 200 : 503,
+      errorKind: ok
+        ? (extra.errorKind || null)
+        : (interrupted || error?.errorKind || 'all_failed'),
+      errorMsg: ok
+        ? (extra.errorMsg || '')
+        : (interrupted ? (extra.errorMsg || '流式传输中断') : (error?.errorMsg || '所有渠道均不可用'))
     });
-    return { ok, totalMs, failed, skipped };
+    return { ok, totalMs, failed, skipped, status };
   }
 
   function publishRequest(reqId) {
@@ -1662,6 +1950,15 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
       if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
       let interrupted = null;
+      /**
+       * 上游断流和客户端断流必须分开：用同一句 catch 猜原因，
+       * 结果客户端按一下停止就被记成「上游故障」，健康渠道被白白熔断。
+       * 这里根据 res 的实际状态判定：客户端断开 → client_aborted，
+       * 否则才是上游/网络把流截断。
+       */
+      const classifyBreak = () => (clientGone || res.destroyed || res.writableEnded || clientAbort.signal.aborted)
+        ? 'client_aborted'
+        : 'stream_interrupted';
       try {
         if (out.fallbackJson) {
           const chunk = streamFallbackChunk(service, out.fallbackJson);
@@ -1671,23 +1968,43 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
           await writeChunk(res, out.first);
           bytes += out.first.length;
           for (;;) {
-            const { done, value } = await out.reader.read();
-            if (done) break;
-            if (!value || !value.length) continue;
-            const buf = Buffer.from(value);
+            let chunk;
+            try {
+              chunk = await out.reader.read();
+            } catch (err) {
+              interrupted = classifyBreak();
+              break;
+            }
+            if (chunk && chunk.done) break;
+            if (!chunk || !chunk.value || !chunk.value.length) continue;
+            const buf = Buffer.from(chunk.value);
             bytes += buf.length;
             await writeChunk(res, buf);
           }
         }
       } catch (err) {
-        interrupted = err && err.message === '客户端已断开' ? 'client_aborted' : 'stream_interrupted';
+        interrupted = classifyBreak();
       }
 
-      const attempt = okAttempt(member, seq, { ...out, bytes }, Date.now() - attemptStarted);
-      if (interrupted) attempt.reason = interrupted;
+      // 「收到首包」和「跑完整条流」是两件事：以前这里不看 interrupted 就记 ok，
+      // 结果是半截回答被算成 100% 可用，成员熔断也被悄悄解除。
+      const attempt = interrupted
+        ? interruptedAttempt(member, seq, { ...out, bytes }, Date.now() - attemptStarted, interrupted)
+        : okAttempt(member, seq, { ...out, bytes }, Date.now() - attemptStarted);
       attempts.push(attempt);
       recordAttempt(reqId, attempt);
-      markAttemptSuccess(service, member, out);
+      if (interrupted === 'client_aborted') {
+        // 客户端自己走的：成员状态一律不动。
+        // 记成失败会让用户每按一次停止就误伤一个健康渠道；记成成功又会伪造一次
+        // 「渠道健康」的证据（还会清零真实的连续失败），所以宁可什么都不写。
+      } else if (interrupted) {
+        markAttemptFailure(service, member, {
+          errorKind: 'stream_interrupted',
+          errorMsg: out.errorMsg || `已向客户端输出 ${bytes} 字节后流式传输中断`
+        });
+      } else {
+        markAttemptSuccess(service, member, out);
+      }
       if (res.writableEnded || res.destroyed) {
         try { res.end(); } catch { /* 已断开 */ }
       } else {
@@ -1696,11 +2013,13 @@ export function createHaRouter({ store, haStore, scheduler, broadcast = () => {}
       const finished = finishRequestRow(reqId, service, attempts, winner, startedAt, null, {
         ttftMs: out.ttftMs,
         totalMs: Date.now() - startedAt,
-        errorKind: interrupted,
-        errorMsg: interrupted === 'client_aborted' ? '客户端提前断开' : (interrupted ? '流式传输中断' : '')
+        interrupted,
+        errorMsg: interrupted === 'client_aborted'
+          ? `客户端提前断开（已输出 ${bytes} 字节）`
+          : (interrupted ? `流式传输中断（已输出 ${bytes} 字节）` : '')
       });
       publishRequest(reqId);
-      return { ok: true, requestId: reqId, attempts, winner, totalMs: finished.totalMs, interrupted };
+      return { ok: !interrupted, requestId: reqId, attempts, winner, totalMs: finished.totalMs, interrupted };
     }
 
     // 所有成员都失败 / 跳过
