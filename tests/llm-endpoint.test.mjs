@@ -14,7 +14,8 @@ import {
   detectThinkingProvider,
   buildThinkingParams,
   isClaudeRelayRequest,
-  applyClaudeRelaySystem
+  applyClaudeRelaySystem,
+  claudeRelaySystemPrompt
 } from '../llm-endpoint.js';
 
 const ALIYUN = 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions';
@@ -143,4 +144,16 @@ test('Claude 中转兼容：Anthropic 原生 /messages 用顶层 system', () => 
   assert.equal(applyClaudeRelaySystem(body, 'https://relay.example/v1/messages', 'claude-opus-5.5'), true);
   assert.ok(body.system);
   assert.equal(body.messages.length, 1);
+});
+
+test('Claude 中转兼容：重试换文案并带随机后缀，避开中转固定分池', () => {
+  const first = claudeRelaySystemPrompt(0);
+  assert.ok(first.trim().length > 0);
+  const retry1 = claudeRelaySystemPrompt(1);
+  const retry2 = claudeRelaySystemPrompt(1);
+  assert.ok(retry1.includes('[compat '), retry1);
+  assert.notEqual(retry1, retry2, '随机后缀不应相同');
+  const body = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hi' }] };
+  assert.equal(applyClaudeRelaySystem(body, 'https://relay.example/v1/chat/completions', 'claude-opus-5-5', 1), true);
+  assert.match(body.messages[0].content, /\[compat /);
 });

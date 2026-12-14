@@ -38,7 +38,7 @@ import {
   buildThinkingParams,
   isClaudeRelayRequest,
   applyClaudeRelaySystem,
-  CLAUDE_RELAY_SYSTEM
+  claudeRelaySystemPrompt
 } from './llm-endpoint.js';
 import {
   runVerification,
@@ -744,16 +744,20 @@ async function runSingleSpeedTest(params) {
     error: null
   };
 
-  // Claude 中转的空回复兜底：原样请求拿到 200 却没有正文/思考时，补一条非空 system 重试一次。
+  // Claude 中转的空回复兜底：原样请求拿到 200 却没有正文/思考时，补 system 重试。
+  // 该中转按 system+问题分池，换文案才换池，所以最多重试 3 次、每次换文案。
   // 只对 Claude + 非官方主机生效；其他渠道保持原来的一次请求口径，避免多花钱。
-  const maxAttempts = isClaudeRelayRequest(endpoint, model) ? 2 : 1;
+  const maxAttempts = isClaudeRelayRequest(endpoint, model) ? 4 : 1;
+  const baseBody = structuredClone(body);
+  let requestBody = body;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (attempt > 0) {
-      if (!applyClaudeRelaySystem(body, endpoint, model)) break;
-      metrics.prefixTokens = estimateMessagesTokens(body.messages);
-      metrics.appliedSystem = CLAUDE_RELAY_SYSTEM;
-      metrics.emptyRelayRetry = true;
+      requestBody = structuredClone(baseBody);
+      if (!applyClaudeRelaySystem(requestBody, endpoint, model, attempt)) break;
+      metrics.prefixTokens = estimateMessagesTokens(requestBody.messages);
+      metrics.appliedSystem = claudeRelaySystemPrompt(attempt);
+      metrics.emptyRelayRetry = attempt;
     }
 
     const startTime = performance.now();
@@ -768,7 +772,7 @@ async function runSingleSpeedTest(params) {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${apiKey}`
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify(requestBody),
         signal: controller.signal
       });
 
@@ -1499,8 +1503,10 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
   res.flushHeaders();
 
   // Claude 中转空回复兜底：先按原样请求；若流正常结束却没有任何正文/思考，
-  // 再补一条非空 system 重发一次（见 llm-endpoint.js 的 applyClaudeRelaySystem）。
-  const maxAttempts = isClaudeRelayRequest(endpoint, body && body.model) ? 2 : 1;
+  // 再补 system，换文案最多重试 3 次（见 llm-endpoint.js 的 applyClaudeRelaySystem）。
+  const maxAttempts = isClaudeRelayRequest(endpoint, body && body.model) ? 4 : 1;
+  const baseBody = structuredClone(body);
+  let requestBody = body;
   let activeController = null;
 
   // 客户端真正断开时中止当前上游请求（注意：req 的 close 事件在请求体读完时会立即触发，
@@ -1522,7 +1528,7 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${apiKey}`
         },
-        body: JSON.stringify(body),
+        body: JSON.stringify(requestBody),
         signal: controller.signal
       });
 
@@ -1605,10 +1611,11 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
         return res.end();
       }
 
-      // 空回复：还有一次补 system 的机会就整段重试，客户端此时还没收到任何 data 行
+      // 空回复：还有重试机会就换一条 system 文案整段重试，客户端此时还没收到任何 data 行
       const emptyReply = !upstreamError && !gotContent();
-      if (emptyReply && attempt + 1 < maxAttempts && applyClaudeRelaySystem(body, endpoint, body && body.model)) {
-        continue;
+      if (emptyReply && attempt + 1 < maxAttempts) {
+        requestBody = structuredClone(baseBody);
+        if (applyClaudeRelaySystem(requestBody, endpoint, body && body.model, attempt + 1)) continue;
       }
 
       release();
@@ -1616,8 +1623,8 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
       const finalMetrics = metrics.finalize();
       if (extraMetrics && Object.keys(extraMetrics).length) Object.assign(finalMetrics, extraMetrics);
       if (attempt > 0) {
-        finalMetrics.emptyRelayRetry = true;
-        finalMetrics.appliedSystem = CLAUDE_RELAY_SYSTEM;
+        finalMetrics.emptyRelayRetry = attempt;
+        finalMetrics.appliedSystem = claudeRelaySystemPrompt(attempt);
       }
       if (historyMeta && !upstreamError) {
         try {

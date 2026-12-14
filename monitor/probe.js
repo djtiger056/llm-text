@@ -10,7 +10,7 @@ import dns from 'dns/promises';
 import net from 'net';
 import tls from 'tls';
 import { performance } from 'perf_hooks';
-import { normalizeEndpoint, buildThinkingParams, isAlwaysThinkingModel, looksLikeThinkingModel, isClaudeRelayRequest, applyClaudeRelaySystem, CLAUDE_RELAY_SYSTEM } from '../llm-endpoint.js';
+import { normalizeEndpoint, buildThinkingParams, isAlwaysThinkingModel, looksLikeThinkingModel, isClaudeRelayRequest, applyClaudeRelaySystem, claudeRelaySystemPrompt } from '../llm-endpoint.js';
 import { StreamMetrics } from '../speed-metrics.js';
 
 const MAX_BODY = 64 * 1024;
@@ -581,34 +581,40 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
 
   /**
    * Claude 中转空回复兜底：流/非流式都正常结束，却一个正文或思考 token 都没有时，
-   * 补一条非空 system 再发一次非流式请求。只对 Claude + 非官方主机生效；
+   * 补一条非空 system 再发非流式请求。该中转按 system+问题分池，一部分池没有权限，
+   * 所以最多换 3 条文案重试。只对 Claude + 非官方主机生效；
    * 官方 Anthropic 与本来就能出字的中转不受影响（见 llm-endpoint.js）。
    */
   const rescueEmptyWithSystem = async () => {
     if (!isClaudeRelayRequest(endpoint, model)) return null;
-    const rescueBody = { ...body, stream: false };
-    if (!applyClaudeRelaySystem(rescueBody, endpoint, model)) return null;
-    const rescueT0 = performance.now();
-    try {
-      const r = await fetch(endpoint, {
-        method: 'POST',
-        headers: buildHeaders(provider, apiKey),
-        body: JSON.stringify(rescueBody),
-        signal: AbortSignal.timeout(Math.min(30000, Math.max(5000, totalBudgetMs)))
-      });
-      const text = await r.text();
-      const parsed = parseNonStreamBody(text);
-      if (!parsed.ok || (!parsed.content && !parsed.reasoning)) return null;
-      return {
-        ...parsed,
-        status: r.status,
-        at: Math.round(performance.now() - rescueT0),
-        headersMs: Math.round(performance.now() - rescueT0),
-        raw: text.slice(0, RAW_CAP)
-      };
-    } catch {
-      return null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const rescueBody = { ...body, stream: false };
+      if (!applyClaudeRelaySystem(rescueBody, endpoint, model, attempt)) return null;
+      const rescueT0 = performance.now();
+      try {
+        const r = await fetch(endpoint, {
+          method: 'POST',
+          headers: buildHeaders(provider, apiKey),
+          body: JSON.stringify(rescueBody),
+          signal: AbortSignal.timeout(Math.min(30000, Math.max(5000, totalBudgetMs)))
+        });
+        const text = await r.text();
+        const parsed = parseNonStreamBody(text);
+        if (!parsed.ok || (!parsed.content && !parsed.reasoning)) continue;
+        return {
+          ...parsed,
+          status: r.status,
+          at: Math.round(performance.now() - rescueT0),
+          headersMs: Math.round(performance.now() - rescueT0),
+          retryCount: attempt,
+          appliedSystem: claudeRelaySystemPrompt(attempt),
+          raw: text.slice(0, RAW_CAP)
+        };
+      } catch {
+        return null;
+      }
     }
+    return null;
   };
 
   try {
@@ -767,10 +773,10 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
       const final = metrics.finalize();
       const alive = final.contentChars > 0 || final.reasoningChars > 0;
       clearStallTimer();
-      // 正常结束但零内容：Claude 中转补 system 兜底一次
+      // 正常结束但零内容：Claude 中转补 system 兜底（最多 3 条文案）
       if (!alive && !errorMsg && finishReason !== 'length' && finishReason !== 'content_filter') {
         const rescued = await rescueEmptyWithSystem();
-        if (rescued) return hedgeVerdict(rescued, { emptyRetry: true, appliedSystem: CLAUDE_RELAY_SYSTEM });
+        if (rescued) return hedgeVerdict(rescued, { emptyRetry: true, retryCount: rescued.retryCount, appliedSystem: rescued.appliedSystem });
       }
       return {
         level: 'l3',
@@ -862,7 +868,8 @@ export async function probeL3({ baseUrl, provider, apiKey, model, maxTokens = 51
       if (rescued) {
         return hedgeVerdict(rescued, {
           emptyRetry: true,
-          appliedSystem: CLAUDE_RELAY_SYSTEM,
+          retryCount: rescued.retryCount,
+          appliedSystem: rescued.appliedSystem,
           streamChunks: final.chunkCount
         });
       }
