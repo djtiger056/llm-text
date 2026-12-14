@@ -35,7 +35,10 @@ import {
   ALIYUN_COMPATIBLE_PREFIX,
   isAliyunBailianHost,
   normalizeEndpoint,
-  buildThinkingParams
+  buildThinkingParams,
+  isClaudeRelayRequest,
+  applyClaudeRelaySystem,
+  CLAUDE_RELAY_SYSTEM
 } from './llm-endpoint.js';
 import {
   runVerification,
@@ -741,120 +744,140 @@ async function runSingleSpeedTest(params) {
     error: null
   };
 
-  const startTime = performance.now();
+  // Claude 中转的空回复兜底：原样请求拿到 200 却没有正文/思考时，补一条非空 system 重试一次。
+  // 只对 Claude + 非官方主机生效；其他渠道保持原来的一次请求口径，避免多花钱。
+  const maxAttempts = isClaudeRelayRequest(endpoint, model) ? 2 : 1;
 
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 120000); // 120s 超时
-
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      clearTimeout(timeout);
-      metrics.error = upstreamErrorMessage(endpoint, response, errText);
-      return metrics;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0) {
+      if (!applyClaudeRelaySystem(body, endpoint, model)) break;
+      metrics.prefixTokens = estimateMessagesTokens(body.messages);
+      metrics.appliedSystem = CLAUDE_RELAY_SYSTEM;
+      metrics.emptyRelayRetry = true;
     }
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let sawData = false;   // 是否解析到过有效的 OpenAI 流式 JSON
-    let upstreamError = null; // 上游在 200 响应中返回的 error 载荷
-    let rawSample = '';    // 上游原始响应开头片段（用于诊断非标准响应）
-    // 计时基准用请求发出前的 startTime（见 StreamMetrics 注释：不能用默认的"当前时刻"）
-    const collector = new StreamMetrics(startTime);
+    const startTime = performance.now();
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 120000); // 120s 超时
 
-      const text = decoder.decode(value, { stream: true });
-      if (rawSample.length < 800) rawSample += text;
-      buffer += text;
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
 
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        clearTimeout(timeout);
+        metrics.error = upstreamErrorMessage(endpoint, response, errText);
+        return metrics;
+      }
 
-        const data = trimmed.slice(5).trim();
-        if (data === '[DONE]') continue;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawData = false;   // 是否解析到过有效的 OpenAI 流式 JSON
+      let upstreamError = null; // 上游在 200 响应中返回的 error 载荷
+      let rawSample = '';    // 上游原始响应开头片段（用于诊断非标准响应）
+      // 计时基准用请求发出前的 startTime（见 StreamMetrics 注释：不能用默认的"当前时刻"）
+      const collector = new StreamMetrics(startTime);
 
-        try {
-          const json = JSON.parse(data);
-          if (json && json.error) {
-            upstreamError = typeof json.error === 'string'
-              ? json.error
-              : (json.error.message || JSON.stringify(json.error));
-            continue;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const text = decoder.decode(value, { stream: true });
+        if (rawSample.length < 800) rawSample += text;
+        buffer += text;
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith('data:')) continue;
+
+          const data = trimmed.slice(5).trim();
+          if (data === '[DONE]') continue;
+
+          try {
+            const json = JSON.parse(data);
+            if (json && json.error) {
+              upstreamError = typeof json.error === 'string'
+                ? json.error
+                : (json.error.message || JSON.stringify(json.error));
+              continue;
+            }
+            sawData = true;
+            collector.noteLine(collector.lineCount === 0);
+            // 文本累积也交给采集器：它同时认 delta 与「整包 message」两种写法，
+            // 并由上限兜底，避免长回答把内存撑爆
+            collector.ingest(json);
+          } catch {
+            // 忽略解析失败的行
           }
-          sawData = true;
-          collector.noteLine(collector.lineCount === 0);
-          // 文本累积也交给采集器：它同时认 delta 与「整包 message」两种写法，
-          // 并由上限兜底，避免长回答把内存撑爆
-          collector.ingest(json);
-        } catch {
-          // 忽略解析失败的行
         }
       }
-    }
 
-    clearTimeout(timeout);
+      clearTimeout(timeout);
 
-    // 读完了整个流却没解析到任何有效数据：说明上游不是 OpenAI 兼容的流式响应，
-    // 显式报错并附上原始响应片段，避免"无报错也无返回"的静默失败
-    if (!sawData) {
-      metrics.error = upstreamError
-        ? `上游返回错误：${String(upstreamError).slice(0, 500)}`
-        : upstreamNotStreamError(response, rawSample);
-      metrics.totalTime = Math.round(performance.now() - startTime);
-      return metrics;
-    }
-
-    // 汇总采集器结果到响应（口径与 /api/chat 完全一致）
-    Object.assign(metrics, collector.finalize());
-    metrics.firstChunkTime = metrics.firstChunk; // 兼容旧字段名
-    metrics.content = collector.contentText;
-    metrics.reasoningContent = collector.reasoningText;
-    if (upstreamError) {
-      metrics.error = `上游返回错误：${String(upstreamError).slice(0, 500)}`;
-    }
-
-    // 截断内容，避免返回过大
-    if (metrics.content.length > 2000) {
-      metrics.content = metrics.content.slice(0, 2000) + '...[截断]';
-    }
-    if (metrics.reasoningContent.length > 4000) {
-      metrics.reasoningContent = metrics.reasoningContent.slice(0, 4000) + '...[截断]';
-    }
-
-    if (!metrics.error) {
-      try {
-        metrics.historyRecord = await speedHistory.record({
-          model, url, endpoint, channelId, channelName, metrics
-        });
-      } catch (err) {
-        console.error('[speed-history] 记录失败:', err && err.message ? err.message : err);
+      // 读完了整个流却没解析到任何有效数据：说明上游不是 OpenAI 兼容的流式响应，
+      // 显式报错并附上原始响应片段，避免"无报错也无返回"的静默失败
+      if (!sawData) {
+        metrics.error = upstreamError
+          ? `上游返回错误：${String(upstreamError).slice(0, 500)}`
+          : upstreamNotStreamError(response, rawSample);
+        metrics.totalTime = Math.round(performance.now() - startTime);
+        return metrics;
       }
+
+      // 汇总采集器结果到响应（口径与 /api/chat 完全一致）
+      Object.assign(metrics, collector.finalize());
+      metrics.firstChunkTime = metrics.firstChunk; // 兼容旧字段名
+      metrics.content = collector.contentText;
+      metrics.reasoningContent = collector.reasoningText;
+      if (upstreamError) {
+        metrics.error = `上游返回错误：${String(upstreamError).slice(0, 500)}`;
+      }
+
+      // 空回复（有 200 有流、但正文和思考都是空）：Claude 中转补 system 再试一次
+      const emptyReply = !upstreamError
+        && !String(metrics.content || '').trim()
+        && !String(metrics.reasoningContent || '').trim();
+      if (emptyReply && attempt + 1 < maxAttempts) continue;
+      break;
+
+    } catch (err) {
+      metrics.error = friendlyError(err, 120);
+      metrics.totalTime = Math.round(performance.now() - startTime);
+      break;
     }
-
-    return metrics;
-
-  } catch (err) {
-    metrics.error = friendlyError(err, 120);
-    metrics.totalTime = Math.round(performance.now() - startTime);
-    return metrics;
   }
+
+  // 截断内容，避免返回过大
+  if (metrics.content.length > 2000) {
+    metrics.content = metrics.content.slice(0, 2000) + '...[截断]';
+  }
+  if (metrics.reasoningContent.length > 4000) {
+    metrics.reasoningContent = metrics.reasoningContent.slice(0, 4000) + '...[截断]';
+  }
+
+  if (!metrics.error) {
+    try {
+      metrics.historyRecord = await speedHistory.record({
+        model, url, endpoint, channelId, channelName, metrics
+      });
+    } catch (err) {
+      console.error('[speed-history] 记录失败:', err && err.message ? err.message : err);
+    }
+  }
+
+  return metrics;
 }
 
 /**
@@ -1468,8 +1491,6 @@ app.post('/api/verify/run', async (req, res) => {
  */
 async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 180, extraMetrics, historyMeta }) {
   // 计时基准必须在发起上游请求之前取（原因见 StreamMetrics 构造函数注释）
-  const t0 = performance.now();
-
   // 设置 SSE 响应头
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
@@ -1477,61 +1498,82 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
 
-  try {
+  // Claude 中转空回复兜底：先按原样请求；若流正常结束却没有任何正文/思考，
+  // 再补一条非空 system 重发一次（见 llm-endpoint.js 的 applyClaudeRelaySystem）。
+  const maxAttempts = isClaudeRelayRequest(endpoint, body && body.model) ? 2 : 1;
+  let activeController = null;
+
+  // 客户端真正断开时中止当前上游请求（注意：req 的 close 事件在请求体读完时会立即触发，
+  // 不能用于判断客户端断开；必须用 res 的 close + writableEnded 判断）
+  res.on('close', () => {
+    if (!res.writableEnded && activeController) activeController.abort();
+  });
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const attemptStart = performance.now();
     const controller = new AbortController();
+    activeController = controller;
     const timeout = setTimeout(() => controller.abort(), timeoutSec * 1000);
 
-    // 客户端真正断开时中止上游请求（注意：req 的 close 事件在请求体读完时会立即触发，
-    // 不能用于判断客户端断开；必须用 res 的 close + writableEnded 判断）
-    res.on('close', () => {
-      if (!res.writableEnded) controller.abort();
-    });
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        clearTimeout(timeout);
+        res.write(`data: ${JSON.stringify({ error: upstreamErrorMessage(endpoint, response, errText) })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        return res.end();
+      }
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      clearTimeout(timeout);
-      res.write(`data: ${JSON.stringify({ error: upstreamErrorMessage(endpoint, response, errText) })}\n\n`);
-      res.write('data: [DONE]\n\n');
-      return res.end();
-    }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let sawData = false;   // 是否解析到过有效的 OpenAI 流式 JSON
+      let upstreamError = null; // 上游在 200 响应中返回的 error 载荷
+      let rawSample = '';    // 上游原始响应开头片段（用于诊断非标准响应）
+      // 计时基准用请求发出前的 attemptStart（见 StreamMetrics 注释：不能用默认的"当前时刻"）
+      const metrics = new StreamMetrics(attemptStart);
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let sawData = false;   // 是否解析到过有效的 OpenAI 流式 JSON
-    let upstreamError = null; // 上游在 200 响应中返回的 error 载荷
-    let rawSample = '';    // 上游原始响应开头片段（用于诊断非标准响应）
-    // 计时基准用请求发出前的 t0（见 StreamMetrics 注释：不能用默认的"当前时刻"）
-    const metrics = new StreamMetrics(t0);
+      // 首个正文/思考 chunk 出现前先不转发：正常渠道只多等一个 chunk，
+      // 空回复渠道才能在不惊动客户端的情况下整段重试。
+      const pending = [];
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        for (const line of pending) res.write(line + '\n\n');
+        pending.length = 0;
+      };
+      const gotContent = () => metrics.contentText.length > 0 || metrics.reasoningText.length > 0;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
 
-      const text = decoder.decode(value, { stream: true });
-      if (rawSample.length < 800) rawSample += text;
-      buffer += text;
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
+        const text = decoder.decode(value, { stream: true });
+        if (rawSample.length < 800) rawSample += text;
+        buffer += text;
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
 
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        // 直接透传 SSE data 行
-        res.write(trimmed + '\n\n');
-        if (trimmed.slice(5).trim() === '[DONE]') continue;
-        try {
-          const payload = JSON.parse(trimmed.slice(5).trim());
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed || !trimmed.startsWith('data:')) continue;
+          // 直接透传 SSE data 行
+          const payloadText = trimmed.slice(5).trim();
+          let payload = null;
+          if (payloadText !== '[DONE]') {
+            try { payload = JSON.parse(payloadText); } catch { /* 非 JSON 的 data 行也传下去 */ }
+          }
           if (payload && typeof payload === 'object' && payload.error) {
             upstreamError = typeof payload.error === 'string'
               ? payload.error
@@ -1540,23 +1582,43 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
             sawData = true;
             metrics.noteLine(metrics.lineCount === 0);
             metrics.ingest(payload);
+          } else if (payloadText !== '[DONE]') {
+            // 非 JSON 的 data 行也视为有效流数据（透传给前端处理）
+            sawData = true;
           }
-        } catch {
-          // 非 JSON 的 data 行也视为有效流数据（透传给前端处理）
-          sawData = true;
+
+          if (released) {
+            res.write(trimmed + '\n\n');
+          } else {
+            pending.push(trimmed);
+            if (gotContent()) release();
+          }
         }
       }
-    }
 
-    clearTimeout(timeout);
+      clearTimeout(timeout);
 
-    // 读完了整个流却没解析到任何有效数据：显式报错并附上原始响应片段
-    if (!sawData) {
-      res.write(`data: ${JSON.stringify({ error: upstreamNotStreamError(response, rawSample) })}\n\n`);
-    } else {
+      // 读完了整个流却没解析到任何有效数据：显式报错并附上原始响应片段
+      if (!sawData) {
+        res.write(`data: ${JSON.stringify({ error: upstreamNotStreamError(response, rawSample) })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        return res.end();
+      }
+
+      // 空回复：还有一次补 system 的机会就整段重试，客户端此时还没收到任何 data 行
+      const emptyReply = !upstreamError && !gotContent();
+      if (emptyReply && attempt + 1 < maxAttempts && applyClaudeRelaySystem(body, endpoint, body && body.model)) {
+        continue;
+      }
+
+      release();
       // 透传结束后回传本轮速度指标（前端据此渲染性能面板）
       const finalMetrics = metrics.finalize();
       if (extraMetrics && Object.keys(extraMetrics).length) Object.assign(finalMetrics, extraMetrics);
+      if (attempt > 0) {
+        finalMetrics.emptyRelayRetry = true;
+        finalMetrics.appliedSystem = CLAUDE_RELAY_SYSTEM;
+      }
       if (historyMeta && !upstreamError) {
         try {
           finalMetrics.historyRecord = await speedHistory.record({ ...historyMeta, metrics: finalMetrics });
@@ -1565,19 +1627,22 @@ async function proxyChatStream(req, res, { endpoint, apiKey, body, timeoutSec = 
         }
       }
       res.write(`data: ${JSON.stringify({ __metrics__: finalMetrics })}\n\n`);
-    }
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
 
-    res.write('data: [DONE]\n\n');
-    res.end();
-
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      res.write(`data: ${JSON.stringify({ error: '请求超时或已取消' })}\n\n`);
-    } else {
-      res.write(`data: ${JSON.stringify({ error: friendlyError(err, timeoutSec) })}\n\n`);
+    } catch (err) {
+      clearTimeout(timeout);
+      if (res.writableEnded) return;
+      if (err.name === 'AbortError') {
+        res.write(`data: ${JSON.stringify({ error: '请求超时或已取消' })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({ error: friendlyError(err, timeoutSec) })}\n\n`);
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
     }
-    res.write('data: [DONE]\n\n');
-    res.end();
   }
 }
 

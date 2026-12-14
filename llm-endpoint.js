@@ -227,3 +227,59 @@ export function buildThinkingParams(input, url, model) {
       return {};
   }
 }
+
+/* ==========================================================================
+ * 中转站 Claude「空回复」兼容
+ *
+ * 2026-12 实测：api.huanling.icu 的 claude-5.x 在 messages 里**没有非空 system**
+ * 时返回 HTTP 200 + 空正文（原生 /v1/messages 里是 stop_reason=refusal，
+ * "Your access to this model is restricted"）；随便带一条非空 system 就恢复正常。
+ *
+ * 但不能对所有 Claude 中转都预先加 system：a6 / pixel / gguu 这些中转原本不带
+ * system 也能正常回答，加上 system 反而会切到它们内置的 Claude Code harness 人格
+ * （模型自称「通用助手 / Kiro / Quick」）。而且 gguu 拒绝纯空白 system，
+ * pixel 对空 system 也会 400。所以只在「原样请求拿到空回复」后兜底重试一次。
+ * ========================================================================== */
+
+export const CLAUDE_RELAY_SYSTEM = 'You are a helpful assistant.';
+
+/** Claude 模型 + 非官方 Anthropic 主机：中转站才有这类兼容问题 */
+export function isClaudeRelayRequest(url, model) {
+  if (!/claude/i.test(String(model || ''))) return false;
+  let host = '';
+  try { host = new URL(String(url || '')).hostname.toLowerCase(); } catch { return false; }
+  return !(host === 'anthropic.com' || host.endsWith('.anthropic.com'));
+}
+
+/** system 消息 / 字段里是否有实际内容（纯空白不算） */
+function hasTextContent(value) {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.some((b) => b && hasTextContent(b.text));
+  if (value && typeof value === 'object') return hasTextContent(value.text);
+  return false;
+}
+
+/**
+ * 给请求体补一条非空 system（只补，不覆盖已有的）。
+ * @returns {boolean} 是否真的补了
+ */
+export function applyClaudeRelaySystem(body, url, model) {
+  if (!body || typeof body !== 'object') return false;
+  if (!isClaudeRelayRequest(url, model)) return false;
+
+  // Anthropic 原生 /messages：system 是顶层字段，不能放进 messages
+  let pathname = '';
+  try { pathname = new URL(String(url || '')).pathname; } catch { /* 交给 fetch 报错 */ }
+  if (/\/messages$/i.test(pathname)) {
+    if (hasTextContent(body.system)) return false;
+    body.system = CLAUDE_RELAY_SYSTEM;
+    return true;
+  }
+
+  if (!Array.isArray(body.messages) || !body.messages.length) return false;
+  const hasSystem = body.messages.some((m) => m && /^system$/i.test(String(m.role || '')) && hasTextContent(m.content));
+  if (hasSystem) return false;
+  body.messages = [{ role: 'system', content: CLAUDE_RELAY_SYSTEM }, ...body.messages];
+  return true;
+}
+

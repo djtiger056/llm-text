@@ -12,7 +12,9 @@ import {
   isAlwaysThinkingModel,
   looksLikeThinkingModel,
   detectThinkingProvider,
-  buildThinkingParams
+  buildThinkingParams,
+  isClaudeRelayRequest,
+  applyClaudeRelaySystem
 } from '../llm-endpoint.js';
 
 const ALIYUN = 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions';
@@ -100,4 +102,45 @@ test('思考参数：deepseek 固定模式模型不下发切换字段', () => {
   assert.equal(buildThinkingParams({ enabled: true, effort: 'minimal' }, '', 'deepseek-v4').reasoning_effort, 'low');
   assert.equal(buildThinkingParams({ enabled: true, effort: 'medium' }, '', 'deepseek-v4').reasoning_effort, 'high');
   assert.equal(buildThinkingParams({ enabled: true, effort: 'xhigh' }, '', 'deepseek-v4').reasoning_effort, 'max');
+});
+
+/* ------------------------------------------------------------------
+ * 中转站 Claude 空回复兜底
+ *
+ * 实测：hl-claude（api.huanling.icu / claude-opus-5-5）在 messages 里没有非空
+ * system 时返回 200 + 空正文；补一条 system 就正常。规则必须只补不覆盖，
+ * 且不碰官方 Anthropic 与非 Claude 模型。
+ * ------------------------------------------------------------------ */
+test('Claude 中转兼容：只在缺少非空 system 时补一条', () => {
+  const body = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: '你好' }] };
+  assert.equal(applyClaudeRelaySystem(body, 'https://api.relay.example/v1/chat/completions', 'claude-opus-5-5'), true);
+  assert.equal(body.messages[0].role, 'system');
+  assert.ok(body.messages[0].content.trim());
+  assert.equal(body.messages.length, 2);
+  // 已经有非空 system：不重复补
+  assert.equal(applyClaudeRelaySystem(body, 'https://api.relay.example/v1/chat/completions', 'claude-opus-5-5'), false);
+  assert.equal(body.messages.length, 2);
+});
+
+test('Claude 中转兼容：非 Claude / 官方 Anthropic 不生效', () => {
+  const gpt = { model: 'gpt-6', messages: [{ role: 'user', content: 'hi' }] };
+  assert.equal(applyClaudeRelaySystem(gpt, 'https://api.relay.example/v1/chat/completions', 'gpt-6'), false);
+  assert.equal(gpt.messages.length, 1);
+  const official = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hi' }] };
+  assert.equal(applyClaudeRelaySystem(official, 'https://api.anthropic.com/v1/chat/completions', 'claude-opus-5-5'), false);
+  assert.equal(official.messages.length, 1);
+});
+
+test('Claude 中转兼容：纯空白 system 视为缺失，数组内容算有效', () => {
+  const blank = { model: 'claude-5', messages: [{ role: 'system', content: '  \n' }, { role: 'user', content: 'hi' }] };
+  assert.equal(applyClaudeRelaySystem(blank, 'https://relay.example/v1/chat/completions', 'claude-5'), true);
+  const blocks = { model: 'claude-5', messages: [{ role: 'system', content: [{ type: 'text', text: 'be nice' }] }, { role: 'user', content: 'hi' }] };
+  assert.equal(applyClaudeRelaySystem(blocks, 'https://relay.example/v1/chat/completions', 'claude-5'), false);
+});
+
+test('Claude 中转兼容：Anthropic 原生 /messages 用顶层 system', () => {
+  const body = { model: 'claude-opus-5.5', messages: [{ role: 'user', content: 'hi' }] };
+  assert.equal(applyClaudeRelaySystem(body, 'https://relay.example/v1/messages', 'claude-opus-5.5'), true);
+  assert.ok(body.system);
+  assert.equal(body.messages.length, 1);
 });

@@ -1907,6 +1907,7 @@
       if (m.interChunkMax != null) chips.push(chip('抖动峰值', m.interChunkMax + 'ms'));
       if (m.streamWindow != null && m.deliveryMode) chips.push(chip('内容窗口', m.streamWindow + 'ms'));
       if (m.contentChars) chips.push(chip('内容字符', m.contentChars));
+      if (m.emptyRelayRetry) chips.push('<span class="chip warn">空回复已自动补 system 重试</span>');
       // 速度可信度：整段返回 / 思考内容被吞 / 超出常识上限都会在这里说明
       if (m.tpsReliable === false && m.tpsReason) {
         chips.push(`<span class="chip warn">⚠ ${escapeHtml(m.tpsReason)}</span>`);
