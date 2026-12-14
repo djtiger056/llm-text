@@ -529,13 +529,38 @@ Breeze 用的是 ElevenLabs 风格的 API：`xi-api-key` 认证、`voice_id` 写
 | `voice_settings.speed` | 语速（不改音高） | `1.0`，范围 0.5–2.0 |
 | `voice_settings.volume` | 音量线性倍数（非响度归一化） | `1.0`，范围 0.01–2.0 |
 | `voice_settings.use_speaker_boost` | 相似度增强；写了 instructions 且 guidance_scale > 1 时会被忽略 | 默认随 instructions 自动判定 |
-| `output_format` | 音频编码（Query 参数，页面叫「音频格式」） | 流式 `pcm`（默认）/ `mp3` / `wav` |
+| `output_format` | 音频编码（Query 参数，页面叫「音频格式」） | 流式 `pcm`（默认）/ `mp3` / `wav`；**非流式**端点另支持 `opus` / `aac` / `flac` 与 `codec_samplerate_bitrate` profile |
 
 > 采样率固定 **24kHz 单声道**，没有 `sample_rate` 参数；只有 PCM 能逐片播放，
 > 选 mp3 / wav 时前端会退回整段播放（上游分片不保证帧边界）。
+>
+> ⚠️ **流式端点只认 `pcm` / `mp3` / `wav`**：页面开了「流式返回」却选了 opus 时，服务端会归一成
+> `pcm` 再请求（选 opus 只有关掉流式才真正生效）。页面上的格式下拉在边播开启时会置灰并显示实际下发值。
+
+**鉴权**：`xi-api-key`（文档：`Authorization: Bearer` 等价，同时存在时 `xi-api-key` 优先）。
+百炼的 `sk-` Key 在 Breeze 侧无效，Breeze 的 `brz_` / `sk_` Key 在百炼侧也无效 ——
+页面上的 API Key **按提供方分桶存放**（`llm-tts-keys-v1 = {aliyun, breeze}`），
+切换模型 / 协议时一起切换地址与 Key，切回来能复原。老配置里平铺的 `apiKey` 会按
+「`sk-` 开头 = 百炼」的格式特征归桶（这份老配置往往正是「模型已切 Breeze、Key 还是百炼」的错配状态）。
+
+**参数越界不报 422，服务端先裁剪并提示**：
+- `text` 超过 1000 字符 → 截断（`warn` 事件说明截了多少）
+- `language_code` 不在 51 个受支持的 ISO 639-1 码里 → 忽略（上游对未知码回 `422 VALIDATION_ERROR`）
+- `speed` 夹到 0.5–2.0、`volume` 夹到 0.01–2.0、`guidance_scale` 夹到 1–10、`instructions` 截到 1000 字符
+
+**错误信息指方向**：上游统一信封 `{ok:false, code, detail}`。400/401/402/404/429/422 会在错误里
+附一句原因（401 → 「两家的 Key 不通用」；404 → 「voice_id 不属于本账号」等），
+不会再出现「只报 Invalid API Key、完全指不出拿错了哪家」的情况。
+
+**边播分片**：上游 chunk 大小完全看网关心情（1–4KB 抖动），服务端按 2 字节对齐后
+攒成 ~100ms 一包再下发（24kHz 下 4800 字节/包），比原样转发少一个数量级的 SSE 事件；
+前端 PCM 播放器先攒 280ms 再起播，用缓冲吸收抖动 —— 小抖动不会再变成一句一停顿。
+指标条里的「欠载」次数非 0 说明上游生产慢于播放，这时才需要调大缓冲或换成 mp3 整段播放。
 
 音色是**账号级资源**（`voc_` 开头），页面不内置静态库：填好 Key 后点「⟳ 拉取音色」调
 `GET /v1/voices` 拉取（百炼的复刻音色与 Breeze 音色按家族分桶缓存，互不串台），也可以直接手输 voice_id。
+拉取时会按 `has_more` / `next_page_token` 自动翻页（上限 500 条，超过会标 `truncated`）——
+只取第一页会让「音色拉不全」。
 
 ### 音色
 

@@ -198,14 +198,22 @@ function gzipAsync(buf) {
 /** 读取单个静态文件并生成缓存条目；文件不存在时返回 null */
 async function readStaticFile(name) {
   try {
-    const body = await readFile(join(__dirname, 'public', name));
+    const full = join(__dirname, 'public', name);
+    const [body, fileStat] = await Promise.all([readFile(full), stat(full).catch(() => null)]);
     const ext = name.slice(name.lastIndexOf('.'));
     return {
       body,
       gz: await gzipAsync(body),
       etag: etagOf(body),
       type: MIME[ext] || 'application/octet-stream',
-      mtime: Date.now()
+      // 缓存条目自己的生成时间，用于 TTL
+      mtime: Date.now(),
+      // 源文件的修改时间：它一变就必须回源重读。
+      // 只靠「缓存条目创建时间 + 5 分钟」判断，会把刚改过的文件继续当新鲜的，
+      // 而且 ETag 停留在旧内容上 —— 浏览器带着旧 ETag 来协商，直接回 304，
+      // 表现为「改了代码/页面但浏览器一直是旧版本」。
+      fileMtimeMs: fileStat ? fileStat.mtimeMs : 0,
+      size: fileStat ? fileStat.size : body.length
     };
   } catch {
     return null;
@@ -226,7 +234,16 @@ app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verif
   let cached = staticCache.get(name);
 
   if (!cached) return next();
-  if (Date.now() - cached.mtime > STATIC_CACHE_TTL) {
+  // 回源的两种情况：
+  //   1. 缓存条目超过了 TTL
+  //   2. **源文件的 mtime 变了** —— 这一条才是关键：只按 TTL 判断时，5 分钟内改的
+  //      文件仍被当成新鲜的，ETag 也停在旧内容上，浏览器带旧 ETag 协商直接拿到 304，
+  //      表现为「改了页面但浏览器一直是旧版本」。
+  const fileStat = await stat(join(__dirname, 'public', name)).catch(() => null);
+  const fileChanged = fileStat
+    ? (fileStat.mtimeMs !== cached.fileMtimeMs || fileStat.size !== cached.size)
+    : false;
+  if (Date.now() - cached.mtime > STATIC_CACHE_TTL || fileChanged) {
     // 过期后真正回源一次再服务。原实现只 delete + next()，会永久落到 express.static 的 1 小时强缓存，
     // 改完页面要重启才生效 —— 联调时最容易踩的坑。
     const fresh = await readStaticFile(name);
@@ -1744,9 +1761,70 @@ const TTS_MIME = {
 
 /** 流式端点只接受这三种裸编码名（不带 _24000 之类的 profile 后缀） */
 const BREEZE_STREAM_FORMATS = new Set(['pcm', 'mp3', 'wav']);
+/**
+ * 非流式端点（POST /v1/text-to-speech/{voice_id}）还额外认 opus / aac / flac
+ * 以及 `codec_samplerate_bitrate` 形式的 profile。
+ * 文档：https://docs.breezeblue.ai/concepts/output-format
+ */
+const BREEZE_SYNC_FORMATS = new Set(['pcm', 'mp3', 'wav', 'flac', 'aac', 'opus']);
 /** Breeze 原生就是 24kHz 单声道，没有采样率参数可调 */
 const BREEZE_SAMPLE_RATE = 24000;
 const BREEZE_DEFAULT_BASE = 'https://api.breeze.blue';
+/** 单次 HTTP 合成的文本上限：1000 字符（账号提额最多 2000） */
+const BREEZE_TEXT_MAX = 1000;
+/** instructions 上限 1000 字符；guidance_scale 1–10；speed 0.5–2；volume 0.01–2 */
+const BREEZE_INSTR_MAX = 1000;
+/** language_code 必须是 51 个受支持的 ISO 639-1 码之一，否则上游 422 VALIDATION_ERROR */
+const BREEZE_LANG_CODES = new Set([
+  'af', 'ar', 'bg', 'bn', 'bs', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'et', 'eu',
+  'fa', 'fi', 'fr', 'gl', 'he', 'hi', 'hu', 'id', 'is', 'it', 'ja', 'kn', 'ko', 'lt',
+  'mr', 'ms', 'ne', 'nl', 'no', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'sq', 'sv', 'sw',
+  'ta', 'te', 'th', 'tl', 'tr', 'uk', 'ur', 'vi', 'zh'
+]);
+
+/**
+ * 把请求里的 format 归一成该端点真实接受的编码名。
+ *   流式端点：只认 pcm / mp3 / wav
+ *   非流式端点：还认 opus / aac / flac
+ * 默认值是 pcm（流式的原生格式，也是唯一能边播的），
+ * 只有明确选了别的编码才会换成对应格式。
+ */
+function pickBreezeFormat(rawFormat, stream) {
+  const raw = String(rawFormat || '').trim().toLowerCase();
+  if (stream) return BREEZE_STREAM_FORMATS.has(raw) ? raw : 'pcm';
+  return BREEZE_SYNC_FORMATS.has(raw) ? raw : 'pcm';
+}
+
+/**
+ * Breeze 的认证头。官方两种写法等价（xi-api-key 优先），
+ * 这里固定发 `xi-api-key`，与文档示例一致。
+ */
+function breezeHeaders(apiKey, extra) {
+  return { 'xi-api-key': String(apiKey || '').trim(), ...(extra || {}) };
+}
+
+/**
+ * 把 Breeze 的错误报文变成能指方向的提示。
+ * 上游统一信封：{ ok:false, code, detail, error, meta }；
+ * 鉴权失败是 401 AUTH_REQUIRED，Key 无效/被停用也是 401 —— 只说「Invalid API Key」
+ * 指不出「用错了哪家的 Key」，这里补上判断依据。
+ */
+function describeBreezeError(status, bodyText) {
+  let json = null;
+  try { json = JSON.parse(bodyText); } catch { /* 非 JSON 报文，直接原样展示 */ }
+  const code = json && String(json.code || '');
+  const detail = json && String(json.detail || json.error || json.message || '');
+  const raw = (code || detail) ? `${code || 'Error'}: ${detail || '上游返回了错误'}` : String(bodyText || '').slice(0, 500);
+  const hint = (() => {
+    if (status === 401) return '（Breeze 与百炼的 Key 不通用：请填 breezeblue.ai → Developer → API keys 生成的 Key，不要填 sk- 开头的百炼 Key）';
+    if (status === 402) return '（账号额度 / Key 信用预算不足，到 Console 查看余额）';
+    if (status === 404) return '（voice_id 不存在或不属于本账号：点「⟳ 拉取音色」重新取一遍）';
+    if (status === 429) return '（并发或限速：稍等再试，或降低并发）';
+    if (status === 422) return '（参数校验失败：常见原因是 language_code 与模型不匹配，或 instructions/speed 越界）';
+    return '';
+  })();
+  return `HTTP ${status}: ${raw}${hint}`;
+}
 
 /**
  * 把用户填的地址补成 Breeze 合成端点。
@@ -1759,16 +1837,14 @@ const BREEZE_DEFAULT_BASE = 'https://api.breeze.blue';
  * @param {string} rawUrl 用户填的地址
  * @param {string} voiceId 音色 ID（voc_ 开头）
  * @param {boolean} stream true 走 /stream
- * @param {string} outputFormat pcm | mp3 | wav
+ * @param {string} outputFormat 流式：pcm | mp3 | wav；非流式还认 opus | aac | flac
  */
 function normalizeBreezeEndpoint(rawUrl, voiceId, stream, outputFormat) {
   let raw = String(rawUrl || '').trim().replace(/\/+$/, '') || BREEZE_DEFAULT_BASE;
   // 旧配置里可能还留着百炼域名（改了模型没改地址）：直接拼会得到
   // dashscope 上的假端点，回 401/404，报错完全指不到真正的原因
   if (/dashscope(-intl)?\.aliyuncs\.com|\.maas\.aliyuncs\.com/i.test(raw)) raw = BREEZE_DEFAULT_BASE;
-  const fmt = BREEZE_STREAM_FORMATS.has(String(outputFormat || '').toLowerCase())
-    ? String(outputFormat).toLowerCase()
-    : 'pcm';
+  const fmt = pickBreezeFormat(outputFormat, stream);
   const vid = encodeURIComponent(String(voiceId || '').trim());
   const tail = (stream ? '/stream' : '') + `?output_format=${fmt}`;
 
@@ -1781,10 +1857,18 @@ function normalizeBreezeEndpoint(rawUrl, voiceId, stream, outputFormat) {
   return `${base}/v1/text-to-speech/${vid}${tail}`;
 }
 
-/** 音色列表端点：GET {base}/v1/voices */
+/**
+ * 音色列表端点：GET {base}/v1/voices
+ *
+ * 兼容用户把完整合成端点粘进来的情况：
+ *   .../v1/text-to-speech/voc_xxx/stream?output_format=pcm  →  .../v1/voices
+ *   .../v1/voices?page=1                                   →  .../v1/voices（去掉 query 再拼）
+ * 中转站如果只给了一个前缀（https://proxy.example.com/breeze），前缀原样保留。
+ */
 function normalizeBreezeVoicesEndpoint(rawUrl) {
   let raw = String(rawUrl || '').trim().replace(/\/+$/, '') || BREEZE_DEFAULT_BASE;
   if (/dashscope(-intl)?\.aliyuncs\.com|\.maas\.aliyuncs\.com/i.test(raw)) raw = BREEZE_DEFAULT_BASE;
+  raw = raw.split(/[?#]/)[0].replace(/\/+$/, '');         // 用户粘的完整端点常带 query
   if (/\/v1\/voices$/i.test(raw)) return raw;
   const full = raw.match(/^(.*?)\/text-to-speech\/[^/?#]+/i);
   if (full) return `${full[1]}/voices`;
@@ -1800,49 +1884,121 @@ function normalizeBreezeVoicesEndpoint(rawUrl) {
  * 单位约定（工作台与流水线都按这套传）：
  *   input.rate   → voice_settings.speed，0.5–2.0（与百炼语速同值域，可直接透传）
  *   input.volume → voice_settings.volume，0.01–2.0（1.0 = 原音量）
+ *
+ * 越界值必须裁掉：上游对 language_code / instructions / speed / volume /
+ * guidance_scale 都是硬校验（422 VALIDATION_ERROR），原样透传只会让人
+ * 在页面上瞎猜哪里填错了。被裁掉的项通过返回的 `notes` 告知调用方。
+ *
+ * @returns {{ body: object, notes: string[] }}
  */
-function buildBreezeBody({ model, input }) {
-  const body = { text: String(input.text || '') };
+function buildBreezeRequest({ model, input }) {
+  const notes = [];
+  let text = String(input.text || '');
+  // 上限按 Unicode 码点算（英文 1000 字符 / 中文 1000 字），超出部分截断并提示
+  const cps = [...text];
+  if (cps.length > BREEZE_TEXT_MAX) {
+    text = cps.slice(0, BREEZE_TEXT_MAX).join('');
+    notes.push(`文本 ${cps.length} 字符超过 Breeze 单次上限 ${BREEZE_TEXT_MAX}，已截断`);
+  }
+
+  const body = { text };
   if (model) body.model_id = String(model);
 
-  const lang = String(input.language_code || '').trim();
-  if (/^[A-Za-z]{2}$/.test(lang)) body.language_code = lang.toLowerCase();
+  const lang = String(input.language_code || '').trim().toLowerCase();
+  if (lang) {
+    if (BREEZE_LANG_CODES.has(lang)) {
+      body.language_code = lang;
+      // breeze-tts-2 只覆盖中/英；别的语种送过去一定 422，这里提前说清楚
+      if (/^breeze-tts-2$/i.test(String(model || '')) && lang !== 'zh' && lang !== 'en') {
+        notes.push(`breeze-tts-2 只支持 zh / en，语种 ${lang} 请改用 breeze-tts-2-multilingual`);
+      }
+    } else {
+      notes.push(`language_code「${lang}」不是 Breeze 支持的 ISO 639-1 码，已忽略（留空 = 由模型自动判断）`);
+    }
+  }
 
-  const instr = String(input.instruction || input.instructions || '').trim();
+  let instr = String(input.instruction || input.instructions || '').trim();
+  if (instr.length > BREEZE_INSTR_MAX) {
+    instr = [...instr].slice(0, BREEZE_INSTR_MAX).join('');
+    notes.push(`instructions 超过 ${BREEZE_INSTR_MAX} 字符，已截断`);
+  }
   if (instr) body.instructions = instr;
 
   const vs = {};
   const gs = Number(input.guidance_scale);
   // 只在真设过时下发：显式 1.0 与省略等价，但写进去会改变
   // 「use_speaker_boost 在 instructions 存在时自动关闭」的判定路径
-  if (isFinite(gs) && gs > 1 && gs <= 10) vs.guidance_scale = Math.round(gs * 100) / 100;
+  if (isFinite(gs) && gs > 1) {
+    vs.guidance_scale = Math.min(10, Math.max(1, Math.round(gs * 100) / 100));
+  } else if (isFinite(gs) && gs > 0 && gs < 1) {
+    notes.push('guidance_scale 最小 1.0，已按 1.0 处理');
+  }
   const speed = Number(input.rate);
-  if (isFinite(speed) && speed >= 0.5 && speed <= 2 && speed !== 1) vs.speed = Math.round(speed * 100) / 100;
+  if (isFinite(speed) && speed !== 1 && speed !== 0) {
+    const clamped = Math.min(2, Math.max(0.5, speed));
+    if (clamped !== speed) notes.push(`speed ${speed} 超出 0.5–2.0，已按 ${clamped} 处理`);
+    if (clamped !== 1) vs.speed = Math.round(clamped * 100) / 100;
+  }
   const vol = Number(input.volume);
-  if (isFinite(vol) && vol >= 0.01 && vol <= 2 && vol !== 1) vs.volume = Math.round(vol * 100) / 100;
+  if (isFinite(vol) && vol !== 1 && vol !== 0) {
+    const clamped = Math.min(2, Math.max(0.01, vol));
+    if (clamped !== vol) notes.push(`volume ${vol} 超出 0.01–2.0，已按 ${clamped} 处理`);
+    if (clamped !== 1) vs.volume = Math.round(clamped * 100) / 100;
+  }
   if (input.use_speaker_boost === true) vs.use_speaker_boost = true;
   if (Object.keys(vs).length) body.voice_settings = vs;
 
-  return body;
+  return { body, notes };
+}
+
+/** 只要 body 的旧签名（流水线等调用方不需要 notes） */
+function buildBreezeBody({ model, input }) {
+  return buildBreezeRequest({ model, input }).body;
 }
 
 /**
- * PCM 边播下发器：16bit 单声道裸流按 2 字节对齐，切成约 100ms 一块。
- * 上游分片不保证落在采样边界上，奇数字节必须留到下一片，
- * 否则每个分片边界都会错位半采样，听感是持续的「咔哒」。
+ * PCM 边播下发器：16bit 单声道裸流按 2 字节对齐，按约 100ms 一刀切。
+ *
+ * 两个必须做对的点：
+ *   1. 上游分片不保证落在采样边界上，奇数字节必须留到下一片，
+ *      否则每个分片边界都会错位半采样，听感是持续的「咔哒」。
+ *   2. 上游的 chunk 大小完全看网络/网关心情（实测 1–4KB 抖动），
+ *      原样转发会变成 SSE 事件轰炸（每条都是一个 base64 JSON + 一次
+ *      res.write），既拖慢服务端也把浏览器主线程打满 —— 播放自然一顿一顿。
+ *      这里攒够 ~100ms 再发一包，分片数从几百降到几十，且每包时长对齐播放器的排期粒度。
  */
 function makePcmPusher({ send, sampleRate, t0 }) {
   let carry = Buffer.alloc(0);
+  let pending = Buffer.alloc(0);
   let seq = 0;
   const sr = clampInt(sampleRate, 8000, 48000, BREEZE_SAMPLE_RATE);
   const sliceBytes = Math.max(320, Math.round(sr * 0.1) * 2);
-  return async (seg) => {
+  const flush = async () => {
+    const body = pending;
+    pending = Buffer.alloc(0);
+    if (!body.length) return;
+    await send({
+      type: 'audio',
+      format: 'pcm',
+      sampleRate: sr,
+      seq: seq++,
+      bytes: body.length,
+      durMs: Math.round((body.length / 2 / sr) * 1000),
+      atMs: Math.round(performance.now() - t0),
+      data: body.toString('base64')
+    });
+  };
+  /** 推入一段字节；攒够一片才真正下发 */
+  const push = async (seg) => {
+    if (!seg || !seg.length) return;
     let b = carry.length ? Buffer.concat([carry, seg]) : seg;
     const even = b.length - (b.length % 2);
     carry = even === b.length ? Buffer.alloc(0) : b.subarray(even);
-    const body = b.subarray(0, even);
-    for (let off = 0; off < body.length; off += sliceBytes) {
-      const slice = body.subarray(off, Math.min(off + sliceBytes, body.length));
+    if (!even) return;
+    pending = pending.length ? Buffer.concat([pending, b.subarray(0, even)]) : b.subarray(0, even);
+    while (pending.length >= sliceBytes) {
+      const slice = pending.subarray(0, sliceBytes);
+      pending = pending.subarray(sliceBytes);
       await send({
         type: 'audio',
         format: 'pcm',
@@ -1855,6 +2011,29 @@ function makePcmPusher({ send, sampleRate, t0 }) {
       });
     }
   };
+  /** 上游结束：把剩下不足一片的尾巴（含 2 字节对齐余量）一次性发完 */
+  push.flush = async () => {
+    if (carry.length) {
+      const even = carry.length - (carry.length % 2);
+      pending = pending.length ? Buffer.concat([pending, carry.subarray(0, even)]) : carry.subarray(0, even);
+      carry = Buffer.alloc(0);
+    }
+    while (pending.length) {
+      const slice = pending.subarray(0, Math.min(sliceBytes, pending.length));
+      pending = pending.subarray(slice.length);
+      await send({
+        type: 'audio',
+        format: 'pcm',
+        sampleRate: sr,
+        seq: seq++,
+        bytes: slice.length,
+        durMs: Math.round((slice.length / 2 / sr) * 1000),
+        atMs: Math.round(performance.now() - t0),
+        data: slice.toString('base64')
+      });
+    }
+  };
+  return push;
 }
 
 /**
@@ -1976,15 +2155,20 @@ app.post('/api/tts', async (req, res) => {
   const isBreeze = family === 'breeze' || /^breeze-/i.test(String(model || ''));
   const streamMode = stream === true;
   const useLive = live === true;
-  const reqFormat = String(input.format || (isBreeze ? 'pcm' : 'mp3')).toLowerCase();
+  // Breeze 的流式端点只认 pcm/mp3/wav，非流式端点才认 opus/aac/flac 与 profile 后缀；
+  // 按端点归一，别再拿页面上的 opus 去请求 /stream（上游直接 400）
+  const reqFormat = isBreeze
+    ? pickBreezeFormat(input.format, streamMode)
+    : String(input.format || 'mp3').toLowerCase();
   // Breeze 原生固定 24kHz 单声道，没有采样率参数；照它真实的采样率切片，
   // 否则前端按 22050 排进播放队列，音高和时长都会偏
   const pcmSampleRate = isBreeze ? BREEZE_SAMPLE_RATE : clampInt(input.sample_rate, 8000, 48000, 22050);
   const endpoint = isBreeze
     ? normalizeBreezeEndpoint(url, input.voice, streamMode, reqFormat)
     : normalizeTtsEndpoint(url, family);
+  const breezeBuilt = isBreeze ? buildBreezeRequest({ model, input }) : null;
   const upstreamBody = isBreeze
-    ? buildBreezeBody({ model, input })
+    ? breezeBuilt.body
     : buildTtsBody({ model, input, paramPlacement });
   // 边收边播：把上游分片立即推给前端。显式 false 可关掉（只测整段耗时）
   const pushAudio = useLive && streamMode && streamAudio !== false;
@@ -2043,6 +2227,8 @@ app.post('/api/tts', async (req, res) => {
   };
 
   send({ type: 'start', endpoint, model, voice: input.voice, streamed: streamMode, liveAudio: pushAudio });
+  // 参数被裁 / 被忽略时提前说清楚，别让人对着一个「没生效的旋钮」反复试
+  if (breezeBuilt) for (const n of breezeBuilt.notes) send({ type: 'warn', message: n });
 
   try {
     const controller = new AbortController();
@@ -2050,16 +2236,33 @@ app.post('/api/tts', async (req, res) => {
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
 
     const headers = isBreeze
-      ? { 'Content-Type': 'application/json', 'xi-api-key': apiKey, Accept: 'audio/*' }
+      ? breezeHeaders(apiKey, { 'Content-Type': 'application/json', Accept: 'audio/*' })
       : { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` };
     if (!isBreeze && streamMode) headers['X-DashScope-SSE'] = 'enable';
 
-    const response = await fetch(endpoint, {
+    let upstreamEndpoint = endpoint;
+    let response = await fetch(upstreamEndpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify(upstreamBody),
       signal: controller.signal
     });
+
+    /* Breeze 的 /stream 在个别中转 / 老部署上不存在（404/405）：
+       与其报一个看不懂的 404，不如自动退回非流式端点重发一次 ——
+       代价只是丢掉「边播」，整段合成回来照样能播。
+       注意：422 不在这里兜底，那是参数/语言不匹配，重发同参数只会再错一次。 */
+    if (isBreeze && streamMode && (response.status === 404 || response.status === 405)) {
+      const fallback = pickBreezeFormat(input.format, false);
+      upstreamEndpoint = normalizeBreezeEndpoint(url, input.voice, false, fallback);
+      send({ type: 'warn', message: '/stream 不可用（HTTP ' + response.status + '），已自动改用非流式端点' });
+      response = await fetch(upstreamEndpoint, {
+        method: 'POST',
+        headers: breezeHeaders(apiKey, { 'Content-Type': 'application/json', Accept: 'audio/*' }),
+        body: JSON.stringify(upstreamBody),
+        signal: controller.signal
+      });
+    }
 
     const contentType = response.headers.get('content-type') || '';
 
@@ -2068,8 +2271,8 @@ app.post('/api/tts', async (req, res) => {
       clearTimeout(timer);
       return finish({
         type: 'error',
-        endpoint,
-        error: `HTTP ${response.status}: ${errText.slice(0, 600)}`,
+        endpoint: upstreamEndpoint,
+        error: isBreeze ? describeBreezeError(response.status, errText) : `HTTP ${response.status}: ${errText.slice(0, 600)}`,
         elapsedMs: Math.round(performance.now() - t0)
       });
     }
@@ -2122,6 +2325,13 @@ app.post('/api/tts', async (req, res) => {
       // 读到的每个 chunk 本身就是可播音频；history-item-id 是这次生成的持久化 ID
       requestId = response.headers.get('history-item-id') || null;
       audioMime = TTS_MIME[reqFormat] || contentType || 'application/octet-stream';
+      // 计量头：x-breeze-billable-units / x-breeze-text-characters 是这次真实计费口径
+      usage = {
+        characters: Number(response.headers.get('x-breeze-text-characters')) || null,
+        cjkCharacters: Number(response.headers.get('x-breeze-cjk-characters')) || null,
+        otherCharacters: Number(response.headers.get('x-breeze-other-characters')) || null,
+        billableUnits: Number(response.headers.get('x-breeze-billable-units')) || null
+      };
 
       // 200 但回 JSON 通常是上游把参数/额度错误包成了正常响应：
       // 直接当音频存会得到一段「能播但全是噪音」的 WAV，不如明确报错
@@ -2130,8 +2340,8 @@ app.post('/api/tts', async (req, res) => {
         clearTimeout(timer);
         return finish({
           type: 'error',
-          endpoint,
-          error: `Breeze 返回 JSON 而非音频：${rawText.slice(0, 500) || '(空响应)'}`,
+          endpoint: upstreamEndpoint,
+          error: `Breeze 返回 JSON 而非音频：${describeBreezeError(response.status, rawText)}`,
           elapsedMs: Math.round(performance.now() - t0)
         });
       }
@@ -2154,6 +2364,8 @@ app.post('/api/tts', async (req, res) => {
         }
         emitProgress();
       }
+      // 尾包：不足一片的余量 + 对齐留下的奇数字节，别丢
+      if (pcmPusher) await pcmPusher.flush();
       if (parts.length) audioBuffer = Buffer.concat(parts);
 
     } else if (sawStream) {
@@ -2220,28 +2432,58 @@ app.post('/api/tts', async (req, res) => {
       if (parts.length) audioBuffer = Buffer.concat(parts);
 
     } else {
-      // ---------- 上游非流式（或流式请求被上游拒绝，退回 JSON 解析）----------
-      const rawText = await response.text().catch(() => '');
+      // ---------- 上游非流式 ----------
+      // Breeze 的非流式端点回的就是原始音频字节，不是 JSON；走错分支会把
+      // 一段能播的 mp3 当成「非 JSON 报文」直接报错。
+      const rawBuf = isBreeze
+        ? Buffer.from(await response.arrayBuffer().catch(() => new ArrayBuffer(0)))
+        : null;
+      const rawText = isBreeze ? '' : await response.text().catch(() => '');
       let json = null;
-      try { json = JSON.parse(rawText); } catch { /* 下面统一处理 */ }
+      if (!isBreeze) { try { json = JSON.parse(rawText); } catch { /* 下面统一处理 */ } }
 
-      if (!json) {
-        clearTimeout(timer);
-        return finish({
-          type: 'error',
-          endpoint,
-          error: `上游返回的不是 JSON（Content-Type: ${contentType}）：${rawText.slice(0, 300) || '(空响应)'}`,
-          elapsedMs: Math.round(performance.now() - t0)
-        });
+      if (isBreeze) {
+        if (!rawBuf || !rawBuf.length) {
+          clearTimeout(timer);
+          return finish({
+            type: 'error',
+            endpoint: upstreamEndpoint,
+            error: 'Breeze 返回了空响应体',
+            elapsedMs: Math.round(performance.now() - t0)
+          });
+        }
+        if (/json/i.test(contentType) || (rawBuf[0] === 0x7b && /"ok"\s*:/.test(rawBuf.toString('utf8', 0, 200)))) {
+          clearTimeout(timer);
+          return finish({
+            type: 'error',
+            endpoint: upstreamEndpoint,
+            error: `Breeze 返回 JSON 而非音频：${describeBreezeError(response.status, rawBuf.toString('utf8').slice(0, 600))}`,
+            elapsedMs: Math.round(performance.now() - t0)
+          });
+        }
+        audioBuffer = rawBuf;
+        byteLen = rawBuf.length;
+        chunkCount = 1;
+        firstAudioMs = Math.round(performance.now() - t0);
+      } else {
+        if (!json) {
+          clearTimeout(timer);
+          return finish({
+            type: 'error',
+            endpoint,
+            error: `上游返回的不是 JSON（Content-Type: ${contentType}）：${rawText.slice(0, 300) || '(空响应)'}`,
+            elapsedMs: Math.round(performance.now() - t0)
+          });
+        }
+
+        requestId = json.request_id || null;
+        usage = json.usage || null;
+        errorMsg = extractTtsError(json);
+        const out = json.output || {};
+        if (out.audio && out.audio.url) remoteUrl = out.audio.url;
+        if (out.audio && out.audio.data) audioBuffer = Buffer.from(out.audio.data, 'base64');
+        if (Array.isArray(out.words)) words = out.words.slice(0, 300);
       }
-
-      requestId = json.request_id || null;
-      usage = json.usage || null;
-      errorMsg = extractTtsError(json);
-      const out = json.output || {};
-      if (out.audio && out.audio.url) remoteUrl = out.audio.url;
-      if (out.audio && out.audio.data) audioBuffer = Buffer.from(out.audio.data, 'base64');
-      if (Array.isArray(out.words)) words = out.words.slice(0, 300);
     }
 
     clearTimeout(timer);
@@ -2249,7 +2491,7 @@ app.post('/api/tts', async (req, res) => {
     if (!audioBuffer && !remoteUrl) {
       return finish({
         type: 'error',
-        endpoint,
+        endpoint: upstreamEndpoint,
         requestId,
         error: errorMsg || '上游没有返回音频数据',
         elapsedMs: Math.round(performance.now() - t0)
@@ -2268,7 +2510,11 @@ app.post('/api/tts', async (req, res) => {
     }
 
     let audioPath = null;
-    let playbackFormat = String(input.format || 'mp3').toLowerCase();
+    // 缓存格式按**实际下发**的编码算：流式请求里的 opus 会被归一成 mp3，
+    // 仍按页面上的 input.format 命名会让 .opus 文件里装着 mp3 字节
+    let playbackFormat = isBreeze
+      ? pickBreezeFormat(reqFormat, /\/stream(?:[?#]|$)/i.test(upstreamEndpoint))
+      : String(input.format || 'mp3').toLowerCase();
     if (audioBuffer && audioBuffer.length) {
       // PCM 裸流浏览器既不能播也不能画波形：补 44 字节 WAV 头后再缓存，
       // 重播 / 下载 / 波形全部可用（metrics.format 仍按用户请求的 pcm 展示）
@@ -2301,14 +2547,15 @@ app.post('/api/tts', async (req, res) => {
         chars: usage && usage.characters != null ? usage.characters : null,
         usage,
         requestId,
-        endpoint,
+        endpoint: upstreamEndpoint,
         format: reqFormat,
         playbackFormat,
         sampleRate: pcmSampleRate,
         // Breeze 的 /stream 本来就是流式，不像百炼要靠 Content-Type 判断
-        streamed: isBreeze ? streamMode : sawStream,
+        streamed: isBreeze ? /\/stream(?:[?#]|$)/i.test(upstreamEndpoint) : sawStream,
         provider: isBreeze ? 'breeze' : family,
-        liveAudio: pushAudio,
+        liveAudio: pushAudio
+          && (!isBreeze || /\/stream(?:[?#]|$)/i.test(upstreamEndpoint)),
         words: words.length ? words : undefined
       }
     });
@@ -2417,39 +2664,73 @@ app.post('/api/tts/voices', async (req, res) => {
   }
 
   /* Breeze：GET /v1/voices，与百炼的「复刻音色」是两套完全不同的模型。
-     返回结构也不一样（voc_xxx + name/gender/language_code），这里统一成
-     前端已认识的 { voiceId, status, ... } 形状，省得再写一条渲染链路。 */
+     返回结构也不一样（voc_xxx + name/gender/language_code/age/tone/accent），
+     这里统一成前端已认识的 { voiceId, status, ... } 形状，省得再写一条渲染链路。
+
+     翻页是「游标 + 页码」双轨：has_more / next_page_token 是本账号音色库里
+     是否还有更多，只取第一页会让「音色拉不全」。默认把前几页一并取回（上限 500），
+     要么够数，要么明确告诉前端 truncated。 */
   if (family === 'breeze') {
     const vEndpoint = normalizeBreezeVoicesEndpoint(url);
-    const qs = new URLSearchParams({
-      page: String(Math.max(1, (Number(pageIndex) || 0) + 1)),
-      page_size: String(clampInt(pageSize, 1, 100, 100))
-    });
-    if (String(prefix || '').trim()) qs.set('search', String(prefix).trim());
+    const size = clampInt(pageSize, 1, 100, 100);
+    const maxVoices = clampInt(req.body.maxVoices, size, 500, 500);
+    const search = String(prefix || '').trim();
 
     const vCtrl = new AbortController();
     const vTimer = setTimeout(() => vCtrl.abort(), 30000);
     try {
-      const r = await fetch(`${vEndpoint}?${qs}`, {
-        headers: { 'xi-api-key': apiKey },
-        signal: vCtrl.signal
-      });
-      clearTimeout(vTimer);
-      const json = await r.json().catch(() => null);
-      if (!r.ok || !json) {
-        const detail = json && (json.detail || json.message)
-          ? String(json.detail || json.message)
-          : (json ? JSON.stringify(json).slice(0, 300) : '');
-        return res.status(502).json({ error: `Breeze 返回 HTTP ${r.status}${detail ? ' · ' + detail : ''}` });
+      const collected = [];
+      const seen = new Set();
+      let page = Math.max(1, (Number(pageIndex) || 0) + 1);
+      let total = 0;
+      let hasMore = false;
+      let nextToken = '';
+      let guard = 0;
+      while (guard++ < 10) {
+        const qs = new URLSearchParams({ page: String(page), page_size: String(size) });
+        if (search) qs.set('search', search);
+        if (nextToken) qs.set('next_page_token', nextToken);
+        const r = await fetch(`${vEndpoint}?${qs}`, {
+          headers: breezeHeaders(apiKey, { Accept: 'application/json' }),
+          signal: vCtrl.signal
+        });
+        const text = await r.text().catch(() => '');
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* 下面统一报错 */ }
+        if (!r.ok || !json) {
+          return res.status(502).json({ error: 'Breeze 拉取音色失败 · ' + describeBreezeError(r.status, text) });
+        }
+        const pageVoices = Array.isArray(json.voices) ? json.voices : [];
+        let added = 0;
+        for (const v of pageVoices) {
+          const id = String((v && v.voice_id) || '');
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          collected.push(v);
+          added++;
+        }
+        hasMore = json.has_more === true;
+        total = Number(json.total) || total;
+        // 有游标就按游标走（官方推荐），否则退回到页码；翻页不能同时推进两者，
+        // 否则同一页会被取两遍、真实音色反而漏掉
+        const token = String(json.next_page_token || '');
+        if (!hasMore || !added || collected.length >= maxVoices) break;
+        if (token) nextToken = token; else page++;
       }
-      const voices = (Array.isArray(json.voices) ? json.voices : [])
+      clearTimeout(vTimer);
+
+      const voices = collected
+        .slice(0, maxVoices)
         .map((v) => ({
           voiceId: String(v.voice_id || ''),
           name: String(v.name || ''),
-          status: 'OK',
+          status: v.available === false ? 'UNAVAILABLE' : 'OK',
           gender: String(v.gender || ''),
+          age: String(v.age || ''),
+          tone: Array.isArray(v.tone) ? v.tone.join('/') : String(v.tone || ''),
           language: String(v.language_code || ''),
           accent: String(v.accent || ''),
+          origin: String(v.origin || ''),
           voiceType: String(v.voice_type || ''),
           description: String(v.description || ''),
           previewUrl: String(v.preview_url || ''),
@@ -2460,12 +2741,16 @@ app.post('/api/tts/voices', async (req, res) => {
         ok: true,
         family: 'breeze',
         endpoint: vEndpoint.replace(/^https?:\/\//, ''),
-        totalCount: Number(json.total) || voices.length,
+        totalCount: total || voices.length,
+        hasMore,
+        truncated: hasMore && collected.length >= maxVoices,
         voices
       });
     } catch (err) {
       clearTimeout(vTimer);
-      const msg = err.name === 'AbortError' ? '请求超时（30s）' : (err && err.message ? err.message : String(err));
+      const msg = err.name === 'AbortError'
+        ? '请求超时（30s）'
+        : friendlyError(err, 30);
       return res.status(502).json({ error: '拉取音色失败：' + msg });
     }
   }
@@ -3130,14 +3415,13 @@ async function synthOpenAi(cfg, text, signal, t0, hooks) {
  * 流水线的句子级并发靠这里「首字节即回调」，所以不能等整句收完再吐。
  */
 async function synthBreeze(cfg, text, signal, t0, hooks) {
-  const format = BREEZE_STREAM_FORMATS.has(String(cfg.format || '').toLowerCase())
-    ? String(cfg.format).toLowerCase()
-    : 'pcm';
+  // 请求格式先归一：/stream 只认 pcm / mp3 / wav，传来 opus 直接 400
+  const format = pickBreezeFormat(cfg.format, true);
   const endpoint = normalizeBreezeEndpoint(cfg.url, cfg.voice, true, format);
 
   // pipeline 的 volume 是 0–100（百炼口径），Breeze 要 0.01–2.0；50 → 1.0
   const volume = cfg.volume == null ? 1 : Math.min(2, Math.max(0.01, Number(cfg.volume) / 50));
-  const body = buildBreezeBody({
+  const { body, notes } = buildBreezeRequest({
     model: cfg.model,
     input: {
       text,
@@ -3148,10 +3432,11 @@ async function synthBreeze(cfg, text, signal, t0, hooks) {
       guidance_scale: cfg.guidanceScale
     }
   });
+  if (notes.length && hooks.onWarn) hooks.onWarn(notes.join('；'));
 
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'xi-api-key': cfg.apiKey, Accept: 'audio/*' },
+    headers: breezeHeaders(cfg.apiKey, { 'Content-Type': 'application/json', Accept: 'audio/*' }),
     body: JSON.stringify(body),
     signal
   });
@@ -3159,11 +3444,11 @@ async function synthBreeze(cfg, text, signal, t0, hooks) {
   const contentType = response.headers.get('content-type') || '';
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    throw new PipelineError(`TTS HTTP ${response.status}: ${errText.slice(0, 500) || '(空响应)'}`, 'TTS_HTTP');
+    throw new PipelineError(`TTS ${describeBreezeError(response.status, errText)}`, 'TTS_HTTP');
   }
   if (/json/i.test(contentType)) {
     const rawText = await response.text().catch(() => '');
-    throw new PipelineError(`TTS 上游返回 JSON 而非音频：${rawText.slice(0, 300)}`, 'TTS_BAD_BODY');
+    throw new PipelineError(`TTS 上游返回 JSON 而非音频：${describeBreezeError(response.status, rawText)}`, 'TTS_BAD_BODY');
   }
 
   let bytes = 0;
@@ -3338,6 +3623,7 @@ class SentencePipeline {
     try {
       const r = await synthTtsStream(this.synthCfg, it.text, {
         signal: this.signal,
+        onWarn: (msg) => this.onEvent({ type: 'warn', atMs: this.now(), seq: it.seq, message: msg }),
         onAudio: async (buf) => {
           it.bytes += buf.length;
           if (it.firstByteAt == null) it.firstByteAt = this.now();
@@ -3652,8 +3938,11 @@ function normalizePipelineRequest(body) {
   }
   let format = String(ttsIn.format || 'pcm').toLowerCase();
   if (!PIPE_FORMATS.has(format)) format = 'pcm';
-  // Breeze 流式只认 pcm / mp3 / wav，opus 会被上游 400
-  if (kind === 'breeze' && !['pcm', 'mp3', 'wav'].includes(format)) format = 'pcm';
+  // Breeze 的 /stream 只认 pcm / mp3 / wav；opus 会被上游 400。
+  // 原来这里把 opus 归一成 pcm（而不是 mp3），PCM 的采样率跟用户选的
+  // 16k/48k 对不上就会变速，这里统一按「非流式端点才支持 opus」处理：
+  // 落成 pcm 时采样率在下面强制 24000，播放器和时间轴都用真实值。
+  if (kind === 'breeze' && !BREEZE_STREAM_FORMATS.has(format)) format = 'mp3';
 
   let sampleRate = clampInt(ttsIn.sampleRate, 8000, 48000, 24000);
   sampleRate = PIPE_SAMPLE_RATES.reduce((best, r) => (Math.abs(r - sampleRate) < Math.abs(best - sampleRate) ? r : best), 24000);
@@ -3727,7 +4016,9 @@ function normalizePipelineRequest(body) {
     paramPlacement: ttsIn.paramPlacement === 'parameters' ? 'parameters' : 'input',
     languageType: String(ttsIn.languageType || ''),
     // Breeze 专用：ISO 639-1 语种与「指令遵循强度」
-    languageCode: /^[A-Za-z]{2}$/.test(String(ttsIn.languageCode || ''))
+    // 只认它自己支持的 51 个码：不在白名单里的直接丢掉，
+    // 否则上游按 422 VALIDATION_ERROR 拒掉整句
+    languageCode: BREEZE_LANG_CODES.has(String(ttsIn.languageCode || '').toLowerCase())
       ? String(ttsIn.languageCode).toLowerCase()
       : '',
     guidanceScale: clampNum(ttsIn.guidanceScale, 1, 10, 1),

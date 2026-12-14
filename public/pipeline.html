@@ -948,6 +948,65 @@
     return 'qwen-audio-tts';
   }
 
+  /* ---------- 协议 / 地址 / Key 三者联动 ----------
+     模型、协议、地址、Key 是一套的：只改模型框（鼠标从 datalist 确认、输入法组合态收尾、
+     从资源池回填旧通道都只派发 change）时，协议会停在百炼、地址还在 dashscope、
+     Key 还是上一家的，请求必然 401 —— 而报文只说 Invalid API Key，指不出真正原因。
+     这里按模型名兜底：协议跟着模型走，地址换成对应默认域名（自建中转原样保留），
+     Key 按提供方分桶，切回来还能复原，不必重新粘贴。 */
+  var TTS_DEFAULT_URL = { aliyun: 'https://dashscope.aliyuncs.com', breeze: 'https://api.breeze.blue' };
+  var ttsKeyBuckets = { aliyun: '', breeze: '' };
+  var ttsKeyOwner = 'aliyun';   // Key 输入框里那把 Key 属于谁
+
+  function ttsProviderOf(text) {
+    return String(text || '') === 'breeze' ? 'breeze' : 'aliyun';
+  }
+
+  function rememberTtsKey() {
+    var v = $('ttsKey').value.trim();
+    if (v) ttsKeyBuckets[ttsKeyOwner] = v;
+  }
+
+  function switchTtsKey(provider) {
+    if (provider === ttsKeyOwner) return;
+    rememberTtsKey();
+    ttsKeyOwner = provider;
+    $('ttsKey').value = ttsKeyBuckets[provider] || '';
+    $('ttsKey').placeholder = provider === 'breeze' ? 'brz_… / sk_…（Breeze 的 Key）' : 'sk-...';
+    if (!ttsKeyBuckets[provider]) {
+      toast('已切到 ' + (provider === 'breeze' ? 'Breeze' : '百炼') + '，请填它的 API Key —— 两家的 Key 不通用', true);
+    }
+  }
+
+  /* 每个协议各记一个地址：换协议就换成那个协议自己的地址。
+     两家域名混用只会拿到 401/404，而「地址没跟着换」是这套 bug 里最难发现的一条：
+     地址看着像用户自己填的，其实是上一家留下的。自建中转也一样按协议分开记，
+     切回来还能接着用，不会把百炼 Key 发到 Breeze 的中转上。 */
+  var ttsUrlMemory = { aliyun: TTS_DEFAULT_URL.aliyun, breeze: TTS_DEFAULT_URL.breeze };
+  var ttsUrlOwner = 'aliyun';
+
+  function switchTtsUrl(provider) {
+    var el = $('ttsUrl');
+    var cur = el.value.trim();
+    if (provider === ttsUrlOwner) return;          // 没换协议：用户正在编辑的地址不要动
+    if (cur) ttsUrlMemory[ttsUrlOwner] = cur;      // 记住原协议的地址（含中转）
+    ttsUrlOwner = provider;
+    el.value = ttsUrlMemory[provider] || TTS_DEFAULT_URL[provider];
+  }
+
+  function onTtsModelChange() {
+    var fam = detectFamily($('ttsModel').value);
+    $('ttsFamily').value = fam;
+    var kindEl = $('ttsKind');
+    var want = fam === 'breeze' ? 'breeze' : (kindEl.value === 'breeze' ? 'aliyun' : kindEl.value);
+    if (want !== kindEl.value) kindEl.value = want;
+    var provider = ttsProviderOf(kindEl.value);
+    switchTtsUrl(provider);
+    switchTtsKey(provider);
+    syncTtsKind();
+    refreshVoices();
+  }
+
   function collectTts() {
     return {
       id: state.activeTts || '',
@@ -988,6 +1047,9 @@
     $('ttsPlacement').value = rec.paramPlacement || 'input';
     state.activeTts = rec.id || '';
     syncTtsKind();
+    // 通道整条记录就带着 Key + kind：回填后它就是当前 owner 的那把
+    ttsKeyOwner = ttsProviderOf($('ttsKind').value);
+    rememberTtsKey();
     refreshVoices();
     renderPool();
     saveLast();
@@ -2053,11 +2115,18 @@
       $(id).addEventListener('change', updateThinkPreview);
     });
 
-    $('ttsModel').addEventListener('input', function () {
-      $('ttsFamily').value = detectFamily($('ttsModel').value);
-      refreshVoices();
+    $('ttsModel').addEventListener('input', onTtsModelChange);
+    $('ttsModel').addEventListener('change', onTtsModelChange);
+    $('ttsKind').addEventListener('change', function () {
+      syncTtsKind();
+      var provider = ttsProviderOf($('ttsKind').value);
+      if ($('ttsKind').value !== 'openai') {
+        switchTtsUrl(provider);
+        switchTtsKey(provider);
+      }
     });
-    $('ttsKind').addEventListener('change', syncTtsKind);
+    $('ttsKey').addEventListener('input', rememberTtsKey);
+    $('ttsKey').addEventListener('change', rememberTtsKey);
 
     $('prompt').addEventListener('input', saveLast);
     document.querySelectorAll('[data-preset]').forEach(function (b) {

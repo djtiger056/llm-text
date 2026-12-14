@@ -631,7 +631,7 @@
               </datalist>
             </div>
             <div class="form-group f-8">
-              <label>API Key</label>
+              <label>API Key <span class="lab-tip" id="keyProvTip"></span></label>
               <div class="input-affix">
                 <input type="password" id="apiKey" placeholder="sk-..." spellcheck="false" autocomplete="off">
                 <button type="button" class="affix-btn" id="keyToggle" title="显示 / 隐藏 Key">👁</button>
@@ -883,11 +883,14 @@
 
             <!-- ---------------- Breeze Blue 专用参数 ---------------- -->
             <div class="form-group f-8" data-fam="breeze">
-              <label>输出格式 format <span class="lab-tip">pcm / mp3 / wav</span></label>
+              <label>输出格式 format <span class="lab-tip">/stream 只认 pcm·mp3·wav</span></label>
               <select id="pFmtBreeze">
                 <option value="pcm">pcm（可边播）</option>
                 <option value="mp3">mp3</option>
                 <option value="wav">wav</option>
+                <option value="opus">opus（仅非流式）</option>
+                <option value="aac">aac（仅非流式）</option>
+                <option value="flac">flac（仅非流式）</option>
               </select>
             </div>
             <div class="form-group f-8" data-fam="breeze">
@@ -1174,9 +1177,17 @@
     const SOUND_TAGS = ['laughing', 'giggles', 'sighing', 'gasp', 'cough', 'clears throat', 'snorts'];
 
     const LS_CONFIG = 'llm-tts-config-v1';
+    /* API Key 按提供方分桶：百炼的 sk- Key 与 Breeze 的 Key 互不通用，
+       混在一起用必然 401，而报文只说 Invalid API Key / AUTH_REQUIRED，
+       完全指不出「拿错了哪家的 Key」。
+       桶的 key 与 public/pages/tts.js 保持一致，两个版本共用同一份配置。 */
+    const LS_KEYS = 'llm-tts-keys-v1';
+    const PROVIDER_LABEL = { aliyun: '百炼', breeze: 'Breeze' };
     const LS_HISTORY = 'llm-tts-history-v1';
     const LS_CLONED = 'llm-tts-cloned-v1';
     const DEFAULT_URL = 'https://dashscope.aliyuncs.com';
+    const BREEZE_URL = 'https://api.breeze.blue';
+    const BREEZE_SAMPLE_RATE = 24000;
     const DEFAULT_TEXT = '[excited]你好呀！我是由通义千问驱动的语音合成模型。[laughing]今天想听点什么？';
 
     /* ==================== 状态 ==================== */
@@ -1264,6 +1275,95 @@
 
     function currentModel() {
       return MODELS.find((m) => m.id === state.modelId) || MODELS[0];
+    }
+
+    /** 当前模型的默认接口地址：Breeze 与百炼是两家，域名不能混用 */
+    function defaultUrlFor(model) {
+      return (model && model.family === 'breeze') ? BREEZE_URL : DEFAULT_URL;
+    }
+
+    /* ==================== API Key 分桶 ==================== */
+    /**
+     * 模型归属哪个提供方。family 是权威来源，模型名前缀只作兜底
+     * （与 server.js 的 isBreeze 判定口径一致）。
+     */
+    function ttsProvider(model) {
+      const m = model || currentModel();
+      if (!m) return 'aliyun';
+      return (m.family === 'breeze' || /^breeze-/i.test(m.id || '')) ? 'breeze' : 'aliyun';
+    }
+
+    function loadKeyBuckets() {
+      try {
+        const o = JSON.parse(localStorage.getItem(LS_KEYS) || 'null');
+        return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+      } catch (e) { return {}; }
+    }
+
+    function saveKeyBuckets(b) {
+      try { localStorage.setItem(LS_KEYS, JSON.stringify(b)); } catch (e) { /* 隐私模式下忽略 */ }
+    }
+
+    /**
+     * 老配置只有一个扁平 apiKey，而它很可能就是「模型已切到 Breeze、Key 还是百炼」
+     * 的错配状态。按格式纠正：百炼 Key 固定 sk- 前缀，Breeze 是 brz_ / sk_ 系，
+     * `/^sk-/` 不会误伤。
+     */
+    function migrateFlatKey(flat) {
+      const k = String(flat || '').trim();
+      if (!k) return;
+      const b = loadKeyBuckets();
+      const guessed = /^sk-/.test(k) ? 'aliyun' : 'breeze';
+      if (!b[guessed]) b[guessed] = k;
+      saveKeyBuckets(b);
+    }
+
+    /** label 上的小字与 placeholder 跟随当前提供方，一眼看出这个框填的是哪家的 Key */
+    function syncKeyProviderHint() {
+      const p = ttsProvider(currentModel());
+      const tip = $('keyProvTip');
+      if (tip) tip.textContent = PROVIDER_LABEL[p] || '';
+      const el = $('apiKey');
+      if (el) el.placeholder = p === 'breeze' ? 'brz_… 或 sk_…（Breeze 的 Key）' : 'sk-...';
+    }
+
+    /**
+     * 换模型时按提供方切换 API Key。
+     * 规则：当前值先存进旧提供方的桶，再取新提供方的桶；没有就清空并提示。
+     */
+    function switchKeyForProvider(prevModel) {
+      const el = $('apiKey');
+      const prevP = ttsProvider(prevModel);
+      const nextP = ttsProvider(currentModel());
+      const cur = el.value.trim();
+
+      const buckets = loadKeyBuckets();
+      if (cur) buckets[prevP] = cur;
+      saveKeyBuckets(buckets);
+
+      if (prevP === nextP) { syncKeyProviderHint(); return; }
+
+      const next = buckets[nextP] || '';
+      el.value = next;
+      syncKeyProviderHint();
+
+      if (next) {
+        toast('已换成 ' + PROVIDER_LABEL[nextP] + ' 的 API Key', 2400);
+      } else {
+        toast('已切到 ' + PROVIDER_LABEL[nextP] + '，请填写它的 API Key —— 两家的 Key 不通用', 4200);
+      }
+    }
+
+    /**
+     * 切家族时联动接口地址：停在百炼域名上用 Breeze 模型必然 401/404。
+     * 只在用户没手工改过（值仍是上一个家族的默认地址）时才替换，
+     * 免得把自建中转地址冲掉。
+     */
+    function switchUrlForFamily(prevModel) {
+      const el = $('apiUrl');
+      const cur = el.value.trim().replace(/\/+$/, '');
+      const next = defaultUrlFor(currentModel());
+      if (!cur || cur === defaultUrlFor(prevModel).replace(/\/+$/, '')) el.value = next;
     }
 
     /** 当前模型的音色分组数据 */
@@ -1648,9 +1748,14 @@
         );
         $('cloneUseBtn').addEventListener('click', () => {
           if (json.targetModel !== state.modelId) {
+            // 换模型 = 换家族：地址与 Key 都要跟着切（复刻音色只对百炼家族有意义，
+            // 但用户可能刚从 Breeze 切过来，Key 还是 Breeze 的）
+            const prev = currentModel();
             state.modelId = json.targetModel;
             $('modelSelect').value = json.targetModel;
             state.family = currentModel().family;
+            switchUrlForFamily(prev);
+            switchKeyForProvider(prev);
             state.groupFilter = CLONED_GROUP;
             applyFamilyFields();
             renderVoiceGroups();
@@ -1739,6 +1844,7 @@
       syncAigcFields();
       syncBitRate();
       syncFmtHint();
+      if (state.family === 'breeze') syncBreezeFormatUi();
     }
 
     /* ==================== 参数收集 ==================== */
@@ -1755,9 +1861,11 @@
 
       /* Breeze Blue：ElevenLabs 风格，只有 format / language_code / instructions /
          guidance_scale / rate / volume / use_speaker_boost，没有采样率、种子、SSML。
-         服务端 buildBreezeBody 按这套字段转成上游 body，这里原样给即可。 */
+         服务端 buildBreezeRequest 按这套字段转成上游 body，这里原样给即可。
+         sample_rate 只用于播放排期与 WAV 头：上游固定 24k，送别的值会整段变速。 */
       if (state.family === 'breeze') {
         input.format = wantLivePlay() ? 'pcm' : $('pFmtBreeze').value;
+        input.sample_rate = BREEZE_SAMPLE_RATE;
         const lang = $('pLangCode').value;
         if (lang) input.language_code = lang;
         const instr = $('pInstrBreeze').value.trim();
@@ -1823,7 +1931,7 @@
       const input = buildInput();
       const live = wantLivePlay();
       return {
-        url: $('apiUrl').value.trim() || (model.family === 'breeze' ? 'https://api.breeze.blue' : DEFAULT_URL),
+        url: $('apiUrl').value.trim() || defaultUrlFor(model),
         apiKey: $('apiKey').value.trim(),
         family: model.family,
         model: model.id,
@@ -1870,13 +1978,16 @@
     function updateReqPreview() {
       $('reqPreview').textContent = upstreamBodyPreview();
       const m = currentModel();
-      const base = ($('apiUrl').value.trim() || (m.family === 'breeze' ? 'https://api.breeze.blue' : DEFAULT_URL)).replace(/\/+$/, '');
+      const base = ($('apiUrl').value.trim() || defaultUrlFor(m)).replace(/\/+$/, '');
       if (m.family === 'breeze') {
         // Breeze 端点里带着音色和格式，路径本身就是有效信息
         const vid = $('voiceInput').value.trim() || '{voice_id}';
-        const fmt = ($('pFmtBreeze') && $('pFmtBreeze').value) || 'pcm';
-        $('endpointPreview').textContent = '/v1/text-to-speech/' + vid;
-        $('endpointPreview').title = '完整端点：' + base + '/v1/text-to-speech/' + vid + '?output_format=' + fmt + (m.id ? '（stream 时追加 /stream）' : '');
+        const stream = $('streamOn').checked;
+        const fmt = wantLivePlay() || stream
+          ? 'pcm'
+          : (($('pFmtBreeze') && $('pFmtBreeze').value) || 'mp3');
+        $('endpointPreview').textContent = '/v1/text-to-speech/' + vid + (stream ? '/stream' : '');
+        $('endpointPreview').title = '完整端点：' + base + '/v1/text-to-speech/' + vid + (stream ? '/stream' : '') + '?output_format=' + fmt;
         $('modelTag').textContent = m.id;
         return;
       }
@@ -1895,7 +2006,8 @@
     function collectConfig() {
       return {
         apiUrl: $('apiUrl').value,
-        apiKey: $('apiKey').value,
+        // Key 按提供方分桶存（LS_KEYS），这里不再写扁平 apiKey ——
+        // 扁平存会让「切了模型但 Key 还是上一家」的错配被永久固化
         modelId: state.modelId,
         voice: state.voice,
         text: $('ttsText').value,
@@ -1930,6 +2042,12 @@
     }
 
     function saveConfig() {
+      // Key 不进主配置（只按提供方分桶存），免得换模型后旧 Key 被回填到新提供方的框里
+      const p = ttsProvider(currentModel());
+      const buckets = loadKeyBuckets();
+      const cur = $('apiKey').value.trim();
+      if (cur) buckets[p] = cur; else delete buckets[p];
+      saveKeyBuckets(buckets);
       try { localStorage.setItem(LS_CONFIG, JSON.stringify(collectConfig())); } catch (e) { /* 隐私模式下忽略 */ }
     }
 
@@ -1937,11 +2055,14 @@
       // 注意：c 可能为 null（首次访问），不能提前 return ——
       // 否则默认音色不会回填到 voice 输入框
       c = c || {};
-      if (c.apiUrl) $('apiUrl').value = c.apiUrl;
-      if (c.apiKey) $('apiKey').value = c.apiKey;
       if (c.modelId && MODELS.some((m) => m.id === c.modelId)) state.modelId = c.modelId;
       $('modelSelect').value = state.modelId;
       state.family = currentModel().family;
+      // 老版本把 Key 平铺在 config 里：先按格式归到对应桶，再按当前提供方取回
+      if (c.apiKey) migrateFlatKey(c.apiKey);
+      if (c.apiUrl) $('apiUrl').value = c.apiUrl;
+      $('apiKey').value = loadKeyBuckets()[ttsProvider(currentModel())] || '';
+      syncKeyProviderHint();
       $('ttsText').value = c.text != null ? c.text : '';
       if (c.format) $('pFormat').value = c.format;
       if (c.sampleRate) $('pSampleRate').value = c.sampleRate;
@@ -1983,11 +2104,21 @@
 
     function loadConfig() {
       let c = null;
-      try { c = JSON.parse(localStorage.getItem(LS_CONFIG) || 'null'); } catch (e) { c = null; }
+      try {
+        c = JSON.parse(localStorage.getItem(LS_CONFIG) || 'null');
+      } catch (e) { c = null; }
       applyConfig(c);
       if (!c) {
-        $('apiUrl').value = DEFAULT_URL;
+        $('apiUrl').value = defaultUrlFor(currentModel());
         $('ttsText').value = DEFAULT_TEXT;
+      }
+      // 老配置里平铺的 Key 迁移完就从主配置里抹掉，避免下次又被当成「当前提供方的 Key」
+      if (c && c.apiKey) {
+        migrateFlatKey(c.apiKey);
+        try {
+          delete c.apiKey;
+          localStorage.setItem(LS_CONFIG, JSON.stringify(c));
+        } catch (e) { /* 忽略 */ }
       }
       syncSliderLabels();
       syncSwitchUI();
@@ -2189,8 +2320,13 @@
 
     /**
      * PCM 裸流播放器：把服务端切好的 100ms 分片按时间轴排队。
-     * 关键点是 nextTime 游标 —— 每片接在上片结束处开播，中间不留缝；
-     * 一旦某片来晚了（游标已过去）就重新对齐到 now + lead，并记一次欠载。
+     *
+     * 为什么要有 lead（起播缓冲）：
+     *   上游分片到达是抖动的（网关限速、跨洋 RTT 都会让两片之间突然空 300ms）。
+     *   如果第一片到了就立刻开播，后面只要有一片晚于游标，就会「停顿 → 从 now+lead 重新对齐」，
+     *   听感就是持续卡顿。这里改成「先攒够 lead 时长（280ms）再起播」，
+     *   相当于给小水管加了抖动缓冲，小抖动被缓冲吃掉，不再表现成一句一停顿。
+     *   TTFA 会多出 lead 这么多，但换来的是能听完 —— 这是可以接受的交换。
      */
     function StreamPcmPlayer(sampleRate) {
       const AC = window.AudioContext || window.webkitAudioContext;
@@ -2200,11 +2336,13 @@
       this.gain.gain.value = 1;
       this.gain.connect(this.ac.destination);
       this.sr = sampleRate || 22050;
-      this.lead = 0.12;              // 首片预留 120ms，避免刚排上就欠载
+      this.lead = 0.28;              // 起播前先攒 280ms，抖动靠它吸收
+      this.started = false;          // 是否已经真正起播（起播后不再等缓冲）
       this.nextTime = 0;
       this.sources = new Set();
       this.firstAudibleAt = null;
-      this.scheduledMs = 0;
+      this.scheduledMs = 0;          // 已排进播放队列的音频时长
+      this.receivedSec = 0;          // 已收到的音频时长（含还没排期的）
       this.underruns = 0;
       this.ended = false;
       this.closed = false;
@@ -2236,6 +2374,12 @@
         return;   // 采样率非法时丢弃，别让整页崩掉
       }
       buf.copyToChannel(f32, 0);
+      this.receivedSec += buf.duration;
+      // 还没起播：继续攒，攒够 lead 或上游已经收完才起播
+      if (!this.started) {
+        if (this.receivedSec < this.lead && !this.ended) return;
+        this.started = true;
+      }
       this._schedule(buf);
     };
 
@@ -2297,9 +2441,35 @@
         el.textContent = '该家族不支持 pcm，边播不可用';
         return;
       }
+      if (state.family === 'breeze') {
+        // Breeze 的选择在 pFmtBreeze 上；/stream 只认三种裸编码，
+        // opus/aac/flac 只有非流式端点才支持
+        const wanted = ($('pFmtBreeze') && $('pFmtBreeze').value) || 'pcm';
+        if (wantLivePlay()) { el.textContent = '· 边播固定 pcm'; return; }
+        if ($('streamOn').checked && ['opus', 'aac', 'flac'].indexOf(wanted) >= 0) {
+          el.textContent = '· 流式不支持 ' + wanted + '，服务端会改成 pcm 下发';
+          return;
+        }
+        el.textContent = '';
+        return;
+      }
       if (!wantLivePlay()) { el.textContent = ''; return; }
       const fmt = $('pFormat').value;
       el.textContent = fmt === 'pcm' ? '· 边播直通' : '· 边播改用 pcm 下发';
+    }
+
+    /**
+     * 边播与 Breeze 的格式下拉联动：
+     *   - 边播必须是 pcm，下拉置灰并显示实际下发值（否则页面显示 opus、实际发 pcm）
+     *   - 开了流式却选了 opus/aac/flac，提示会被改成 pcm
+     */
+    function syncBreezeFormatUi() {
+      const sel = $('pFmtBreeze');
+      if (!sel) return;
+      const live = wantLivePlay();
+      sel.disabled = live || false;
+      if (live) sel.value = 'pcm';
+      syncFmtHint();
     }
 
     /* ==================== 运行状态 UI ==================== */
@@ -2345,7 +2515,11 @@
       livePlayer = null;
       if (req.streamAudio) {
         try {
-          livePlayer = new StreamPcmPlayer(req.input.sample_rate);
+          // 采样率必须与上游真实下发的一致：Breeze 固定 24k，
+          // 按 pSampleRate（页面默认 22050）排期会让音高与时长一起跑偏
+          livePlayer = new StreamPcmPlayer(
+            req.family === 'breeze' ? BREEZE_SAMPLE_RATE : req.input.sample_rate
+          );
           livePlayer.resume();
           $('waveHint').classList.remove('hide');
           $('waveHint').textContent = '边收边播中…（完整音频落地后显示波形）';
@@ -2459,7 +2633,16 @@
         if (m.sentences) chips.push('<span class="chip"><i>句子</i><b>' + m.sentences + '</b></span>');
         chips.push('<span class="chip"><i>格式</i><b>' + esc(m.format) + ' / ' + m.sampleRate + 'Hz' + (m.playbackFormat && m.playbackFormat !== m.format ? ' → ' + esc(m.playbackFormat) : '') + '</b></span>');
         if (firstAudibleMs != null) chips.push('<span class="chip"><i>首音可听</i><b>' + firstAudibleMs + ' ms</b></span>');
+        // 欠载 = 播放游标追过了排队数据，听感就是「卡一下」。
+        // 这个数非 0 说明上游给小水管的抖动超过了缓冲，调大起播缓冲或换格式才有意义
         if (livePlayer && livePlayer.underruns) chips.push('<span class="chip warn"><i>欠载</i><b>' + livePlayer.underruns + ' 次</b></span>');
+        if (livePlayer && livePlayer.closed === false && m.totalMs && m.bytes) {
+          // 合成耗时 vs 音频时长：> 1 说明上游生产慢于播放，边播一定会吃欠载
+          const audioSec = (m.sampleRate && m.format === 'pcm')
+            ? (m.bytes - 44) / 2 / m.sampleRate
+            : null;
+          if (audioSec) chips.push('<span class="chip"><i>生产/播放</i><b>' + (m.totalMs / 1000 / audioSec).toFixed(2) + '×</b></span>');
+        }
         if (m.requestId) chips.push('<span class="chip"><i>request_id</i><b>' + esc(String(m.requestId).slice(0, 18)) + '</b></span>');
         $('extraChips').innerHTML = chips.join('');
 
@@ -2521,24 +2704,20 @@
       });
 
       $('modelSelect').addEventListener('change', () => {
-        const prevFamily = state.family;
+        const prev = currentModel();
         state.modelId = $('modelSelect').value;
         state.family = currentModel().family;
         // 换服务商就换音色库：百炼的复刻音色在 Breeze 上不可用
-        if (prevFamily !== state.family) loadCloned();
-        /* 切家族时把地址一起换掉：Breeze 的 Key 在百炼侧无效，
+        loadCloned();
+        /* 切家族时把地址与 Key 一起换掉：Breeze 的 Key 在百炼侧无效，
            留在 dashscope 只会换回一个跟操作毫无关联的 401。 */
-        const urlEl = $('apiUrl');
-        const curUrl = urlEl.value.trim();
-        if (state.family === 'breeze' && (!curUrl || /dashscope(-intl)?\.aliyuncs\.com|\.maas\.aliyuncs\.com/i.test(curUrl))) {
-          urlEl.value = 'https://api.breeze.blue';
-        } else if (state.family !== 'breeze' && /breeze\.blue/i.test(curUrl)) {
-          urlEl.value = DEFAULT_URL;
-        }
+        switchUrlForFamily(prev);
+        switchKeyForProvider(prev);
         state.groupFilter = '';
         const groups = lib[state.modelId] || [];
         const ids = [];
         groups.forEach((g) => g.voices.forEach((v) => ids.push(v.id)));
+        state.cloned.forEach((v) => { if (v && v.voiceId) ids.push(v.voiceId); });
         state.voice = currentModel().defaultVoice || ids[0] || '';
         $('voiceInput').value = state.voice;
         if (cloneTargets().some((m) => m.id === state.modelId)) $('cloneTarget').value = state.modelId;
@@ -2640,6 +2819,7 @@
           $(id).addEventListener('input', updateReqPreview);
         });
       $('pFormat').addEventListener('change', () => { syncBitRate(); syncFmtHint(); });
+      $('pFmtBreeze').addEventListener('change', () => { syncFmtHint(); });
 
       // 开关
       // 注意：.switch 是 <label> 包裹 <input>，点击 label 会由浏览器默认行为切换 input
