@@ -34,7 +34,8 @@
       { id: 'chat', href: '/chat.html', label: '聊天测试', icon: 'chat', title: '聊天体验工作台', eyebrow: 'EXPERIENCE / CHAT' },
       { id: 'tts', href: '/tts.html', label: '语音合成', icon: 'audio', title: '语音合成工作台', eyebrow: 'EXPERIENCE / TTS' },
       { id: 'pipeline', href: '/pipeline.html', label: '链路联调', icon: 'pipeline', title: '语音链路联调', eyebrow: 'EXPERIENCE / PIPELINE' },
-      { id: 'voice', href: '/voice.html', label: '语音对话', icon: 'voice', title: '实时语音对话', eyebrow: 'EXPERIENCE / VOICE' }
+      { id: 'voice', href: '/voice.html', label: '语音对话', icon: 'voice', title: '实时语音对话', eyebrow: 'EXPERIENCE / VOICE' },
+      { id: 'pipecat-voice', href: '/pipecat-voice.html', label: 'Pipecat 实时语音', icon: 'voice', title: 'Pipecat 实时语音验证', eyebrow: 'EXPERIENCE / PIPECAT' }
     ] },
     { group: '系统', items: [
       { id: 'notify', href: '/monitor.html?tab=notify', label: '通知出口', icon: 'alert', title: '通知出口', eyebrow: 'SYSTEM / NOTIFY' },

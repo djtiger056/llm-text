@@ -11,6 +11,7 @@ import net from 'net';
 import { WebSocketServer, WebSocket as WsClient } from 'ws';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
 import { resolveLogPaths } from './log-paths.js';
+import { createPipecatRuntime, createPipecatRouter } from './pipecat-runtime.js';
 import { ChannelStore, CHANNELS_MAX } from './channels-store.js';
 import { runToolProbes, PROBES, DEFAULT_PROBE_IDS, selectProbes } from './tool-probe.js';
 import {
@@ -148,6 +149,8 @@ function friendlyError(err, timeoutSec = 0) {
 }
 
 // 联调台会把完整对话 / 分句配置一起提交，100kb 默认上限偶有不够；超限时统一回 JSON（见末尾错误中间件）
+const pipecatRuntime = createPipecatRuntime({ appDir: __dirname, logDir: join(LOG_DIR, 'voice-pipecat') });
+app.use('/api/pipecat', createPipecatRouter(pipecatRuntime));
 app.use(express.json({ limit: '1mb' }));
 
 /**
@@ -278,6 +281,10 @@ app.get(/^\/(?:chat\.html|tts\.html|pipeline\.html|voice\.html|tools\.html|verif
 });
 
 // UI 共享模块处于活跃重构期，禁用一小时强缓存，避免本地联调拿到旧脚本。
+app.get('/pipecat-voice.html', (req, res) => {
+  res.set('Cache-Control', 'no-store, must-revalidate');
+  res.sendFile(join(__dirname, 'public', 'voice.html'));
+});
 app.use('/ui', express.static(join(__dirname, 'public', 'ui'), { maxAge: 0, etag: true }));
 mountWallAssets(app);
 
@@ -2685,19 +2692,39 @@ app.post('/api/tts/voices', async (req, res) => {
       let total = 0;
       let hasMore = false;
       let nextToken = '';
+      let warning = '';
       let guard = 0;
       while (guard++ < 10) {
-        const qs = new URLSearchParams({ page: String(page), page_size: String(size) });
+        // 游标与页码二选一：真实 Breeze 网关在同时带 page + next_page_token 时
+        // 会回 422 VALIDATION_ERROR（音色库通常 >100 条，第一页成功、第二页整请求失败，
+        // 表现就是「根本拉取不了」）。有游标只传游标，否则传页码。
+        const qs = new URLSearchParams({ page_size: String(size) });
+        if (nextToken) qs.set('next_page_token', nextToken); else qs.set('page', String(page));
         if (search) qs.set('search', search);
-        if (nextToken) qs.set('next_page_token', nextToken);
-        const r = await fetch(`${vEndpoint}?${qs}`, {
-          headers: breezeHeaders(apiKey, { Accept: 'application/json' }),
-          signal: vCtrl.signal
-        });
-        const text = await r.text().catch(() => '');
+        let r;
+        let text = '';
         let json = null;
-        try { json = JSON.parse(text); } catch { /* 下面统一报错 */ }
+        try {
+          r = await fetch(`${vEndpoint}?${qs}`, {
+            headers: breezeHeaders(apiKey, { Accept: 'application/json' }),
+            signal: vCtrl.signal
+          });
+          text = await r.text().catch(() => '');
+          try { json = JSON.parse(text); } catch { /* 下面统一报错 */ }
+        } catch (err) {
+          if (collected.length) {
+            warning = `第 ${guard} 页拉取失败（${err.name === 'AbortError' ? '超时' : err.message}），已返回前 ${collected.length} 个音色`;
+            hasMore = true;
+            break;
+          }
+          throw err;
+        }
         if (!r.ok || !json) {
+          if (collected.length) {
+            warning = `第 ${guard} 页拉取失败（${describeBreezeError(r.status, text)}），已返回前 ${collected.length} 个音色`;
+            hasMore = true;
+            break;
+          }
           return res.status(502).json({ error: 'Breeze 拉取音色失败 · ' + describeBreezeError(r.status, text) });
         }
         const pageVoices = Array.isArray(json.voices) ? json.voices : [];
@@ -2711,11 +2738,9 @@ app.post('/api/tts/voices', async (req, res) => {
         }
         hasMore = json.has_more === true;
         total = Number(json.total) || total;
-        // 有游标就按游标走（官方推荐），否则退回到页码；翻页不能同时推进两者，
-        // 否则同一页会被取两遍、真实音色反而漏掉
         const token = String(json.next_page_token || '');
         if (!hasMore || !added || collected.length >= maxVoices) break;
-        if (token) nextToken = token; else page++;
+        if (token) nextToken = token; else { nextToken = ''; page++; }
       }
       clearTimeout(vTimer);
 
@@ -2724,7 +2749,7 @@ app.post('/api/tts/voices', async (req, res) => {
         .map((v) => ({
           voiceId: String(v.voice_id || ''),
           name: String(v.name || ''),
-          status: v.available === false ? 'UNAVAILABLE' : 'OK',
+          status: v.available === false || v.publication_status === 'failed' ? 'UNAVAILABLE' : 'OK',
           gender: String(v.gender || ''),
           age: String(v.age || ''),
           tone: Array.isArray(v.tone) ? v.tone.join('/') : String(v.tone || ''),
@@ -2744,6 +2769,7 @@ app.post('/api/tts/voices', async (req, res) => {
         totalCount: total || voices.length,
         hasMore,
         truncated: hasMore && collected.length >= maxVoices,
+        ...(warning ? { warning } : {}),
         voices
       });
     } catch (err) {
@@ -4500,7 +4526,7 @@ async function rebuildLogIndex() {
     await ensureLogDirs();
     const days = await readdir(LOG_ROOT, { withFileTypes: true });
     for (const d of days) {
-      if (!d.isDirectory() || d.name === 'audio') continue;
+      if (!d.isDirectory() || d.name === 'audio' || d.name === 'voice-pipecat') continue;
       const dir = join(LOG_ROOT, d.name);
       let files = [];
       try { files = await readdir(dir); } catch { continue; }
@@ -5604,6 +5630,7 @@ const httpServer = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`  ➜ 语音测试: http://localhost:${PORT}/tts.html`);
   console.log(`  ➜ 链路联调: http://localhost:${PORT}/pipeline.html`);
   console.log(`  ➜ 语音对话: http://localhost:${PORT}/voice.html`);
+  console.log(`  ➜ Pipecat 实时语音: http://localhost:${PORT}/pipecat-voice.html`);
   console.log(`  ➜ 工具调用: http://localhost:${PORT}/tools.html`);
   console.log(`  ➜ 模型验真: http://localhost:${PORT}/verify.html\n`);
 
@@ -5796,6 +5823,7 @@ function cleanupVad() {
   killVadProc();
 }
 process.on('exit', cleanupVad);
+process.on('exit', pipecatRuntime.stop);
 process.on('SIGINT', () => { cleanupVad(); monitor.stop(); process.exit(0); });
 process.on('SIGTERM', () => { cleanupVad(); monitor.stop(); process.exit(0); });
 

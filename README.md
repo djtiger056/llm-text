@@ -1295,3 +1295,42 @@ logs/
 - 免提的 `getUserMedia` 同样要求安全上下文（`localhost` 或 https）；用系统扬声器 + 麦克风外放时，建议保留浏览器默认的回声消除，或直接勾掉「开口即打断」改走 AEC 门控
 - 麦克风只在 `localhost` 或 https 下可用；浏览器的自动播放策略要求首次交互后才能出声（点麦克风/发送本身就是交互，正常不会卡）
 - 若仍觉得首屏慢，按 F12 打开 Network 面板勾选 Slow 项定位；本地工具正常应在几十毫秒内完成
+
+## Pipecat 本机实时语音验证
+
+启动后从「体验 → Pipecat 实时语音」进入 `http://localhost:3210/pipecat-voice.html`。Node 按需启动 Python runtime，浏览器通过 Node 完成信令，并与 Pipecat 建立 WebRTC 音频和 DataChannel。当前仅接受本机同源请求。可继续从 `/voice.html` 进入原语音对话台。
+
+在仓库根目录使用 Python 3.13 和 uv 安装锁定依赖。`voice_runtime/pipecat/.venv` 供 Node 启动时使用。
+
+```powershell
+uv sync --locked --project voice_runtime/pipecat --python 3.13
+npm start
+```
+
+项目使用 PyPI 发布包 `pipecat-ai[runner,webrtc]==1.18.0`，对应上游 `v1.18.0` 的 `8ffe55125d16cd5260fb4decd8cab3857f5b2879`。依赖解析与文件哈希见 `voice_runtime/pipecat/uv.lock`。Pipecat 的 BSD-2-Clause 许可见 `voice_runtime/pipecat/LICENSE.pipecat`。安装包保留各依赖自己的许可证元数据，分发整套虚拟环境前需审查整套依赖。
+
+- 「检查 Runtime」会启动并显示版本、端口和活跃会话数量。用 `PIPECAT_PORT` 调整默认 `3222`，用 `PIPECAT_PYTHON` 指向其他已安装锁定依赖的绝对解释器路径。依赖缺失时按上面命令安装。端口冲突时换端口并重启 Node。
+- 「麦克风回环」在检测到停说后把这一段音频送回浏览器，可用耳机验证麦克风、播放、打断和重新连接。这个模式没有供应商调用。
+- Pipecat 和原语音对话台共用工作台。切到「ASR → LLM → TTS」后，可直接点资源池标题旁的「⇩ 一键导入配置」，从语音对话、语音合成与渠道配置一次带入 LLM / TTS / ASR；也可在左侧 LLM / TTS / ASR 各自标签页点「导入」逐项选择。LLM 可从原语音资源池、浏览器渠道或服务端渠道导入。TTS 支持 CosyVoice（百炼流式）与 Breeze Blue（`breeze-tts-2` / `breeze-tts-2-multilingual`），可从原语音资源池或语音合成页导入，模型用下拉选择；选 Breeze 或百炼模型后点「⟳ 拉取音色」会调用 `/api/tts/voices` 拉取账号音色（语音合成页的 Key 从 `llm-tts-keys-v1` 按提供方分桶读取）。ASR 可从原语音资源池导入兼容的实时流式配置（文件转写模型会转为 Paraformer 实时），或直接选择 Qwen-Audio 流式模型和 Paraformer 实时模型。导入同源浏览器配置时，请使用同一主机名与端口打开各工作台。
+- 通话使用当前表单值。LLM 支持系统提示、温度、最大 tokens 和思考参数。CosyVoice TTS 使用 PCM，可调采样率、语速、音调和音量；Breeze TTS 固定 24kHz PCM，语速映射到 `speed`、音量 0–100 映射到 `volume` 0.01–2，并支持合成指令。ASR 支持语种提示、模型对应的热词参数和超时。链路与会话区域可调分句、历史轮数、VAD 和开口打断，也可选「只跑文本」跳过 TTS。
+- 每个上游可填各自的 API Key（百炼与 Breeze Key 不通用）。ASR、百炼 TTS 和百炼 LLM 也可使用启动 Node 时提供的 `DASHSCOPE_API_KEY`。配置保存在 Pipecat 自己的资源池。API Key 随会话发送，刷新后可重新导入或手动填写。
+- 轮次日志写入 `LOG_DIR/voice-pipecat`，默认保留最近 400 轮。启用 WAV 时每轮保存单声道 16 位 PCM 的输入与合成音频。文本日志会记录转写和回复，请在验证时使用有权处理的语料。
+- 如遇无输出，先用回环确认麦克风和播放，再用页面错误定位到 ASR、LLM 或 TTS。浏览器的「检测到音频」基于 Web Audio 电平，实际首音、播放设备延迟和实际停止时间需要听测。`speechEndToPcmMs` 以 VAD 确认停说为起点。
+
+### 验收与对照
+
+运行 `npm test`，并在 `voice_runtime/pipecat` 中用 `.venv` 的解释器运行 `python -B -m unittest discover -s tests`。浏览器回环测试见 `tests/e2e/pipecat-voice.test.mjs`。在本机 Node 启动后设置 `PIPECAT_E2E_URL`、`PIPECAT_E2E_BROWSER` 和 `PIPECAT_E2E_WAV`，再执行 `node --test tests/e2e/pipecat-voice.test.mjs`。WAV 使用虚构的短句，交替拼接约一秒静音、语音和约一秒静音，使测试能触发多个 VAD 轮次。
+
+用同设备、同模型和同音色分别跑旧语音与 Pipecat，记录短句、长句、句中停顿、多轮追问和播放中抢话各场景。记录听感与分段错误，下载旧链路的轮次 JSON、Pipecat 的轮次日志及页面事件 JSON。用 `node scripts/compare-voice.mjs manifest.json` 导出对照报告。清单是配对数组，例如：
+
+```json
+[
+  {
+    "fixture": "短句-01",
+    "legacy": { "log": "old.json", "asrMode": "streaming", "segmentationError": false },
+    "pipecat": { "log": "new.json", "events": "browser.json", "segmentationError": false }
+  }
+]
+```
+
+日志缺失的失败案例仍应保留在清单，`log` 填 `null`。可在每侧加入 `notes`。报告按 ASR 模式标记旧链路，显示样本数、P50、P95、失败率和有人工标注时的分段错误率。旧链路估算首音、Pipecat 首 PCM 和浏览器检测音频分别呈现。

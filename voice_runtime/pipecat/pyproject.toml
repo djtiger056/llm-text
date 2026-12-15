@@ -1,0 +1,9 @@
+[project]
+name = "llmtext-pipecat-runtime"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "pipecat-ai[runner,webrtc]==1.18.0",
+    "openai>=2,<4",
+    "websockets>=14,<17",
+]
