@@ -517,7 +517,11 @@ Qwen-TTS 家族只支持 `text` / `voice` / `language_type` 三项，页面会�
 
 Breeze 用的是 ElevenLabs 风格的 API：`xi-api-key` 认证、`voice_id` 写在路径里、流式响应是
 **chunked 原始音频字节**（不是 SSE）。服务端为此单独走一条二进制流分支，但前端收到的仍是统一的
-`audio` 分片事件，边收边播、首包延迟、波形与下载的行为和百炼完全一致。
+`audio` 分片事件，边收边播、首包延迟、波形与下载的行为和百炼完全一致。Pipecat 实时语音默认改用官方的
+**realtime WebSocket**（`POST /v1/text-to-speech/{voice_id}/realtime-sessions` + `/stream-input`）承载整轮回复，
+LLM 增量文本按自然停顿 `text.flush`，避免逐句新建 HTTP 请求带来的句间停顿；实时通道不支持 `speed` / `volume`，
+这两项非默认时自动退回 HTTP `/stream`。官方文档：<https://docs.breezeblue.ai/concepts/streaming>、
+<https://docs.breezeblue.ai/guides/realtime-text-to-speech>。
 
 | 参数 | 说明 | 取值 / 默认 |
 | --- | --- | --- |
@@ -1312,7 +1316,7 @@ npm start
 - 「检查 Runtime」会启动并显示版本、端口和活跃会话数量。用 `PIPECAT_PORT` 调整默认 `3222`，用 `PIPECAT_PYTHON` 指向其他已安装锁定依赖的绝对解释器路径。依赖缺失时按上面命令安装。端口冲突时换端口并重启 Node。
 - 「麦克风回环」在检测到停说后把这一段音频送回浏览器，可用耳机验证麦克风、播放、打断和重新连接。这个模式没有供应商调用。
 - Pipecat 和原语音对话台共用工作台。切到「ASR → LLM → TTS」后，可直接点资源池标题旁的「⇩ 一键导入配置」，从语音对话、语音合成与渠道配置一次带入 LLM / TTS / ASR；也可在左侧 LLM / TTS / ASR 各自标签页点「导入」逐项选择。LLM 可从原语音资源池、浏览器渠道或服务端渠道导入。TTS 支持 CosyVoice（百炼流式）与 Breeze Blue（`breeze-tts-2` / `breeze-tts-2-multilingual`），可从原语音资源池或语音合成页导入，模型用下拉选择；选 Breeze 或百炼模型后点「⟳ 拉取音色」会调用 `/api/tts/voices` 拉取账号音色（语音合成页的 Key 从 `llm-tts-keys-v1` 按提供方分桶读取）。ASR 可从原语音资源池导入兼容的实时流式配置（文件转写模型会转为 Paraformer 实时），或直接选择 Qwen-Audio 流式模型和 Paraformer 实时模型。导入同源浏览器配置时，请使用同一主机名与端口打开各工作台。
-- 通话使用当前表单值。LLM 支持系统提示、温度、最大 tokens 和思考参数。CosyVoice TTS 使用 PCM，可调采样率、语速、音调和音量；Breeze TTS 固定 24kHz PCM，语速映射到 `speed`、音量 0–100 映射到 `volume` 0.01–2，并支持合成指令。ASR 支持语种提示、模型对应的热词参数和超时。链路与会话区域可调分句、历史轮数、VAD 和开口打断，也可选「只跑文本」跳过 TTS。
+- 通话使用当前表单值。LLM 支持系统提示、温度、最大 tokens 和思考参数。CosyVoice TTS 使用 PCM，可调采样率、语速、音调和音量；Breeze TTS 固定 24kHz PCM，默认走 official realtime WebSocket（增量文本按句 flush，单连接连续出声，可打断取消）；把语速/音量设为非默认（语速 ≠ 1 或音量 ≠ 50）或自建中转不支持实时会话时自动退回 HTTP `/stream`（语速映射到 `speed`、音量 0–100 映射到 `volume` 0.01–2），并支持合成指令。ASR 支持语种提示、模型对应的热词参数和超时。链路与会话区域可调分句、历史轮数、VAD 和开口打断，也可选「只跑文本」跳过 TTS。
 - 每个上游可填各自的 API Key（百炼与 Breeze Key 不通用）。ASR、百炼 TTS 和百炼 LLM 也可使用启动 Node 时提供的 `DASHSCOPE_API_KEY`。配置保存在 Pipecat 自己的资源池。API Key 随会话发送，刷新后可重新导入或手动填写。
 - 轮次日志写入 `LOG_DIR/voice-pipecat`，默认保留最近 400 轮。启用 WAV 时每轮保存单声道 16 位 PCM 的输入与合成音频。文本日志会记录转写和回复，请在验证时使用有权处理的语料。
 - 如遇无输出，先用回环确认麦克风和播放，再用页面错误定位到 ASR、LLM 或 TTS。浏览器的「检测到音频」基于 Web Audio 电平，实际首音、播放设备延迟和实际停止时间需要听测。`speechEndToPcmMs` 以 VAD 确认停说为起点。

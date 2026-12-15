@@ -2338,6 +2338,7 @@
       this.sr = sampleRate || 22050;
       this.lead = 0.28;              // 起播前先攒 280ms，抖动靠它吸收
       this.started = false;          // 是否已经真正起播（起播后不再等缓冲）
+      this.pending = [];             // 起播前攒下的 buffer：必须保留，不能把开头吃掉
       this.nextTime = 0;
       this.sources = new Set();
       this.firstAudibleAt = null;
@@ -2375,20 +2376,37 @@
       }
       buf.copyToChannel(f32, 0);
       this.receivedSec += buf.duration;
-      // 还没起播：继续攒，攒够 lead 或上游已经收完才起播
+      // 还没起播：先放进 pending 攒着（早期版本直接 return 把缓冲丢了，
+      // 结果开头 200ms 语音被吞、听感发糊）；攒够 lead 或上游已收完再一起排期
       if (!this.started) {
+        this.pending.push(buf);
         if (this.receivedSec < this.lead && !this.ended) return;
-        this.started = true;
+        this._flushPending();
+        return;
       }
       this._schedule(buf);
+    };
+
+    StreamPcmPlayer.prototype._flushPending = function () {
+      if (this.started || !this.pending.length) return;
+      this.started = true;
+      const pending = this.pending;
+      this.pending = [];
+      for (const b of pending) this._schedule(b);
     };
 
     StreamPcmPlayer.prototype._schedule = function (buf) {
       const now = this.ac.currentTime;
       let startAt = this.nextTime;
       if (!startAt || startAt < now + 0.005) {
-        if (this.nextTime > 0) this.underruns++;
-        startAt = now + this.lead;
+        if (this.nextTime > 0) {
+          this.underruns++;
+          // 欠载重排只留 30ms 安全余量：再塞一个完整 lead 会变成明显的大段空白
+          startAt = now + 0.03;
+        } else {
+          // 起播阈值已经攒够 lead 的音频，立刻开始，不再额外等一个 lead
+          startAt = now + 0.01;
+        }
       }
       if (this.firstAudibleAt === null) {
         this.firstAudibleAt = performance.now() + (startAt - now) * 1000;
@@ -2416,10 +2434,15 @@
     /** 上游已收完：标记结束后自然关闭（不打断正在播的队列） */
     StreamPcmPlayer.prototype.finish = function () {
       this.ended = true;
+      if (!this.started && this.pending.length) {
+        this._flushPending();
+        return;
+      }
       if (!this.sources.size) this.close();
     };
 
     StreamPcmPlayer.prototype.stopAll = function () {
+      this.pending = [];
       this.sources.forEach((s) => { try { s.stop(); } catch (e) { /* 未开始 */ } });
       this.sources.clear();
       this.nextTime = 0;

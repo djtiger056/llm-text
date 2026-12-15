@@ -20,7 +20,11 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
 from events import Events, Turn
-from providers import ASR_RATE, ProviderError, complete, recognize, synthesize, synthesize_breeze
+from providers import (ASR_RATE, ProviderError, RealtimeUnavailable, complete, connect_breeze_realtime,
+                       create_breeze_realtime_session, recognize, synthesize, synthesize_breeze,
+                       synthesize_breeze_realtime)
+
+TTS_LEAD_SEC = 0.35
 
 
 class Speech:
@@ -205,6 +209,7 @@ class VoiceTurns(FrameProcessor):
         turn = speech.turn
         status = "ok"
         stage = "asr"
+        session_task = None
         try:
             async with asyncio.timeout(self.config.get("asr", {}).get("timeoutSec", 90) + 90):
                 if self.config["mode"] == "loopback":
@@ -229,6 +234,13 @@ class VoiceTurns(FrameProcessor):
                 context = [*self.history, {"role": "user", "content": user_text}]
                 stage = "llm"
                 turn.mark("llmStart")
+                tts_cfg = self.config.get("tts", {})
+                # 官方建议实时对话用 stream-input WebSocket：一条连接承载整轮文本，
+                # 按句 flush，避免每句一次 HTTP 请求首包延迟叠加造成句间停顿。
+                # 会话创建与 LLM 并行，放在关键路径之外；speed/volume 仅 HTTP 支持。
+                if (not self.config.get("skipTts") and tts_cfg.get("provider") == "breeze"
+                        and tts_cfg.get("rate", 1) == 1 and tts_cfg.get("volume", 1) == 1):
+                    session_task = asyncio.create_task(create_breeze_realtime_session(tts_cfg))
                 if self.config.get("skipTts"):
                     async for _ in self.sentences(turn, context):
                         pass
@@ -248,14 +260,45 @@ class VoiceTurns(FrameProcessor):
                         async for chunk in chunks:
                             yield chunk
 
-                    stream = synthesize_breeze if self.config["tts"].get("provider") == "breeze" else synthesize
-                    async with aclosing(stream(self.config["tts"], text_source())) as audio:
+                    stream = None
+                    if session_task is not None:
+                        try:
+                            session = await session_task
+                            socket = await connect_breeze_realtime(session)
+                        except RealtimeUnavailable:
+                            socket = None
+                        if socket is not None:
+                            stream = synthesize_breeze_realtime(self.config["tts"], socket, text_source())
+                    if stream is None:
+                        maker = synthesize_breeze if self.config["tts"].get("provider") == "breeze" else synthesize
+                        stream = maker(self.config["tts"], text_source())
+
+                    playback_start = None
+                    emitted = 0.0
+
+                    async def emit_paced(pcm, sample_rate):
+                        nonlocal playback_start, emitted
+                        # Pipecat 的输出 transport 自己按实时节奏消费音频，这里不能再按
+                        # 「发 100ms 睡 100ms」去卡生产者，否则输出队列周期性断粮，
+                        # 每 100ms 掉一拍，听感就是持续卡顿/爆音。
+                        # 改成只允许领先真实播放 TTS_LEAD_SEC：既留抖动缓冲，又限制打断积压。
+                        step = max(2, sample_rate * 2 // 25)  # 40ms
+                        step -= step % 2
+                        for start in range(0, len(pcm), step):
+                            piece = pcm[start:start + step]
+                            if not piece:
+                                continue
+                            await self.emit_audio(turn, piece, sample_rate)
+                            emitted += len(piece) / (2 * sample_rate)
+                            if playback_start is None:
+                                playback_start = time.monotonic()
+                            ahead = playback_start + emitted - time.monotonic()
+                            if ahead > TTS_LEAD_SEC:
+                                await asyncio.sleep(ahead - TTS_LEAD_SEC)
+
+                    async with aclosing(stream) as audio:
                         async for pcm in audio:
-                            # Real-time pacing keeps queued output bounded during barge-in.
-                            for start in range(0, len(pcm), sample_rate * 2 // 10):
-                                piece = pcm[start:start + sample_rate * 2 // 10]
-                                await self.emit_audio(turn, piece, sample_rate)
-                                await asyncio.sleep(len(piece) / (2 * sample_rate))
+                            await emit_paced(pcm, sample_rate)
                     turn.mark("ttsDone")
                     if "audio" not in turn.marks:
                         raise ProviderError("empty_audio")
@@ -276,6 +319,10 @@ class VoiceTurns(FrameProcessor):
             if self.speech is speech:
                 await self.stop_input("error")
         finally:
+            if session_task is not None:
+                if not session_task.done():
+                    session_task.cancel()
+                await asyncio.gather(session_task, return_exceptions=True)
             if status == 'interrupted' and not self.output_stopped.is_set():
                 try:
                     await asyncio.wait_for(self.output_stopped.wait(), 0.25)
