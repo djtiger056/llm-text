@@ -1375,7 +1375,8 @@
     const CLONED_STATUS = {
       OK: { label: '可用', cls: 'ok' },
       DEPLOYING: { label: '审核中', cls: 'warn' },
-      UNDEPLOYED: { label: '未通过', cls: 'bad' }
+      UNDEPLOYED: { label: '未通过', cls: 'bad' },
+      UNAVAILABLE: { label: '不可用', cls: 'bad' }
     };
 
     function renderVoiceGroups() {
@@ -1434,27 +1435,33 @@
       if (!state.cloned.length && state.groupFilter === CLONED_GROUP) state.groupFilter = '';
 
       // 复刻音色：未被过滤或正选中「复刻」分组时显示
+      // Breeze 等账号音色库带中文名/语种/性别字段；百炼复刻音色只有 voiceId + 创建时间
       if (state.cloned.length && (!state.groupFilter || state.groupFilter === CLONED_GROUP)) {
         state.cloned
-          .filter((v) => !kw || (v.voiceId + ' ' + (v.status || '')).toLowerCase().indexOf(kw) >= 0)
+          .filter((v) => !kw || [v.voiceId, v.name, v.status, v.language, v.gender, v.accent, v.description]
+            .filter(Boolean).join(' ').toLowerCase().indexOf(kw) >= 0)
           .forEach((v) => {
             total += 1;
             const st = CLONED_STATUS[v.status] || { label: v.status || '未知', cls: '' };
             const tm = inferClonedTarget(v);
             const mismatch = !!tm && tm !== state.modelId;
-            const unusable = v.status === 'UNDEPLOYED' || v.status === 'DEPLOYING' || mismatch;
+            const unusable = v.status === 'UNDEPLOYED' || v.status === 'DEPLOYING' || v.status === 'UNAVAILABLE' || mismatch;
             const on = v.voiceId === state.voice ? ' on' : '';
-            const tip = v.voiceId
-              + (v.gmtCreate ? ' · 创建于 ' + v.gmtCreate : '')
-              + ' · ' + st.label
-              + (mismatch ? ' · 属于 ' + tm + '，请先切换模型' : '');
+            // 有名字（如 Breeze 音色的中文名）就展示名字，纯复刻音色退回短 ID
+            const dispName = v.name || shortId(v.voiceId);
+            const metaParts = [v.language, v.gender === 'female' ? '♀' : (v.gender === 'male' ? '♂' : v.gender), v.accent]
+              .filter(Boolean);
+            if (!metaParts.length && v.description) metaParts.push(String(v.description).slice(0, 20));
+            const tip = [v.name, v.voiceId, v.language ? '语言 ' + v.language : '', v.accent ? '口音 ' + v.accent : '',
+              v.description, v.gmtCreate ? '创建于 ' + v.gmtCreate : '', st.label,
+              mismatch ? '属于 ' + tm + '，请先切换模型' : ''].filter(Boolean).join(' · ');
             const meta = mismatch
               ? '归属 ' + shortModelName(tm)
-              : ((v.gmtCreate || '').slice(0, 10) || '复刻音色');
+              : (metaParts.join(' · ') || ((v.gmtCreate || '').slice(0, 10) || '复刻音色'));
             html.push(
               '<button type="button" class="voice-chip' + on + (unusable ? ' off' : '') + (mismatch ? ' incompat' : '') + '"' + (unusable ? ' disabled' : '') +
               ' data-id="' + esc(v.voiceId) + '" data-cloned="1" title="' + esc(tip) + '">' +
-              '<span class="vc-name">' + esc(shortId(v.voiceId)) + ' <span class="vc-st ' + st.cls + '">' + esc(st.label) + '</span></span>' +
+              '<span class="vc-name">' + esc(dispName) + ' <span class="vc-st ' + st.cls + '">' + esc(st.label) + '</span></span>' +
               '<span class="vc-meta">' + esc(meta) + '</span>' +
               '</button>'
             );
