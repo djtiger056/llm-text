@@ -1317,7 +1317,7 @@ npm start
 - 「麦克风回环」在检测到停说后把这一段音频送回浏览器，可用耳机验证麦克风、播放、打断和重新连接。这个模式没有供应商调用。
 - Pipecat 和原语音对话台共用工作台。切到「ASR → LLM → TTS」后，可直接点资源池标题旁的「⇩ 一键导入配置」，从语音对话、语音合成与渠道配置一次带入 LLM / TTS / ASR；也可在左侧 LLM / TTS / ASR 各自标签页点「导入」逐项选择。LLM 可从原语音资源池、浏览器渠道或服务端渠道导入。TTS 支持 CosyVoice（百炼流式）与 Breeze Blue（`breeze-tts-2` / `breeze-tts-2-multilingual`），可从原语音资源池或语音合成页导入，模型用下拉选择；选 Breeze 或百炼模型后点「⟳ 拉取音色」会调用 `/api/tts/voices` 拉取账号音色（语音合成页的 Key 从 `llm-tts-keys-v1` 按提供方分桶读取）。ASR 可从原语音资源池导入兼容的实时流式配置（文件转写模型会转为 Paraformer 实时），或直接选择 Qwen-Audio 流式模型和 Paraformer 实时模型。导入同源浏览器配置时，请使用同一主机名与端口打开各工作台。
 - 通话使用当前表单值。LLM 支持系统提示、温度、最大 tokens 和思考参数。CosyVoice TTS 使用 PCM，可调采样率、语速、音调和音量；Breeze TTS 固定 24kHz PCM，默认走 official realtime WebSocket（增量文本按句 flush，单连接连续出声，可打断取消）；把语速/音量设为非默认（语速 ≠ 1 或音量 ≠ 50）或自建中转不支持实时会话时自动退回 HTTP `/stream`（语速映射到 `speed`、音量 0–100 映射到 `volume` 0.01–2），并支持合成指令。ASR 支持语种提示、模型对应的热词参数和超时。链路与会话区域可调分句、历史轮数、VAD 和开口打断，也可选「只跑文本」跳过 TTS。
-- 每个上游可填各自的 API Key（百炼与 Breeze Key 不通用）。ASR、百炼 TTS 和百炼 LLM 也可使用启动 Node 时提供的 `DASHSCOPE_API_KEY`。配置保存在 Pipecat 自己的资源池。API Key 随会话发送，刷新后可重新导入或手动填写。
+- 每个上游可填各自的 API Key（百炼与 Breeze Key 不通用）。ASR、百炼 TTS 和百炼 LLM 也可使用启动 Node 时提供的 `DASHSCOPE_API_KEY`。配置与 API Key 保存在 Pipecat 自己的本地资源池（`llm-pipecat-workbench-*`），填写即落盘并同步到当前选中通道，刷新/重新进入页面自动回填；升级前已保存但缺少 Key 的旧配置会尝试从语音对话/语音合成/服务端渠道配置补回一次，也可继续用「⇩ 导入配置」或「⇩ 一键导入配置」覆盖。
 - 轮次日志写入 `LOG_DIR/voice-pipecat`，默认保留最近 400 轮。启用 WAV 时每轮保存单声道 16 位 PCM 的输入与合成音频。文本日志会记录转写和回复，请在验证时使用有权处理的语料。
 - 如遇无输出，先用回环确认麦克风和播放，再用页面错误定位到 ASR、LLM 或 TTS。浏览器的「检测到音频」基于 Web Audio 电平，实际首音、播放设备延迟和实际停止时间需要听测。`speechEndToPcmMs` 以 VAD 确认停说为起点。
 

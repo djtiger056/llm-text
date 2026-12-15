@@ -85,7 +85,7 @@ test('Pipecat explains denied microphone access', { skip: skipBrowser, timeout: 
   }
 });
 
-test('shared workbench imports models and submits edited settings without persisting keys', { skip: skipBrowser, timeout: 35_000 }, async () => {
+test('shared workbench imports models, persists keys locally, and submits edited settings', { skip: skipBrowser, timeout: 35_000 }, async () => {
   const browser = await chromium.launch({ executablePath, args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] });
   try {
     const page = await browser.newPage({ permissions: ['microphone'] });
@@ -145,12 +145,24 @@ test('shared workbench imports models and submits edited settings without persis
     await page.reload();
     await page.locator('#connect:enabled').waitFor();
     assert.equal(await page.locator('#llmModel').inputValue(), 'server-model');
-    assert.equal(await page.locator('#llmKey').inputValue(), '');
+    assert.equal(await page.locator('#llmKey').inputValue(), 'fake-llm-key');
     assert.equal(await page.locator('#pcMode').inputValue(), 'live');
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('llm-pipecat-workbench-keys-v1') || '{}')),
+      { llm: 'fake-llm-key', tts: 'fake-tts-key', asr: 'fake-asr-key' });
+    await page.locator('#poolTabs button[data-tab="tts"]').click();
+    assert.equal(await page.locator('#ttsKey').inputValue(), 'fake-tts-key');
+    assert.equal(await page.locator('#ttsModel').inputValue(), 'cosyvoice-v3-flash');
+    await page.locator('#poolTabs button[data-tab="asr"]').click();
+    assert.equal(await page.locator('#asrKey').inputValue(), 'fake-asr-key');
+    // 手改 Key 也要同步到当前资源池并跨刷新保留
+    await page.locator('#poolTabs button[data-tab="tts"]').click();
+    await page.locator('#ttsKey').fill('fake-tts-key-edited');
+    await page.reload();
+    await page.locator('#connect:enabled').waitFor();
+    await page.locator('#poolTabs button[data-tab="tts"]').click();
+    assert.equal(await page.locator('#ttsKey').inputValue(), 'fake-tts-key-edited');
     const stored = await page.evaluate(keys => Object.fromEntries(keys.map(key => [key, JSON.parse(localStorage.getItem(key))])), Object.keys(legacy));
     assert.deepEqual(stored, legacy);
-    const pipecatStorage = await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('llm-pipecat-workbench-')).map(key => localStorage.getItem(key)).join('\n'));
-    assert.doesNotMatch(pipecatStorage, /fake-(llm|tts|asr)-key/);
     for (const path of ['/voice.html', '/legacy/voice.html']) {
       assert.equal((await page.goto(`${base}${path}`)).status(), 200);
       assert.equal(await page.locator('#pcMode').isVisible(), false);
@@ -224,6 +236,64 @@ test('one-click import handles Breeze TTS and fetches account voices', { skip: s
     assert.equal(await page.locator('#ttsModel').inputValue(), 'breeze-tts-2');
     assert.equal(await page.locator('#ttsVoice').inputValue(), 'voc_0000');
     assert.equal(await page.locator('#ttsKind').inputValue(), 'breeze');
+    await page.reload();
+    await page.locator('#connect:enabled').waitFor();
+    await page.locator('#poolTabs button[data-tab="tts"]').click();
+    assert.equal(await page.locator('#ttsKey').inputValue(), 'brz_fake');
+    assert.equal(await page.locator('#ttsModel').inputValue(), 'breeze-tts-2');
+    await page.locator('#poolTabs button[data-tab="asr"]').click();
+    assert.equal(await page.locator('#asrKey').inputValue(), 'fake-asr-key');
+    await page.locator('#poolTabs button[data-tab="llm"]').click();
+    assert.equal(await page.locator('#llmKey').inputValue(), 'sk-browser');
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('restores keys for legacy Pipecat profiles that were saved without apiKey', { skip: skipBrowser, timeout: 30_000 }, async () => {
+  const browser = await chromium.launch({ executablePath });
+  try {
+    const page = await browser.newPage({ permissions: ['microphone'] });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(() => {
+      if (sessionStorage.getItem('seeded-legacy-keys')) return;
+      sessionStorage.setItem('seeded-legacy-keys', '1');
+      const set = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+      set('llm-pipecat-workbench-llm-v1', [{ id: 'l1', name: '旧通道', url: 'https://legacy.invalid/v1', model: 'legacy-model' }]);
+      set('llm-pipecat-workbench-tts-v1', [{ id: 't1', name: '旧 Breeze', kind: 'breeze', family: 'breeze',
+        model: 'breeze-tts-2', voice: 'voc_0001', url: 'https://api.breeze.blue', format: 'pcm', sampleRate: 24000 }]);
+      set('llm-pipecat-workbench-asr-v1', [{ id: 'a1', name: '旧实时', base: 'https://dashscope.aliyuncs.com',
+        model: 'paraformer-realtime-v2', langs: ['zh'] }]);
+      set('llm-pipecat-workbench-last-v1', { llmId: 'l1', ttsId: 't1', asrId: 'a1' });
+      set('llm-voice-keys-v1', { llm: 'legacy-llm-key', asr: 'legacy-asr-key' });
+      set('llm-tts-keys-v1', { breeze: 'legacy-brz-key' });
+    });
+    await page.goto(`${base}/pipecat-voice.html`);
+    await page.locator('#connect:enabled').waitFor();
+    assert.equal(await page.locator('#llmKey').inputValue(), 'legacy-llm-key');
+    await page.locator('#poolTabs button[data-tab="tts"]').click();
+    assert.equal(await page.locator('#ttsKey').inputValue(), 'legacy-brz-key');
+    await page.locator('#poolTabs button[data-tab="asr"]').click();
+    assert.equal(await page.locator('#asrKey').inputValue(), 'legacy-asr-key');
+    await page.reload();
+    await page.locator('#connect:enabled').waitFor();
+    assert.equal(await page.locator('#llmKey').inputValue(), 'legacy-llm-key');
+    await page.locator('#poolTabs button[data-tab="tts"]').click();
+    assert.equal(await page.locator('#ttsKey').inputValue(), 'legacy-brz-key');
+    await page.locator('#poolTabs button[data-tab="asr"]').click();
+    assert.equal(await page.locator('#asrKey').inputValue(), 'legacy-asr-key');
+    const stored = await page.evaluate(() => ({
+      keys: JSON.parse(localStorage.getItem('llm-pipecat-workbench-keys-v1') || '{}'),
+      llm: JSON.parse(localStorage.getItem('llm-pipecat-workbench-llm-v1') || '[]'),
+      tts: JSON.parse(localStorage.getItem('llm-pipecat-workbench-tts-v1') || '[]'),
+      asr: JSON.parse(localStorage.getItem('llm-pipecat-workbench-asr-v1') || '[]'),
+    }));
+    assert.deepEqual(stored.keys, { llm: 'legacy-llm-key', tts: 'legacy-brz-key', asr: 'legacy-asr-key' });
+    assert.equal(stored.llm[0].apiKey, 'legacy-llm-key');
+    assert.equal(stored.tts[0].apiKey, 'legacy-brz-key');
+    assert.equal(stored.asr[0].apiKey, 'legacy-asr-key');
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

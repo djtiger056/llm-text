@@ -108,12 +108,31 @@
   }
 
   function rememberKey(kind, value) {
-    if (pipecat) return;
     var m = storedKeys();
     var v = String(value == null ? '' : value).trim();
     if ((m[kind] || '') === v) return;
     m[kind] = v;
     safeSet(LS.keys, m);
+  }
+
+  /** 用户手改 Key 时同步写回当前资源池记录，避免刷新后又被旧 Key 覆盖 */
+  function persistKeyToActive(kind, value) {
+    var activeId = state['active' + kind.charAt(0).toUpperCase() + kind.slice(1)];
+    if (!activeId) return;
+    var v = String(value == null ? '' : value).trim();
+    var list = state[kind] || [];
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i] || list[i].id !== activeId) continue;
+      if ((list[i].apiKey || '') === v) return;
+      list[i].apiKey = v;
+      ({ llm: persistLlm, tts: persistTts, asr: persistAsr })[kind]();
+      return;
+    }
+  }
+
+  function editKey(kind, value) {
+    rememberKey(kind, value);
+    persistKeyToActive(kind, value);
   }
 
   function setKeyField(kind, value) {
@@ -125,9 +144,6 @@
   function pickKey(rec, kind) {
     var fromRec = rec && rec.apiKey ? String(rec.apiKey).trim() : '';
     if (fromRec) return fromRec;
-    // Pipecat 页的配置池不落盘 Key；回填同一条通道时保留当前输入框里的 Key，
-    // 否则点一下资源池/导入就把它清空，还得重新复制一遍。
-    if (pipecat) return ($(kind + 'Key').value || '').trim();
     var cur = ($(kind + 'Key').value || '').trim();
     if (cur) return cur;
     return storedKeys()[kind] || '';
@@ -221,16 +237,9 @@
     if (!Array.isArray(state.asr)) state.asr = [];
   }
 
-  function persistableProfile(record) {
-    if (!pipecat) return record;
-    var copy = Object.assign({}, record);
-    delete copy.apiKey;
-    return copy;
-  }
-
-  function persistLlm() { safeSet(LS.llm, state.llm.slice(0, 30).map(persistableProfile)); }
-  function persistTts() { safeSet(LS.tts, state.tts.slice(0, 30).map(persistableProfile)); }
-  function persistAsr() { safeSet(LS.asr, state.asr.slice(0, 30).map(persistableProfile)); }
+  function persistLlm() { safeSet(LS.llm, state.llm.slice(0, 30)); }
+  function persistTts() { safeSet(LS.tts, state.tts.slice(0, 30)); }
+  function persistAsr() { safeSet(LS.asr, state.asr.slice(0, 30)); }
 
   function renderPool() { renderList('llm'); renderList('tts'); renderList('asr'); }
 
@@ -3541,15 +3550,16 @@
       var key = $('asrKey').value.trim() || $('llmKey').value.trim() || $('ttsKey').value.trim();
       var src = $('asrKey').value.trim() ? '（已是当前值）' : ($('llmKey').value.trim() ? '来自 LLM' : ($('ttsKey').value.trim() ? '来自 TTS' : ''));
       if (!key) return toast('LLM / TTS 面板里也还没填 Key', true);
-      setKeyField('asr', key);
+      $('asrKey').value = key;
+      editKey('asr', key);
       toast('已填入 Key ' + src);
     });
 
-    // Key 填了就落盘，不用点「保存到资源池」也不会丢
+    // Key 填了就落盘（Pipecat 页也一样），不用点「保存到资源池」也不会丢
     ['llmKey', 'ttsKey', 'asrKey'].forEach(function (id) {
       var kind = id.slice(0, -3);
-      $(id).addEventListener('input', function () { rememberKey(kind, this.value); });
-      $(id).addEventListener('change', function () { rememberKey(kind, this.value); });
+      $(id).addEventListener('input', function () { editKey(kind, this.value); });
+      $(id).addEventListener('change', function () { editKey(kind, this.value); });
     });
 
     ['llmUrl', 'llmModel', 'thinkEnabled', 'thinkStyle', 'thinkEffort', 'thinkBudget'].forEach(function (id) {
@@ -3982,6 +3992,108 @@
     });
   }
 
+  function activePoolRecord(kind) {
+    var activeId = state['active' + kind.charAt(0).toUpperCase() + kind.slice(1)];
+    if (!activeId) return null;
+    var list = state[kind] || [];
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i].id === activeId) return list[i];
+    return null;
+  }
+
+  function legacyVoiceKey(kind) {
+    var m = safeGet('llm-voice-keys-v1', {}) || {};
+    return typeof m[kind] === 'string' ? m[kind].trim() : '';
+  }
+
+  /** 升级前 Pipecat 资源池会剥离 apiKey：首次打开新版时从已有本地来源补回一次 */
+  function sourcePipecatKey(kind, rec) {
+    if (!rec) return '';
+    var i, list, item;
+    if (kind === 'llm') {
+      list = safeGet('llm-channels-v1', []);
+      if (Array.isArray(list)) {
+        for (i = 0; i < list.length; i++) {
+          item = list[i];
+          if (item && item.apiKey && item.url === rec.url && item.model === rec.model) return String(item.apiKey).trim();
+        }
+      }
+      list = safeGet('llm-voice-llm-v1', []);
+      if (Array.isArray(list)) {
+        for (i = 0; i < list.length; i++) {
+          item = list[i];
+          if (item && item.apiKey && item.url === rec.url && item.model === rec.model) return String(item.apiKey).trim();
+        }
+      }
+      return legacyVoiceKey('llm');
+    }
+    if (kind === 'tts') {
+      var buckets = safeGet('llm-tts-keys-v1', {}) || {};
+      var provider = rec.kind === 'breeze' || /^breeze-/i.test(rec.model || '') ? 'breeze' : 'aliyun';
+      if (buckets[provider]) return String(buckets[provider]).trim();
+      var main = safeGet('llm-tts-config-v1', null);
+      if (main && main.apiKey && String(main.modelId || '') === String(rec.model || '')) return String(main.apiKey).trim();
+      list = safeGet('llm-voice-tts-v1', []);
+      if (Array.isArray(list)) {
+        for (i = 0; i < list.length; i++) {
+          item = list[i];
+          if (item && item.apiKey && item.url === rec.url && item.model === rec.model) return String(item.apiKey).trim();
+        }
+      }
+      return legacyVoiceKey('tts');
+    }
+    list = safeGet('llm-voice-asr-v1', []);
+    if (Array.isArray(list)) {
+      for (i = 0; i < list.length; i++) {
+        item = list[i];
+        if (item && item.apiKey && ((item.base && rec.base && item.base === rec.base) || (item.model && item.model === rec.model))) {
+          return String(item.apiKey).trim();
+        }
+      }
+    }
+    return legacyVoiceKey('asr');
+  }
+
+  function applyBackfillKey(kind, key) {
+    var value = String(key || '').trim();
+    if (!value || ($(kind + 'Key').value || '').trim()) return false;
+    $(kind + 'Key').value = value;
+    rememberKey(kind, value);
+    var rec = activePoolRecord(kind);
+    if (rec) {
+      rec.apiKey = value;
+      ({ llm: persistLlm, tts: persistTts, asr: persistAsr })[kind]();
+    }
+    return true;
+  }
+
+  function backfillPipecatKeys() {
+    if (!pipecat) return;
+    ['llm', 'tts', 'asr'].forEach(function (kind) {
+      if (($(kind + 'Key').value || '').trim()) return;
+      var rec = activePoolRecord(kind);
+      var key = sourcePipecatKey(kind, rec);
+      if (key) applyBackfillKey(kind, key);
+    });
+    // 旧版从服务端渠道导入的 LLM Key 可能只在 /api/channels
+    if (!($('llmKey').value || '').trim() && activePoolRecord('llm')) {
+      fetch('/api/channels', { cache: 'no-store' })
+        .then(function (response) { return response.ok ? response.json() : null; })
+        .then(function (result) {
+          if (!result || ($('llmKey').value || '').trim()) return;
+          var rec = activePoolRecord('llm');
+          if (!rec) return;
+          var list = result.records || [];
+          for (var i = 0; i < list.length; i++) {
+            var c = list[i];
+            if (c && c.apiKey && c.url === rec.url && c.model === rec.model) {
+              applyBackfillKey('llm', c.apiKey);
+              return;
+            }
+          }
+        }).catch(function () { /* 取不到时仍可手动填写/导入 */ });
+    }
+  }
+
   function initPipecat() {
     document.title = 'Pipecat 实时语音 · LLMText';
     $('btnImportLlm').textContent = '⇩ 导入 LLM 配置';
@@ -4008,6 +4120,7 @@
         renderLangChips();
       }
       restoreLast();
+      backfillPipecatKeys();
       if (!state.llm.length) applyLlm({ url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', maxTokens: 512 });
       if (!state.tts.length) applyTts({ url: 'https://dashscope.aliyuncs.com', kind: 'aliyun', model: 'cosyvoice-v3-flash', voice: 'longanyang' });
       if (!state.asr.length) newAsr();
