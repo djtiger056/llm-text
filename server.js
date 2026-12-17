@@ -2654,7 +2654,11 @@ function cloneUnsupportedHint(targetModel, status, message) {
 /**
  * POST /api/tts/voices
  * Body: { url, apiKey, family, prefix?, pageIndex?, pageSize? }
- * 返回: { ok, family, endpoint, totalCount, voices: [{ voiceId, status, gmtCreate, gmtModified, targetModel }] }
+ * 返回: { ok, family, endpoint, totalCount, voices: [{ voiceId, status, gmtCreate, gmtModified, targetModel }],
+ *         truncated?, warning? }
+ *
+ * 上游列表按 voice_id 升序分页，只拉第一页会把排在后面的新版音色漏掉；
+ * 这里从 pageIndex 起逐页取全，最多 1000 条（官方每账号自定义音色配额）。
  *
  * 上游按家族分两套（官方「声音复刻 HTTP API」）：
  *   Qwen-Audio-TTS / CosyVoice / Qwen-Audio-Realtime → model=voice-enrollment, action=list_voice
@@ -2784,55 +2788,110 @@ app.post('/api/tts/voices', async (req, res) => {
 
   const endpoint = normalizeCustomizationEndpoint(url);
   const isQwen = family === 'qwen-tts';
-  const input = isQwen
-    ? { action: 'list', page_index: pageIndex, page_size: pageSize }
-    : { action: 'list_voice', page_index: pageIndex, page_size: pageSize, ...(prefix ? { prefix } : {}) };
-  const body = { model: isQwen ? 'qwen-voice-enrollment' : 'voice-enrollment', input };
-
+  // 官方 list_voice / list 按页返回（实测按 voice_id 升序）。3.1 的复刻音色排在
+  // 大量 3.0 / realtime 旧音色之后，只取第一页（100 条）会误以为「拉取不到」。
+  // 这里逐页取全，上限取官方每账号自定义音色配额 1000。
+  const size = clampInt(pageSize, 1, 100, 100);
+  const maxVoices = clampInt(req.body.maxVoices, size, 1000, 1000);
+  const startPage = Math.max(0, Math.trunc(Number(pageIndex) || 0));
+  const maxPages = Math.ceil(maxVoices / size) + 1;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
+  const timer = setTimeout(() => controller.abort(), 60000);
   try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
-    clearTimeout(timer);
-    const json = await response.json().catch(() => null);
+    const voices = [];
+    const seen = new Set();
+    let page = startPage;
+    let total = 0;
+    let warning = '';
+    let complete = false;
+    let pages = 0;
 
-    if (!response.ok || !json) {
-      const bizMsg = json ? extractTtsError(json) : null;
-      let hint = '';
-      if (response.status === 404 && /dashscope(-intl)?\.aliyuncs\.com/i.test(endpoint)) {
-        hint = '；若持续 404，可改用业务空间专属域名（如 {WorkspaceId}.cn-beijing.maas.aliyuncs.com）';
+    while (pages < maxPages && voices.length < maxVoices) {
+      const input = isQwen
+        ? { action: 'list', page_index: page, page_size: size }
+        : { action: 'list_voice', page_index: page, page_size: size, ...(prefix ? { prefix } : {}) };
+      const body = { model: isQwen ? 'qwen-voice-enrollment' : 'voice-enrollment', input };
+      let response;
+      let json;
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        json = await response.json().catch(() => null);
+      } catch (err) {
+        if (voices.length) {
+          warning = `第 ${page + 1} 页拉取失败（${err.name === 'AbortError' ? '超时' : err.message}），已返回前 ${voices.length} 个音色`;
+          break;
+        }
+        throw err;
       }
-      return res.status(502).json({ error: `上游返回 HTTP ${response.status}${bizMsg ? ' · ' + bizMsg : ''}${hint}` });
+
+      if (!response.ok || !json) {
+        const bizMsg = json ? extractTtsError(json) : null;
+        if (voices.length) {
+          warning = `第 ${page + 1} 页拉取失败（HTTP ${response.status}${bizMsg ? ' · ' + bizMsg : ''}），已返回前 ${voices.length} 个音色`;
+          break;
+        }
+        let hint = '';
+        if (response.status === 404 && /dashscope(-intl)?\.aliyuncs\.com/i.test(endpoint)) {
+          hint = '；若持续 404，可改用业务空间专属域名（如 {WorkspaceId}.cn-beijing.maas.aliyuncs.com）';
+        }
+        return res.status(502).json({ error: `上游返回 HTTP ${response.status}${bizMsg ? ' · ' + bizMsg : ''}${hint}` });
+      }
+      const bizErr = extractTtsError(json);
+      if (bizErr) {
+        if (voices.length) {
+          warning = `第 ${page + 1} 页拉取失败（${bizErr}），已返回前 ${voices.length} 个音色`;
+          break;
+        }
+        return res.status(502).json({ error: bizErr });
+      }
+
+      const output = json.output || {};
+      total = Math.max(total, Number(output.total_count) || 0);
+      const list = Array.isArray(output.voice_list) ? output.voice_list : [];
+      const effectiveSize = clampInt(output.page_size, 1, 100, size);
+      let added = 0;
+      for (const v of list) {
+        const voiceId = String(v.voice_id || v.voice || '');
+        if (!voiceId || seen.has(voiceId)) continue;
+        seen.add(voiceId);
+        voices.push({
+          voiceId,
+          status: String(v.status || ''),
+          gmtCreate: String(v.gmt_create || ''),
+          gmtModified: String(v.gmt_modified || ''),
+          targetModel: String(v.target_model || '').trim() || inferCloneTargetModel(voiceId)
+        });
+        added++;
+        if (voices.length >= maxVoices) break;
+      }
+      pages++;
+      const lastPage = !list.length || list.length < effectiveSize
+        || (total > 0 && (page + 1) * effectiveSize >= total);
+      page++;
+      if (lastPage) { complete = true; break; }
+      if (!added) { complete = true; break; }
     }
-    const bizErr = extractTtsError(json);
-    if (bizErr) return res.status(502).json({ error: bizErr });
 
-    const output = json.output || {};
-    const list = Array.isArray(output.voice_list) ? output.voice_list : [];
-    const voices = list.map((v) => ({
-      voiceId: String(v.voice_id || v.voice || ''),
-      status: String(v.status || ''),
-      gmtCreate: String(v.gmt_create || ''),
-      gmtModified: String(v.gmt_modified || ''),
-      targetModel: String(v.target_model || '').trim() || inferCloneTargetModel(v.voice_id)
-    })).filter((v) => v.voiceId);
-
+    const truncated = total > 0 ? total > voices.length : !complete;
     res.json({
       ok: true,
       family,
       endpoint: endpoint.replace(/^https?:\/\//, ''),
-      totalCount: Number(output.total_count) || voices.length,
+      totalCount: total || voices.length,
+      ...(truncated ? { truncated: true } : {}),
+      ...(warning ? { warning } : {}),
       voices
     });
   } catch (err) {
-    clearTimeout(timer);
-    const msg = err.name === 'AbortError' ? '请求超时（30s）' : (err && err.message ? err.message : String(err));
+    const msg = err.name === 'AbortError' ? '请求超时（60s）' : (err && err.message ? err.message : String(err));
     res.status(502).json({ error: '拉取复刻音色失败：' + msg });
+  } finally {
+    clearTimeout(timer);
   }
 });
 

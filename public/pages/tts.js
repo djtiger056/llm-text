@@ -205,6 +205,15 @@
       return String(id || '').replace('qwen-audio-', 'q-a-').replace('cosyvoice-', 'cv-');
     }
 
+    /** 同模型的复刻音色排前面，翻页拉全后旧音色不会把当前模型音色挤到列表末尾 */
+    function sortClonedForModel(list) {
+      return list.slice().sort((a, b) => {
+        const am = inferClonedTarget(a);
+        const bm = inferClonedTarget(b);
+        return Number(!!am && am !== state.modelId) - Number(!!bm && bm !== state.modelId);
+      });
+    }
+
     function renderVoiceList() {
       const groups = voiceGroups();
       const isBreeze = state.family === 'breeze';
@@ -218,9 +227,9 @@
 
       // 账号音色：未被过滤或正选中分组时显示
       if (state.cloned.length && (!state.groupFilter || state.groupFilter === CLONED_GROUP)) {
-        state.cloned
+        sortClonedForModel(state.cloned
           .filter((v) => !kw || [v.voiceId, v.name, v.status, v.language, v.accent, v.description]
-            .filter(Boolean).join(' ').toLowerCase().indexOf(kw) >= 0)
+            .filter(Boolean).join(' ').toLowerCase().indexOf(kw) >= 0))
           .forEach((v) => {
             total += 1;
             const st = isBreeze ? null : (CLONED_STATUS[v.status] || { label: v.status || '未知', cls: '' });
