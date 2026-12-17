@@ -410,15 +410,57 @@
   }
   .pc-only, .voice-pipecat .legacy-only { display:none !important; }
   .voice-pipecat .pc-only:not([hidden]) { display:revert !important; }
-  .voice-pipecat #pcMetrics { display:grid !important; }
-  .voice-pipecat .pc-actions { display:flex !important; flex-wrap:wrap; gap:6px; align-items:center; margin:6px 0; }
+  .voice-pipecat .pc-actions:not([hidden]) { display:flex !important; flex-wrap:wrap; gap:6px; align-items:center; margin:6px 0; }
   .pc-fieldset { min-width:0; margin:0; padding:0; border:0; }
   #pcRemote { display:block; width:100%; height:34px; margin-top:8px; }
+  #pcTextForm[hidden] { display:none; }
   #pcError { color:var(--danger); margin-top:6px; overflow-wrap:anywhere; }
   #pcImportDialog { background:var(--bg-secondary); color:var(--text-primary); border:1px solid var(--glass-border); border-radius:10px; padding:16px; width:min(520px, 92vw); }
   #pcImportDialog::backdrop { background:rgba(0,0,0,.65); }
   #pcImportItems { display:grid; gap:6px; max-height:55vh; overflow:auto; margin:10px 0; }
   #pcImportItems button { text-align:left; white-space:normal; }
+
+  /* ---------- Pipecat 通话面板 ---------- */
+  .pc-monitor { margin:10px 0; padding:10px; background:rgba(0,0,0,.14); border:1px solid var(--glass-border); border-radius:var(--radius-sm); }
+  .pc-monitor-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px 8px; margin-bottom:8px; }
+  #pcState { color:var(--text-secondary); overflow-wrap:anywhere; }
+  #pcTurnState { font-size:.77rem; font-weight:600; color:var(--accent-light); overflow-wrap:anywhere; }
+  #pcTurnState[data-phase="interrupted"], #pcTurnState[data-phase="eou"] { color:var(--warning); }
+  #pcTurnState[data-phase="error"] { color:var(--danger); }
+  .pc-signal-flow { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px; list-style:none; margin:0 0 8px; }
+  .pc-signal-flow li { padding:4px 2px; text-align:center; font-size:.64rem; color:var(--text-muted); border:1px solid var(--glass-border); border-radius:6px; }
+  .pc-signal-flow li[aria-current="step"] { color:var(--accent-light); background:rgba(50,197,210,.12); border-color:rgba(50,197,210,.4); font-weight:600; }
+  .pc-traces { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .pc-trace { min-width:0; padding:7px 8px 5px; border:1px solid var(--glass-border); border-radius:8px; background:rgba(0,0,0,.15); }
+  .pc-trace figcaption { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:2px 6px; color:var(--text-secondary); font-size:.68rem; }
+  .pc-trace figcaption b { color:var(--info); font-weight:600; }
+  .pc-trace.reply figcaption b { color:#a5b4fc; }
+  .pc-trace figcaption span { font: .62rem var(--font-mono); }
+  .pc-trace canvas { width:100%; height:48px; display:block; background:linear-gradient(transparent calc(50% - .5px), var(--glass-border) 50%, transparent calc(50% + .5px)); }
+  .pc-meter-label { font-size:.65rem; color:var(--text-secondary); }
+  .pc-vad .hf-bar { flex-wrap:wrap; }
+  .pc-vad .vm { grid-template-columns:76px minmax(0,1fr) 54px; }
+  .pc-timeline { margin:10px 0 9px; padding:8px; border:1px solid var(--glass-border); border-radius:var(--radius-sm); }
+  .pc-timeline .sec-head { margin-bottom:6px; }
+  .pc-lane-row { display:grid; grid-template-columns:44px minmax(0,1fr) 62px; align-items:center; gap:6px; margin:5px 0; color:var(--text-secondary); font-size:.65rem; }
+  .pc-lane-row b { font: .65rem var(--font-mono); text-align:right; }
+  .pc-lane-track { position:relative; height:7px; border-radius:4px; overflow:hidden; background:var(--glass-border); }
+  .pc-lane-track i { position:absolute; top:0; bottom:0; min-width:2px; border-radius:4px; background:var(--accent); }
+  .pc-lane-row[data-phase="llm"] i { background:#a5b4fc; }
+  .pc-lane-row[data-phase="tts"] i { background:#fbbf24; }
+  .pc-lane-row[data-phase="output"] i { background:var(--success); }
+  .pc-lane-track i[data-open="true"] { opacity:.6; }
+  .pc-diagnostics .metrics { margin:3px 0 7px; }
+  .voice-pipecat .metric-card .m-label { white-space:normal; }
+  .voice-pipecat .metric-card .m-value { overflow-wrap:anywhere; }
+  .m-value.pc-label-value { font-family:inherit; font-size:.72rem; line-height:1.45; }
+  @media (max-width:1180px) {
+    .voice-pipecat .voice-grid > .col:nth-child(2) { order:-1; }
+  }
+  @media (max-width:440px) {
+    .pc-traces { grid-template-columns:1fr; gap:5px; }
+    .pc-trace canvas { height:34px; }
+  }
 </style>
 <link rel="stylesheet" href="/ui/workbench.css" data-ui-style="workbench.css">
 <!-- Load shell styles before first paint; dynamic CSS caused oversized filled SVG flashes. -->
@@ -550,7 +592,7 @@
           </div>
           <div class="field"><label class="lbl" for="ttsUrl">API 地址</label><input type="text" id="ttsUrl" class="mono" placeholder="https://dashscope.aliyuncs.com"></div>
           <div class="row2">
-            <div class="field"><label class="lbl" for="ttsKey">API Key</label><input type="password" id="ttsKey" class="mono" placeholder="sk-..."></div>
+            <div class="field"><label class="lbl" for="ttsKey">API Key</label><input type="password" id="ttsKey" class="mono" autocomplete="off" placeholder="sk-..." title="保存在当前浏览器。已保存通道各自使用自己的 Key"></div>
             <div class="field"><label class="lbl" for="ttsModel">模型</label><input type="text" id="ttsModel" class="mono" list="ttsModelOptions" placeholder="qwen-audio-3.1-tts-flash"></div>
           </div>
           <datalist id="ttsModelOptions">
@@ -585,11 +627,16 @@
           <div class="row3">
             <div class="field"><label class="lbl" for="ttsPitch">音调</label><input type="number" id="ttsPitch" value="1" min="0.5" max="2" step="0.05"></div>
             <div class="field"><label class="lbl" for="ttsVolume">音量</label><input type="number" id="ttsVolume" value="50" min="0" max="100"></div>
-            <div class="field legacy-only"><label class="lbl" for="ttsPlacement">参数位置</label>
+            <div class="field legacy-only" id="ttsPlacementField"><label class="lbl" for="ttsPlacement">参数位置</label>
               <select id="ttsPlacement"><option value="input">input</option><option value="parameters">parameters</option></select>
             </div>
           </div>
-          <div class="field legacy-only"><label class="lbl" for="ttsInstruction">instruction（≤100 字）</label><input type="text" id="ttsInstruction" placeholder="用温柔的语气，语速稍慢"></div>
+          <div class="field legacy-only" id="ttsInstructionField"><label class="lbl" id="ttsInstructionLabel" for="ttsInstruction">instruction（≤100 字）</label><input type="text" id="ttsInstruction" placeholder="用温柔的语气，语速稍慢"></div>
+          <div class="row2 pc-only" id="ttsBreezeFields" hidden>
+            <div class="field"><label class="lbl" for="ttsBreezeLanguage">合成语种</label><input type="text" id="ttsBreezeLanguage" maxlength="2" placeholder="留空自动识别，如 zh、en"></div>
+            <div class="field"><label class="lbl" for="ttsBreezeGuidance">指导强度</label><input type="number" id="ttsBreezeGuidance" min="1" max="10" step="0.1" value="1"></div>
+          </div>
+          <p class="sec-note pc-only" id="ttsBreezeRouteHint" hidden></p>
           <button class="btn btn-block" id="btnSaveTts" style="margin-top:9px">💾 保存到资源池</button>
         </div>
 
@@ -621,6 +668,7 @@
           <div class="field legacy-only"><label class="lbl" for="asrContext">额外上下文（可选，≤400 字，如人名/产品词）</label><textarea id="asrContext" rows="2" placeholder="零风、LingFeng、百炼…"></textarea></div>
           <div class="field pc-only" id="pcVocabulary"><label class="lbl" for="asrVocabularyId">预编译热词表 ID</label><input id="asrVocabularyId" class="mono"></div>
           <div class="field" id="voiceHotWords"><label class="lbl" for="asrHotWords">热词（逗号分隔，权重 5，≤50 个）</label><input type="text" id="asrHotWords" class="mono" placeholder="零风,阿勒泰"></div>
+          <label class="check pc-only" title="明确的长语音遇到流式超时、断流或空转写时，最多尝试一次百炼文件转写；可能产生额外识别费用"><input type="checkbox" id="pcAsrFallback" checked>流式识别失败时尝试文件转写</label>
           <div style="display:flex;gap:12px;flex-wrap:wrap;margin:2px 0 2px">
             <label class="check legacy-only"><input type="checkbox" id="asrDiarization">说话人分离</label>
             <label class="check legacy-only"><input type="checkbox" id="asrKeepDialect">保留方言</label>
@@ -676,6 +724,14 @@
           <label class="check"><input type="checkbox" id="skipTts">只跑文本（不合成）</label>
           <label class="check legacy-only"><input type="checkbox" id="saveAudio" checked>存本轮回复音频</label>
           <label class="check pc-only"><input type="checkbox" id="pcSaveAudio">保存本会话逐轮 WAV</label>
+          <div class="field pc-only">
+            <label class="lbl" for="pcBreezeBuffer">Breeze 播放缓冲</label>
+            <select id="pcBreezeBuffer">
+              <option value="fast">低延迟 · 160 ms</option>
+              <option value="balanced" selected>均衡 · 500 ms</option>
+              <option value="stable">稳播 · 650 ms</option>
+            </select>
+          </div>
         </div>
         <div class="run-bar">
           <div class="status-dot" id="statusDot"></div>
@@ -725,11 +781,22 @@
         <div class="vad-events" id="vadEvents"></div>
         <div class="sec-note" id="vadStatus" style="margin-top:4px">检测中…</div>
         </div>
+        <div class="pc-only pc-vad">
+          <div class="hf-bar">
+            <span class="vad-pill" id="pcVadPill" data-state="IDLE">待连接</span>
+            <span class="pc-meter-label" id="pcVadGate">服务端 VAD</span>
+          </div>
+          <div class="vad-meters">
+            <div class="vm"><span>语音概率</span><div class="vm-track"><i id="pcVadProbBar"></i></div><b id="pcVadProb">—</b></div>
+            <div class="vm"><span>音量 / 门槛</span><div class="vm-track"><i class="vol" id="pcVadRmsBar"></i><em id="pcVadThresholdBar" hidden></em></div><b id="pcVadRms">—</b></div>
+          </div>
+          <div class="sec-note" id="pcVadThreshold">黄线表示开口音量门槛</div>
+        </div>
         <details class="fold" style="margin-top:6px">
           <summary id="vadSettings">VAD <span class="legacy-only">/ EoU</span> 参数</summary>
           <div class="row2" style="margin-top:7px">
             <div class="field"><label class="lbl" for="vadThresh">语音概率阈值</label><input type="number" id="vadThresh" value="0.45" min="0.2" max="0.9" step="0.01"></div>
-            <div class="field"><label class="lbl" for="vadVolume">音量阈值<span class="legacy-only">（RMS）</span></label><input type="number" id="vadVolume" value="0.015" min="0.005" max="0.08" step="0.001"></div>
+            <div class="field"><label class="lbl" for="vadVolume">音量阈值（RMS）</label><input type="number" id="vadVolume" value="0.015" min="0.005" max="0.08" step="0.001"></div>
           </div>
           <div class="row2">
             <div class="field"><label class="lbl" for="vadStartMs">开口确认（ms）</label><input type="number" id="vadStartMs" value="280" min="100" max="800" step="10"></div>
@@ -740,8 +807,13 @@
             <label class="check legacy-only"><input type="checkbox" id="vadAgc" checked>AGC 自动增益</label>
             <label class="check legacy-only"><input type="checkbox" id="vadDynFloor" checked>动态底噪</label>
           </div>
-          <label class="check pc-only"><input type="checkbox" id="pcBargeIn" checked>开口打断当前回答</label>
+          <div class="field pc-only"><label class="lbl" for="pcBargeInConfirmMs">播放期开口确认（ms）</label><input type="number" id="pcBargeInConfirmMs" value="320" min="160" max="1200" step="10"></div>
+          <label class="check pc-only"><input type="checkbox" id="pcBargeIn" checked>确认插话后打断当前回答</label>
+          <label class="check pc-only"><input type="checkbox" id="pcEou" checked>没说完时等待续说</label>
+          <div class="field pc-only"><label class="lbl" for="pcEouWaitMs">续说窗口（ms）</label><input type="number" id="pcEouWaitMs" value="900" min="400" max="1800" step="50"></div>
+          <label class="check pc-only"><input type="checkbox" id="pcVadDynamic" checked>动态底噪</label>
           <label class="check pc-only"><input type="checkbox" id="pcAgc" checked>麦克风自动增益</label>
+          <div class="sec-note pc-only">播放时提高开口门槛，实时转写确认插话才打断。像「因为……」这类没说完的话可在闭口后续说，完整短句不额外等待。</div>
           <div class="sec-note legacy-only">闭口确认越长越不容易被自然停顿截断，但每轮多等这么久；语义没说完时 EoU 会再等 1.5s 给你续说。</div>
         </details>
       </section>
@@ -767,7 +839,30 @@
             <button class="btn btn-sm" id="interrupt" disabled>打断回答</button>
             <button class="btn btn-sm btn-danger" id="end" disabled>结束</button>
           </div>
-          <div class="sec-note" id="pcState" role="status">未连接</div>
+          <div class="pc-monitor">
+            <div class="pc-monitor-head">
+              <span class="sec-note" id="pcState" role="status">未连接</span>
+              <span id="pcTurnState" role="status" hidden></span>
+            </div>
+            <ol class="pc-signal-flow" id="pcSignalFlow" aria-label="对话阶段">
+              <li data-step="listen">聆听</li><li data-step="asr">识别</li><li data-step="llm">生成</li>
+              <li data-step="tts">合成</li><li data-step="play">播放</li>
+            </ol>
+            <div class="pc-traces">
+              <figure class="pc-trace">
+                <figcaption><b>麦克风</b><span id="pcMicLevel">—</span></figcaption>
+                <canvas id="pcMicWave" aria-label="麦克风输入波形" role="img"></canvas>
+              </figure>
+              <figure class="pc-trace reply">
+                <figcaption><b>回复回传</b><span id="pcOutputLevel">—</span></figcaption>
+                <canvas id="pcOutputWave" aria-label="WebRTC 回复音频波形" role="img"></canvas>
+              </figure>
+            </div>
+          </div>
+          <form id="pcTextForm" class="pc-actions" hidden>
+            <input type="text" id="pcText" aria-label="输入一条文字消息" placeholder="输入文字测试 LLM 和语音回复" maxlength="2000" autocomplete="off" style="flex:1;min-width:12ch" disabled>
+            <button class="btn btn-sm" id="pcSendText" disabled>发送</button>
+          </form>
           <div id="pcError" role="alert" hidden></div>
           <audio id="pcRemote" autoplay controls></audio>
           <div class="pc-actions">
@@ -823,10 +918,10 @@
         </div>
 
         <div class="metrics">
-          <div class="metric-card"><div class="m-label">ASR 识别</div><div class="m-value" id="m-asr">—</div></div>
+          <div class="metric-card"><div class="m-label"><span class="legacy-only">ASR 识别</span><span class="pc-only">VAD 停说到转写</span></div><div class="m-value" id="m-asr">—</div></div>
           <div class="metric-card"><div class="m-label">LLM TTFT</div><div class="m-value" id="m-llm-ttft">—</div></div>
           <div class="metric-card legacy-only"><div class="m-label">首句切分</div><div class="m-value" id="m-first-sent">—</div></div>
-          <div class="metric-card"><div class="m-label">服务端首块音频</div><div class="m-value" id="m-server-ttfa">—</div></div>
+          <div class="metric-card"><div class="m-label"><span class="legacy-only">服务端首块音频</span><span class="pc-only" title="从开始合成到服务端推送首块 PCM，含合成连接和预缓冲">TTS 启动 → 首 PCM</span></div><div class="m-value" id="m-server-ttfa">—</div></div>
           <div class="metric-card legacy-only"><div class="m-label">端到端首音</div><div class="m-value v-accent" id="m-e2e">—</div></div>
           <div class="metric-card legacy-only"><div class="m-label">首句合成耗时</div><div class="m-value" id="m-first-gap">—</div></div>
           <div class="metric-card legacy-only"><div class="m-label">句均 TTS TTFA</div><div class="m-value" id="m-tts-ttfa">—</div></div>
@@ -835,15 +930,59 @@
           <div class="metric-card legacy-only"><div class="m-label">欠载次数</div><div class="m-value" id="m-underrun">—</div></div>
           <div class="metric-card"><div class="m-label">总耗时</div><div class="m-value" id="m-total">—</div></div>
           <div class="metric-card legacy-only"><div class="m-label">Tokens</div><div class="m-value" id="m-tokens">—</div></div>
+          <div class="metric-card pc-only"><div class="m-label" id="pcPcmLabel" title="从服务端 VAD 确认停说（或收到文字）到推送首块 PCM">停说 → 首 PCM</div><div class="m-value" id="pcSpeechToPcm">—</div></div>
+          <div class="metric-card pc-only"><div class="m-label" id="pcBrowserFirstLabel" title="浏览器收到停说事件（或发送文字）到检测到回传音频，不含硬件扬声器延迟">浏览器首音</div><div class="m-value v-accent" id="pcBrowserFirst">—</div></div>
         </div>
 
         <div class="warn-list" id="warnList"></div>
 
-        <div class="metrics pc-only" id="pcMetrics">
-          <div class="metric-card"><div class="m-label">WebRTC 建连</div><div class="m-value" id="pcSignal">—</div></div>
-          <div class="metric-card"><div class="m-label">VAD 停说到首 PCM</div><div class="m-value" id="pcSpeechToPcm">—</div></div>
-          <div class="metric-card"><div class="m-label">浏览器检测到音频</div><div class="m-value" id="pcAudioDetected">—</div></div>
-          <div class="metric-card"><div class="m-label">打断到输出停止</div><div class="m-value" id="pcStopped">—</div></div>
+        <div class="pc-timeline pc-only" id="pcTimeline">
+          <div class="sec-head"><span class="sec-title">阶段时间线</span><span class="sec-note" id="pcTimelineScale">轮次起点 · 服务端</span></div>
+          <div class="pc-lane-row" data-phase="asr"><span>ASR</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="llm"><span>LLM</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="tts"><span>TTS</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="output"><span>输出</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="sec-note">各阶段可重叠；输出指服务端传输，不代表扬声器已经出声。</div>
+        </div>
+        <div class="pc-diagnostics pc-only" id="pcMetrics">
+          <details class="fold" open>
+            <summary>识别与续说</summary>
+            <div class="metrics">
+              <div class="metric-card"><div class="m-label">ASR 建连</div><div class="m-value" id="pcAsrConnect">—</div></div>
+              <div class="metric-card"><div class="m-label" title="确认开口到第一个流式部分转写">ASR 首次出字</div><div class="m-value" id="pcAsrPartial">—</div></div>
+              <div class="metric-card"><div class="m-label">ASR 收尾</div><div class="m-value" id="pcAsrFinish">—</div></div>
+              <div class="metric-card"><div class="m-label">识别路径</div><div class="m-value pc-label-value" id="pcAsrRoute">—</div></div>
+              <div class="metric-card"><div class="m-label">文件回退</div><div class="m-value" id="pcAsrFallbackMs">—</div></div>
+              <div class="metric-card"><div class="m-label">续说等待 / 合并</div><div class="m-value pc-label-value" id="pcEouMetric">—</div></div>
+              <div class="metric-card"><div class="m-label" title="服务端从确认候选开口到确认有效插话，不含停播等待">开口 → 插话确认</div><div class="m-value" id="pcBargeAccepted">—</div></div>
+            </div>
+          </details>
+          <details class="fold" open>
+            <summary>生成与合成</summary>
+            <div class="metrics">
+              <div class="metric-card"><div class="m-label">LLM 完整生成</div><div class="m-value" id="pcLlmTotal">—</div></div>
+              <div class="metric-card"><div class="m-label">输出字符</div><div class="m-value" id="pcTextChars">—</div></div>
+              <div class="metric-card"><div class="m-label" title="从 LLM 请求到首段可合成文本就绪；Breeze 等完整回复">合成文本就绪</div><div class="m-value" id="pcTtsTextReady">—</div></div>
+              <div class="metric-card"><div class="m-label">合成路径</div><div class="m-value pc-label-value" id="pcTtsRoute">—</div></div>
+              <div class="metric-card"><div class="m-label">TTS 等待连接</div><div class="m-value" id="pcTtsSetup">—</div></div>
+              <div class="metric-card"><div class="m-label">文本 → 上游 PCM</div><div class="m-value" id="pcTtsUpstream">—</div></div>
+              <div class="metric-card"><div class="m-label">播放预缓冲</div><div class="m-value" id="pcTtsBuffer">—</div></div>
+              <div class="metric-card"><div class="m-label" title="含连接等待及输出节流，不是纯上游推理时间">TTS 到输出提交</div><div class="m-value" id="pcTtsTotal">—</div></div>
+              <div class="metric-card"><div class="m-label" title="已送给传输层的音频样本长度，不是听到的时长">输出音频时长</div><div class="m-value" id="pcPcmDuration">—</div></div>
+              <div class="metric-card"><div class="m-label" title="仅 Breeze 路径，服务端估算，不是浏览器欠载次数">估算重缓冲</div><div class="m-value" id="pcRebuffers">—</div></div>
+            </div>
+          </details>
+          <details class="fold">
+            <summary>WebRTC 与播放</summary>
+            <div class="metrics">
+              <div class="metric-card"><div class="m-label">WebRTC 建连</div><div class="m-value" id="pcSignal">—</div></div>
+              <div class="metric-card"><div class="m-label" title="浏览器收到服务端首 PCM 事件到检测到回传声音">首帧事件 → 检测</div><div class="m-value" id="pcAudioDetected">—</div></div>
+              <div class="metric-card"><div class="m-label" title="最近一次打断到服务端确认输出结束，不含设备缓冲">打断 → 输出停止</div><div class="m-value" id="pcStopped">—</div></div>
+              <div class="metric-card"><div class="m-label">网络 RTT</div><div class="m-value" id="pcRtcRtt">—</div></div>
+              <div class="metric-card"><div class="m-label">回传抖动</div><div class="m-value" id="pcRtcJitter">—</div></div>
+              <div class="metric-card"><div class="m-label" title="WebRTC 接收音频流的累计丢包">回传丢包</div><div class="m-value" id="pcRtcLoss">—</div></div>
+            </div>
+          </details>
         </div>
         <div class="legend legacy-only">
           <span><em style="background:#78e2e9"></em>首句切分</span>
@@ -960,6 +1099,7 @@
 
 <script src="/shared.js"></script>
 <script src="/tts-voices.js"></script>
+<script src="/tts-credentials.js"></script>
 <script src="/vad.js"></script>
 <script src="/voice.js"></script>
   <script src="/ui/icons.js" defer></script>

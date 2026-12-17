@@ -21,6 +21,17 @@ class Turn:
         self.started = datetime.now(timezone.utc).isoformat()
         self.events = []
         self.marks = {}
+        self.reply_text = None
+        self.continuations = 0
+        self.eou_wait_ms = 0
+        self.asr_route = None
+        self.asr_fallback_reason = None
+        self.tts_rebuffers = None
+        self.tts_route = None
+        self.tts_connection = None
+        self.tts_fallback_reason = None
+        self.output_samples = 0
+        self.output_rate = None
         self.audio = {"user": bytearray(), "assistant": bytearray()} if save_audio else None
 
     def ms(self):
@@ -42,11 +53,42 @@ class Turn:
             ("firstPartialMs", None, "partial"), ("asrFinalMs", None, "final"),
             ("asrUpstreamMs", "asrStart", "final"), ("llmTtftMs", "llmStart", "delta"),
             ("llmTotalMs", "llmStart", "llmFinal"), ("ttsFirstPcmMs", "ttsStart", "audio"),
+            ("llmToTtsTextReadyMs", "llmStart", "ttsStart"),
+            ("ttsUpstreamFirstPcmMs", "ttsStart", "upstreamPcm"),
+            ("speechEndToAsrMs", "speechEnd", "final"), ("asrConnectMs", "asrStart", "asrReady"),
+            ("asrFinishToFinalMs", "asrFinishSent", "final"),
+            ("asrFallbackMs", "asrFallbackStart", "asrFallbackEnd"),
+            ("ttsSetupWaitMs", "ttsSetupWaitStart", "ttsSetupWaitEnd"),
+            ("ttsTextToPcmMs", "ttsText", "upstreamPcm"), ("ttsPrebufferMs", "upstreamPcm", "audio"),
+            ("textSubmitToPcmMs", "textSubmit", "audio"),
             ("ttsTotalMs", "ttsStart", "ttsDone"), ("speechEndToPcmMs", "speechEnd", "audio"),
+            ("bargeInAcceptedMs", None, "bargeIn"),
             ("interruptToOutputStoppedMs", "interrupt", "outputStopped"),
         ):
             if end in self.marks and (start is None or start in self.marks):
                 result[name] = round(self.marks[end] - self.marks.get(start, 0), 1)
+        if self.tts_route is not None:
+            result["ttsRoute"] = self.tts_route
+        if self.tts_connection is not None:
+            result["ttsConnection"] = self.tts_connection
+        if self.tts_fallback_reason is not None:
+            result["ttsFallbackReason"] = self.tts_fallback_reason
+        if self.tts_rebuffers is not None:
+            result["ttsEstimatedRebuffers"] = self.tts_rebuffers
+        if self.asr_route is not None:
+            result.update(asrRoute=self.asr_route, continuations=self.continuations, eouWaitMs=self.eou_wait_ms)
+        if self.asr_fallback_reason is not None:
+            result["asrFallbackReason"] = self.asr_fallback_reason
+        if self.reply_text is not None:
+            result["assistantTextChars"] = len(self.reply_text)
+        if self.output_rate:
+            result["assistantPcmMs"] = round(self.output_samples * 1000 / self.output_rate, 1)
+        phases = {name: [self.marks[start], self.marks.get(end)] for name, start, end in (
+            ("asr", "asrStart", "final"), ("llm", "llmStart", "llmFinal"),
+            ("tts", "ttsStart", "ttsDone"), ("output", "audio", "outputStopped"),
+        ) if start in self.marks}
+        if phases:
+            result["phaseTimes"] = phases
         return result
 
 
@@ -64,13 +106,13 @@ class Events:
         if config.get("vad"):
             self.config["vad"] = config["vad"]
         if config["mode"] == "live":
-            for key in ("split", "skipTts", "memoryTurns"):
+            for key in ("split", "skipTts", "memoryTurns", "breezeBuffer"):
                 if key in config:
                     self.config[key] = config[key]
         for provider in ("asr", "llm", "tts"):
             if provider in config:
                 self.config[provider] = {key: config[provider][key] for key in
-                                         ("provider", "model", "voice", "rate", "pitch", "volume", "languages", "temperature", "maxTokens", "timeoutSec", "thinkingParams")
+                                         ("provider", "model", "voice", "rate", "pitch", "volume", "languages", "temperature", "maxTokens", "timeoutSec", "thinkingParams", "fileFallback")
                                          if key in config[provider]}
         self.secrets = sorted({value["apiKey"] for value in config.values() if isinstance(value, dict) and value.get("apiKey")},
                               key=len, reverse=True)
@@ -89,8 +131,10 @@ class Events:
     def send(self, event, data, turn=None):
         envelope = {"type": event, "sessionId": self.session_id, "turnId": turn.id if turn else None,
                     "timestamp": time.time_ns() // 1_000_000, "data": self.redact(data)}
-        if turn and len(turn.events) < 2000:
-            turn.events.append({**envelope, "elapsedMs": turn.ms()})
+        if turn:
+            envelope["elapsedMs"] = turn.ms()
+            if len(turn.events) < 2000:
+                turn.events.append(envelope)
         self.connection.send_app_message(envelope)
 
     def finish(self, turn, status):

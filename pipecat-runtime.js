@@ -1,6 +1,6 @@
 import express from 'express';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -38,6 +38,7 @@ function number(value, label, min, max, fallback) {
 }
 
 const QWEN_STREAMING_ASR = 'qwen-audio-3.1-asr-flash-streaming';
+const QWEN_AUDIO_TTS = /^qwen-audio-3\.[01]-tts-(?:flash|plus)$/;
 const BREEZE_DEFAULT_BASE = 'https://api.breeze.blue';
 const BREEZE_RATE = 24000;
 
@@ -53,15 +54,15 @@ function dashEndpoint(raw, workspace) {
   }
 }
 
-/** Breeze 的接口基址：允许自建中转 / 本机 mock；误填百炼域名时回落到官方地址。 */
+/** Breeze 的接口基址，保留自建中转的路径前缀。 */
 function breezeBase(raw) {
   let value = String(raw || '').trim();
-  if (!value || /dashscope(-intl)?\.aliyuncs\.com|\.maas\.aliyuncs\.com/i.test(value)) value = BREEZE_DEFAULT_BASE;
+  if (!value) value = BREEZE_DEFAULT_BASE;
   try {
     const url = new URL(value);
-    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error();
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || isAliyunBailianHost(url.hostname)) throw new Error();
     let path = url.pathname.replace(/\/+$/, '');
-    path = path.replace(/\/text-to-speech(\/.*)?$/i, '').replace(/\/stream$/i, '').replace(/\/v1$/i, '');
+    path = path.replace(/\/v1(?:\/(?:text-to-speech(?:\/.*)?|voices))?$/i, '');
     return `${url.origin}${path}`;
   } catch {
     throw new VoiceError(400, 'Breeze TTS 地址需为合法的 HTTP/HTTPS 基址');
@@ -83,6 +84,23 @@ function parseSplit(value = {}) {
   return split;
 }
 
+function parseInitialHistory(value, memoryTurns) {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.length > 60 || value.length % 2 !== 0) {
+    throw new VoiceError(400, '续聊记录必须是完整的问答对');
+  }
+  const history = value.map((message, index) => {
+    const role = index % 2 ? 'assistant' : 'user';
+    const content = text(message?.content, '续聊文本', role === 'user' ? 2000 : 8000);
+    if (message?.role !== role || !content) throw new VoiceError(400, '续聊记录必须是完整的问答对');
+    return { role, content };
+  });
+  if (history.reduce((sum, message) => sum + message.content.length, 0) > 16000) {
+    throw new VoiceError(400, '续聊记录太长');
+  }
+  return memoryTurns ? history.slice(-2 * memoryTurns) : [];
+}
+
 export function parseVoiceConfig(body, env = process.env) {
   const mode = body?.mode ?? 'loopback';
   if (!['loopback', 'live'].includes(mode)) throw new VoiceError(400, '语音模式无效');
@@ -90,8 +108,12 @@ export function parseVoiceConfig(body, env = process.env) {
   if (body?.vad) config.vad = {
     confidence: number(body.vad.confidence, 'VAD 概率阈值', .2, .9, .45),
     volume: number(body.vad.volume, 'VAD 音量阈值', 0, 1, .015),
-    startMs: number(body.vad.startMs, '开口确认', 100, 800, 120),
-    stopMs: number(body.vad.stopMs, '停说确认', 300, 2000, 550),
+    startMs: number(body.vad.startMs, '开口确认', 100, 800, 280),
+    stopMs: number(body.vad.stopMs, '停说确认', 300, 2000, 650),
+    bargeInConfirmMs: Math.round(number(body.vad.bargeInConfirmMs, '播放期开口确认', 160, 1200, 320)),
+    dynamicVolume: body.vad.dynamicVolume !== false,
+    eou: body.vad.eou !== false,
+    eouWaitMs: Math.round(number(body.vad.eouWaitMs, '续说等待', 400, 1800, 900)),
     bargeIn: body.vad.bargeIn !== false,
   };
   if (mode === 'loopback') return config;
@@ -100,6 +122,8 @@ export function parseVoiceConfig(body, env = process.env) {
   const sharedKey = text(body.dashKey, 'DashScope Key', 1024, env.DASHSCOPE_API_KEY || '');
   const asrKey = text(body.asrKey, 'ASR Key', 1024, sharedKey);
   const skipTts = body.skipTts === true;
+  const breezeBuffer = body.breezeBuffer ?? 'balanced';
+  if (!['fast', 'balanced', 'stable'].includes(breezeBuffer)) throw new VoiceError(400, 'Breeze 播放缓冲档位无效');
   const llmUrl = text(body.llmUrl, 'LLM 地址', 2048, DEFAULT_LLM);
   let llmBase;
   try {
@@ -137,15 +161,25 @@ export function parseVoiceConfig(body, env = process.env) {
       tts = { provider: 'breeze', model: ttsModel, endpoint: breezeBase(text(body.ttsUrl, 'TTS 地址', 2048)),
         apiKey: ttsKey, voice, sampleRate: BREEZE_RATE, rate, volume,
         instruction: text(body.instruction, '合成指令', 1000),
+        guidanceScale: number(body.guidanceScale, 'Breeze 指导强度', 1, 10, 1),
         ...(text(body.languageCode, '语种', 8) ? { languageCode: text(body.languageCode, '语种', 8).toLowerCase() } : {}) };
     } else {
-      const voice = text(body.voice, '音色', 100, 'longanyang');
-      if (!/^cosyvoice-[a-z0-9.-]+$/.test(ttsModel) || !voice) throw new VoiceError(400, '请填写 CosyVoice 模型和音色');
+      const qwenAudio = QWEN_AUDIO_TTS.test(ttsModel);
+      const voice = text(body.voice, '音色', 100, qwenAudio ? '' : 'longanyang');
+      if ((!qwenAudio && !/^cosyvoice-[a-z0-9.-]+$/.test(ttsModel)) || !voice) {
+        throw new VoiceError(400, '请填写 Qwen-Audio TTS 或 CosyVoice 的有效模型和音色');
+      }
       const sampleRate = number(body.sampleRate, '合成采样率', 8000, 48000, 24000);
       if (![8000, 16000, 22050, 24000, 44100, 48000].includes(sampleRate)) throw new VoiceError(400, '合成采样率无效');
-      tts = { provider: 'aliyun', model: ttsModel, endpoint: dashEndpoint(text(body.ttsUrl, 'TTS 地址', 2048), workspace),
+      const wsEndpoint = dashEndpoint(text(body.ttsUrl, 'TTS 地址', 2048), workspace);
+      tts = { provider: qwenAudio ? 'qwen_audio' : 'aliyun', model: ttsModel,
+        endpoint: qwenAudio ? `https://${new URL(wsEndpoint).host}/api/v1/services/audio/tts/SpeechSynthesizer` : wsEndpoint,
         apiKey: ttsKey, voice, sampleRate, rate,
         pitch: number(body.pitch, '音调', .5, 2, 1), volume: Math.round(number(body.volume, '音量', 0, 100, 50)) };
+      if (qwenAudio) {
+        tts.instruction = text(body.instruction, '合成指令', 1000).slice(0, 100);
+        tts.paramPlacement = body.paramPlacement === 'parameters' ? 'parameters' : 'input';
+      }
     }
   }
   const llmModel = text(body.llmModel, 'LLM 模型', 200, 'qwen-plus');
@@ -154,13 +188,14 @@ export function parseVoiceConfig(body, env = process.env) {
     ? buildThinkingParams({ enabled: thinking.enabled === true, style: text(thinking.style, '思考协议', 50, 'auto'),
       effort: text(thinking.effort, '思考强度', 20, 'medium'), budget: number(thinking.budget, '思考预算', 0, 131072, 0) }, llmUrl, llmModel)
     : (aliyun && body.disableThinking === true ? { enable_thinking: false } : {});
+  const memoryTurns = Math.floor(number(body.memoryTurns, '历史轮数', 0, 30, 8));
   return {
-    ...config, skipTts, split: parseSplit(body.split),
-    memoryTurns: Math.floor(number(body.memoryTurns, '历史轮数', 0, 30, 8)),
+    ...config, skipTts, breezeBuffer, split: parseSplit(body.split),
+    memoryTurns, initialHistory: parseInitialHistory(body.initialHistory, memoryTurns),
     asr: { model: sttModel, endpoint: dashEndpoint(text(body.asrUrl, 'ASR 地址', 2048), workspace), apiKey: asrKey,
       languages, vocabularyId: qwenAsr ? '' : text(body.vocabularyId, '热词表 ID', 128),
       hotWords: qwenAsr ? [...new Set(text(body.hotWords, '热词', 2000).split(/[,，\n]+/).map(word => word.trim()).filter(Boolean))].slice(0, 50) : [],
-      timeoutSec: number(body.asrTimeout, 'ASR 超时', 10, 300, 90) },
+      timeoutSec: number(body.asrTimeout, 'ASR 超时', 10, 300, 90), fileFallback: body.asrFileFallback !== false },
     llm: { baseUrl: llmBase.toString(), apiKey: llmKey, model: llmModel,
       prompt: text(body.prompt, '系统提示', 8000, '你是语音助手。保持回答简洁、自然，适合直接朗读。'),
       temperature: number(body.temperature, '温度', 0, 2, 0.7),
@@ -169,12 +204,13 @@ export function parseVoiceConfig(body, env = process.env) {
   };
 }
 
-export function createPipecatRuntime({ appDir, logDir, env = process.env }) {
+export function createPipecatRuntime({ appDir, logDir, nodePort, env = process.env }) {
   const cwd = join(appDir, 'voice_runtime', 'pipecat');
   const port = Number(env.PIPECAT_PORT || 3222);
   const validPort = Number.isInteger(port) && port >= 1024 && port <= 65535;
   const python = env.PIPECAT_PYTHON || join(cwd, '.venv', ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']));
   const secret = randomUUID();
+  const secretBytes = Buffer.from(secret);
   let proc;
   let starting;
   let lastError = '';
@@ -217,7 +253,7 @@ export function createPipecatRuntime({ appDir, logDir, env = process.env }) {
         lastError = '';
         const child = spawn(python, ['-B', '-u', '-m', 'app', '--port', String(port)], {
           cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...env, PIPECAT_INTERNAL_TOKEN: secret, PIPECAT_LOG_DIR: logDir },
+          env: { ...env, PIPECAT_INTERNAL_TOKEN: secret, PIPECAT_LOG_DIR: logDir, PIPECAT_NODE_PORT: String(nodePort ?? '') },
         });
         proc = child;
         child.stdin.on('error', () => {});
@@ -244,10 +280,15 @@ export function createPipecatRuntime({ appDir, logDir, env = process.env }) {
     })().finally(() => { starting = null; });
     return starting;
   }
-  return { start, stop, request };
+  function isInternal(token) {
+    if (typeof token !== 'string') return false;
+    const supplied = Buffer.from(token);
+    return supplied.length === secretBytes.length && timingSafeEqual(supplied, secretBytes);
+  }
+  return { start, stop, request, isInternal };
 }
 
-export function createPipecatRouter(runtime) {
+export function createPipecatRouter(runtime, { transcribeFile } = {}) {
   const router = express.Router();
   const sessions = new Map();
   const loopbacks = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -261,8 +302,35 @@ export function createPipecatRouter(runtime) {
     }
     next();
   });
-  router.use(express.json({ limit: '96kb', inflate: false }));
   const wrap = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
+  if (transcribeFile) {
+    router.post('/internal/asr-fallback', (req, res, next) => {
+      if (!runtime.isInternal?.(req.get('x-pipecat-token')) || req.get('origin')) return res.sendStatus(403);
+      next();
+    }, express.raw({ type: 'audio/wav', limit: '840kb', inflate: false }), wrap(async (req, res) => {
+      const base = `https://${new URL(dashEndpoint(text(req.query.base, 'ASR 地址', 2048), '')).host}`;
+      const langs = text(req.query.langs, '语言提示', 120);
+      const apiKey = text(req.get('x-api-key'), 'ASR Key', 1024);
+      const audio = req.body;
+      if (!apiKey || /[\r\n]/.test(apiKey) || !Buffer.isBuffer(audio) || audio.length < 46 || audio.length > 850_000
+          || audio.toString('ascii', 0, 4) !== 'RIFF' || audio.toString('ascii', 8, 16) !== 'WAVEfmt '
+          || audio.readUInt32LE(16) !== 16 || audio.readUInt16LE(20) !== 1 || audio.readUInt16LE(22) !== 1
+          || audio.readUInt32LE(24) !== 16000 || audio.readUInt16LE(34) !== 16
+          || audio.toString('ascii', 36, 40) !== 'data' || audio.readUInt32LE(40) !== audio.length - 44 || audio.length % 2) {
+        throw new VoiceError(400, '无效的回退转写音频或凭证');
+      }
+      const client = new AbortController();
+      res.once('close', () => { if (!res.writableEnded) client.abort(); });
+      const signal = AbortSignal.any([client.signal, AbortSignal.timeout(11_000)]);
+      try {
+        const result = await transcribeFile({ base, langs, apiKey, audio, signal });
+        if (!res.destroyed) res.json({ text: String(result.text || '').slice(0, 16000) });
+      } catch {
+        if (!res.destroyed) res.status(signal.aborted ? 504 : 502).json({ error: 'asr_fallback_failed' });
+      }
+    }));
+  }
+  router.use(express.json({ limit: '96kb', inflate: false }));
 
   async function end(id) {
     const session = sessions.get(id);

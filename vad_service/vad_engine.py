@@ -91,14 +91,11 @@ class VADEvent:
     transitioned: bool = False
 
 
-class VADEngine:
-    def __init__(self, config: VADConfig, model_path: str, sample_rate: int = 16000):
+class VADGate:
+    """Shared onset/end policy over an already measured probability and RMS."""
+
+    def __init__(self, config: VADConfig):
         self.config = config
-        self.sample_rate = sample_rate
-        self._backend, self.backend_name, self.warn = build_vad_backend(
-            model_path,
-            energy_threshold=config.volume_threshold,
-        )
 
         self._state = VADState.IDLE
         self._smoothed_volume = 0.0
@@ -144,15 +141,8 @@ class VADEngine:
 
     # ---------- 核心 ----------
 
-    def process_frame(self, pcm16: bytes, now_ms: float) -> VADEvent:
-        """喂入一帧 512 采样的 PCM16，推进状态机。"""
-        samples = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        return self.process_samples(samples, now_ms)
-
-    def process_samples(self, samples: np.ndarray, now_ms: float) -> VADEvent:
-        prob = float(self._backend.process(samples))
+    def process_signal(self, prob: float, rms: float, now_ms: float) -> VADEvent:
         self._last_prob = prob
-        rms = calculate_rms(samples)
 
         alpha = max(0.0, min(1.0, self.config.volume_smoothing_alpha))
         self._smoothed_volume = alpha * rms + (1 - alpha) * self._smoothed_volume
@@ -261,7 +251,6 @@ class VADEngine:
         self._state = VADState.IDLE
         self._smoothed_volume = 0.0
         self._reset_speech()
-        self._backend.reset()
         self._volume_history.clear()
         self._dynamic_volume_threshold = self.config.volume_threshold
         self._frame_count = 0
@@ -270,7 +259,6 @@ class VADEngine:
     def state_info(self) -> dict:
         return {
             "state": self._state.value,
-            "backend": self.backend_name,
             "prob": round(self._last_prob, 4),
             "volume": round(self._smoothed_volume, 5),
             "dynamicThreshold": round(self._dynamic_volume_threshold, 5),
@@ -282,3 +270,29 @@ class VADEngine:
             "aiSpeaking": self._ai_speaking,
             "frameMs": self.config.frame_ms,
         }
+
+
+class VADEngine(VADGate):
+    """Legacy sidecar's unchanged PCM/model adapter for the shared gate."""
+
+    def __init__(self, config: VADConfig, model_path: str, sample_rate: int = 16000):
+        super().__init__(config)
+        self.sample_rate = sample_rate
+        self._backend, self.backend_name, self.warn = build_vad_backend(
+            model_path, energy_threshold=config.volume_threshold,
+        )
+
+    def process_frame(self, pcm16: bytes, now_ms: float) -> VADEvent:
+        """喂入一帧 512 采样的 PCM16，推进状态机。"""
+        samples = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        return self.process_samples(samples, now_ms)
+
+    def process_samples(self, samples: np.ndarray, now_ms: float) -> VADEvent:
+        return self.process_signal(float(self._backend.process(samples)), calculate_rms(samples), now_ms)
+
+    def reset(self):
+        super().reset()
+        self._backend.reset()
+
+    def state_info(self) -> dict:
+        return {**super().state_info(), "backend": self.backend_name}

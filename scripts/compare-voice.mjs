@@ -40,8 +40,10 @@ for (const { fixture, legacy, pipecat } of manifest) {
 }
 function summary(rows) {
   const rated = rows.filter(row => typeof row.segmentationError === 'boolean');
-  const failed = rows.filter(row => !['ok', 'interrupted'].includes(row.status)).length;
-  return { attempts: rows.length, failed, failureRate: failed / rows.length,
+  const ignored = rows.filter(row => row.status === 'ignored').length;
+  const failed = rows.filter(row => !['ok', 'interrupted', 'ignored'].includes(row.status)).length;
+  const attempted = rows.length - ignored;
+  return { attempts: rows.length, ignored, failed, failureRate: attempted ? failed / attempted : null,
     segmentationErrorRate: rated.length ? rated.filter(row => row.segmentationError).length / rated.length : null,
     llmTtftMs: metrics(rows, 'llmTtftMs') };
 }

@@ -7,6 +7,7 @@ import { readFile, writeFile, mkdir, readdir, unlink, rmdir, stat, appendFile } 
 import { createReadStream, existsSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { spawn } from 'child_process';
+import { setTimeout as wait } from 'node:timers/promises';
 import net from 'net';
 import { WebSocketServer, WebSocket as WsClient } from 'ws';
 import { SpeedHistoryStore, SPEED_HISTORY_MAX } from './speed-history.js';
@@ -149,8 +150,8 @@ function friendlyError(err, timeoutSec = 0) {
 }
 
 // 联调台会把完整对话 / 分句配置一起提交，100kb 默认上限偶有不够；超限时统一回 JSON（见末尾错误中间件）
-const pipecatRuntime = createPipecatRuntime({ appDir: __dirname, logDir: join(LOG_DIR, 'voice-pipecat') });
-app.use('/api/pipecat', createPipecatRouter(pipecatRuntime));
+const pipecatRuntime = createPipecatRuntime({ appDir: __dirname, logDir: join(LOG_DIR, 'voice-pipecat'), nodePort: PORT });
+app.use('/api/pipecat', createPipecatRouter(pipecatRuntime, { transcribeFile: transcribePipecatFile }));
 app.use(express.json({ limit: '1mb' }));
 
 /**
@@ -4818,16 +4819,13 @@ function buildAsrSubmitBody(model, opts, fileUrls, warnings) {
   return { model: model.id, input, parameters: params };
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => { setTimeout(resolve, ms); });
-}
-
 /** 带超时 + JSON 校验的上游请求；错误一律转成 PipelineError */
 async function asrFetchJson(url, init, timeoutMs, label) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
   try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    const res = await fetch(url, { ...init, signal, ...(init.signal && { redirect: 'error' }) });
     const text = await res.text();
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { /* 非 JSON 时下面报错 */ }
@@ -4855,7 +4853,7 @@ async function asrFetchJson(url, init, timeoutMs, label) {
 }
 
 /** [2] 上传到百炼临时 OSS：file 必须是最后一个表单域 */
-async function asrUpload(policy, buffer, filename) {
+async function asrUpload(policy, buffer, filename, signal) {
   const data = (policy && policy.data) || {};
   if (!data.upload_host || !data.policy || !data.signature) {
     throw new PipelineError(`上传凭证不完整：${JSON.stringify(policy).slice(0, 300)}`, 'ASR_POLICY');
@@ -4873,7 +4871,7 @@ async function asrUpload(policy, buffer, filename) {
 
   let res;
   try {
-    res = await fetch(data.upload_host, { method: 'POST', body: fd });
+    res = await fetch(data.upload_host, { method: 'POST', body: fd, signal, ...(signal && { redirect: 'error' }) });
   } catch (err) {
     throw new PipelineError(`上传音频失败：${friendlyError(err, 30)}`, 'ASR_UPLOAD_NET');
   }
@@ -4917,13 +4915,14 @@ async function transcribeWithAliyun(opts) {
   const warnings = opts.warnings || [];
   const base = opts.base;
   const auth = { Authorization: `Bearer ${opts.apiKey}` };
+  const signal = opts.signal;
   const steps = {};
 
   // [1] 上传凭证
   let t = performance.now();
   const policy = await asrFetchJson(
     `${base}/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(model.id)}`,
-    { method: 'GET', headers: auth },
+    { method: 'GET', headers: auth, signal },
     15000,
     '获取上传凭证'
   );
@@ -4932,7 +4931,7 @@ async function transcribeWithAliyun(opts) {
   // [2] 上传
   t = performance.now();
   const filename = `asr-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}.${asrExtOf(opts.mime)}`;
-  const { ossUrl } = await asrUpload(policy, opts.audio, filename);
+  const { ossUrl } = await asrUpload(policy, opts.audio, filename, signal);
   steps.uploadMs = Math.round(performance.now() - t);
 
   // [3] 提交任务
@@ -4942,6 +4941,7 @@ async function transcribeWithAliyun(opts) {
     `${base}/api/v1/services/audio/asr/transcription`,
     {
       method: 'POST',
+      signal,
       headers: {
         ...auth,
         'Content-Type': 'application/json',
@@ -4971,11 +4971,11 @@ async function transcribeWithAliyun(opts) {
     if (performance.now() > deadline) {
       throw new PipelineError(`识别超时（${opts.timeoutSec}s），任务 ${taskId} 仍未完成`, 'ASR_POLL_TIMEOUT');
     }
-    await sleep(delay);
+    await wait(delay, undefined, { signal });
     pollCount++;
     const url = `${base}/api/v1/tasks/${encodeURIComponent(taskId)}`;
     try {
-      task = await asrFetchJson(url, { method: usePost ? 'POST' : 'GET', headers: auth, body: usePost ? '{}' : undefined }, 15000, '查询识别任务');
+      task = await asrFetchJson(url, { method: usePost ? 'POST' : 'GET', headers: auth, body: usePost ? '{}' : undefined, signal }, 15000, '查询识别任务');
     } catch (err) {
       if (!usePost && (err.status === 404 || err.status === 405)) {
         usePost = true;
@@ -5006,7 +5006,7 @@ async function transcribeWithAliyun(opts) {
   if (!url) throw new PipelineError('识别完成但没有返回 transcription_url', 'ASR_NO_RESULT');
   let res;
   try {
-    res = await fetch(url);
+    res = await fetch(url, { signal, ...(signal && { redirect: 'error' }) });
   } catch (err) {
     throw new PipelineError(`下载识别结果失败：${friendlyError(err, 30)}`, 'ASR_DOWNLOAD_NET');
   }
@@ -5036,6 +5036,13 @@ async function transcribeWithAliyun(opts) {
       sentences: parsed.sentences.length
     }
   };
+}
+
+function transcribePipecatFile({ base, langs, apiKey, audio, signal }) {
+  const model = asrModelMap.get('qwen-audio-3.1-asr-flash-filetrans');
+  // Reuse the provider protocol, not the public endpoint's disk recording and raw diagnostics.
+  return transcribeWithAliyun({ base, model, apiKey, audio, signal, mime: 'audio/wav',
+    langs: parseAsrLangs(langs, model).langs, sampleRate: 16000, timeoutSec: 10 });
 }
 
 /** GET /api/asr/models —— 能力注册表交给前端渲染，避免前后端各写一份模型差异 */

@@ -6,10 +6,8 @@ import time
 from collections import deque
 from contextlib import aclosing
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (BotStartedSpeakingFrame, BotStoppedSpeakingFrame, CancelFrame, InputAudioRawFrame,
-                                    InterruptionFrame, TTSAudioRawFrame, VADUserStartedSpeakingFrame,
+                                    InterruptionFrame, TTSAudioRawFrame, TTSStoppedFrame, VADUserStartedSpeakingFrame,
                                     VADUserStoppedSpeakingFrame)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -20,27 +18,72 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
 from events import Events, Turn
-from providers import (ASR_RATE, ProviderError, RealtimeUnavailable, complete, connect_breeze_realtime,
-                       create_breeze_realtime_session, recognize, synthesize, synthesize_breeze,
-                       synthesize_breeze_realtime)
+from providers import (ASR_RATE, BreezeSession, ProviderError, asr_failure_reason, complete, recognize,
+                       recognize_file, synthesize, synthesize_breeze, synthesize_breeze_realtime,
+                       synthesize_qwen_audio)
+from speech_input import BargeInEvidence, WorkbenchVAD, join_transcripts, needs_continuation, speech_rejection
 
 TTS_LEAD_SEC = 0.35
+BREEZE_BUFFERS = {"fast": (.16, .30), "balanced": (.50, .60), "stable": (.65, .75)}
+PCM_PACKET_SEC = 0.04
+VAD_LEVEL_INTERVAL_SEC = 0.2
+SPEECH_LIMIT_SEC = 25
+MAX_SPEECH_SEGMENTS = 4
+ASR_FINAL_TIMEOUT_SEC = 2.5
+ASR_FALLBACK_MIN_MS = 1200
+EOU_HOLD_MS = 900
 
 
-class Speech:
-    def __init__(self, save_audio, pre_roll):
-        self.turn = Turn(save_audio)
+class SpeechSegment:
+    def __init__(self, speech, pre_roll):
+        self.turn = speech.turn
         self.audio = asyncio.Queue(maxsize=1500)
+        loop = asyncio.get_running_loop()
+        self.ended = loop.create_future()
+        self.resumed = asyncio.Event()
+        self.pcm = bytearray() if speech.file_fallback else None
+        self.audio_bytes = 0
         for chunk in pre_roll:
             self.add(chunk)
 
     def add(self, chunk):
         self.audio.put_nowait(chunk)
+        self.audio_bytes += len(chunk)
+        if self.pcm is not None:
+            self.pcm.extend(chunk)
         self.turn.capture("user", chunk)
+
+    def end(self, silent_ms):
+        if self.audio.full():
+            self.audio.get_nowait()
+        self.audio.put_nowait(None)
+        self.ended.set_result((asyncio.get_running_loop().time(), silent_ms))
 
     async def frames(self):
         while (chunk := await self.audio.get()) is not None:
             yield chunk
+
+
+class Speech:
+    def __init__(self, save_audio, pre_roll, *, checking_barge_in=False, file_fallback=False):
+        self.turn = Turn(save_audio)
+        self.checking_barge_in = checking_barge_in
+        self.barge_in_confirmed = False
+        self.file_fallback = file_fallback
+        self.fallback_used = False
+        self.task = None
+        self.discard_reason = None
+        self.segments = [SpeechSegment(self, pre_roll)]
+
+    @property
+    def segment(self):
+        return self.segments[-1]
+
+    def resume(self, pre_roll):
+        self.segment.resumed.set()
+        self.segments.append(SpeechSegment(self, pre_roll))
+        self.turn.continuations = len(self.segments) - 1
+        self.turn.marks.pop("final", None)
 
 
 class SentenceSplitter:
@@ -85,20 +128,35 @@ class SentenceSplitter:
 
 
 class VoiceTurns(FrameProcessor):
-    def __init__(self, config, events):
+    def __init__(self, config, events, vad=None):
         super().__init__()
         self.config = config
         self.events = events
-        self.pre_roll = deque(maxlen=12)  # ~240 ms at SmallWebRTC's 20 ms input cadence
+        self.vad = vad
+        self.next_vad_level = 0.
+        settings = config.get("vad", {})
+        self.barge_in = settings.get("bargeIn", True)
+        self.eou_hold = settings.get("eouWaitMs", EOU_HOLD_MS) / 1000 if settings.get("eou", True) else 0
+        self.file_fallback = config.get("asr", {}).get("fileFallback", False)
+        onset_ms = max(settings.get("startMs", 280), settings.get("bargeInConfirmMs", 320))
+        self.pre_roll_limit = round((onset_ms + 160) * ASR_RATE / 1000) * 2
+        self.pre_roll = deque()
+        self.pre_roll_bytes = 0
         self.speech = None
+        self.probe = None  # Transcribe the new voice without cancelling the incumbent reply.
         self.active = None
         self.job = None
-        self.history = []
+        self.history = list(config.get("initialHistory", []))
         self.timer = None
         self.lock = asyncio.Lock()
         self.output_turn = None
         self.output_stopped = asyncio.Event()
         self.output_stopped.set()
+        tts = config.get("tts", {})
+        self.breeze = None
+        if (config["mode"] == "live" and not config.get("skipTts") and tts.get("provider") == "breeze"
+                and tts.get("rate", 1) == 1 and tts.get("volume", 1) == 1):
+            self.breeze = BreezeSession(tts)
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -106,147 +164,371 @@ class VoiceTurns(FrameProcessor):
             if frame.sample_rate != ASR_RATE or frame.num_channels != 1 or len(frame.audio) % 2:
                 self.events.send("session.error", {"stage": "input", "code": "invalid_pcm"}, self.active)
                 return
+            if not frame.audio:
+                return
+            if self.vad:
+                now = time.monotonic()
+                if now >= self.next_vad_level and (level := self.vad.level_snapshot()) is not None:
+                    self.next_vad_level = now + VAD_LEVEL_INTERVAL_SEC
+                    self.events.send("vad.level", level)
             async with self.lock:
                 if self.speech:
                     try:
-                        self.speech.add(frame.audio)
+                        self.speech.segment.add(frame.audio)
                     except asyncio.QueueFull:
                         await self.stop_input()
-                self.pre_roll.append(frame.audio)
+                else:
+                    self.remember_audio(frame.audio)
         elif isinstance(frame, VADUserStartedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
             async with self.lock:
-                if not self.speech:
-                    if self.config.get("vad", {}).get("bargeIn", True):
-                        await self.interrupt("vad")
-                    elif (self.job and not self.job.done()) or not self.output_stopped.is_set():
-                        return
-                    speech = Speech(self.config["saveAudio"], self.pre_roll)
-                    self.speech = speech
-                    self.active = speech.turn
-                    self.events.send("vad.state", {"state": "speaking", "decision": "silero"}, speech.turn)
-                    self.job = asyncio.create_task(self.respond(speech))
-                    self.timer = asyncio.create_task(self.input_limit(speech))
+                if not await self.start_input():
+                    return
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
             async with self.lock:
-                await self.stop_input()
+                await self.stop_input(silent_ms=round(frame.stop_secs * 1000))
         elif isinstance(frame, BotStartedSpeakingFrame) and direction == FrameDirection.UPSTREAM:
             self.output_stopped.clear()
+            if self.vad:
+                self.vad.playing = True
         elif isinstance(frame, BotStoppedSpeakingFrame) and direction == FrameDirection.UPSTREAM:
             self.output_stopped.set()
-            if self.output_turn and "interrupt" in self.output_turn.marks:
+            if self.vad:
+                self.vad.playing = False
+            if self.output_turn:
                 self.output_turn.mark("outputStopped")
+                self.events.send("assistant.audio.stopped", self.output_turn.metrics(), self.output_turn)
             self.output_turn = None
         elif isinstance(frame, CancelFrame):
             async with self.lock:
                 await self.abort()
         await self.push_frame(frame, direction)
 
+    def remember_audio(self, audio):
+        self.pre_roll.append(audio)
+        self.pre_roll_bytes += len(audio)
+        while self.pre_roll_bytes > self.pre_roll_limit:
+            excess = self.pre_roll_bytes - self.pre_roll_limit
+            oldest = self.pre_roll.popleft()
+            drop = min(len(oldest), excess)
+            self.pre_roll_bytes -= drop
+            if drop < len(oldest):
+                self.pre_roll.appendleft(oldest[drop:])
+
+    def reply_in_progress(self):
+        return self.output_turn is not None or not self.output_stopped.is_set() or (
+            self.job is not None and not self.job.done()
+        )
+
+    async def start_input(self):
+        if self.speech:
+            return None
+        live = self.config["mode"] == "live"
+        checking = self.reply_in_progress()
+        if checking and not self.barge_in:
+            return None
+        speech = self.probe
+        continued = False
+        if live and speech and self.eou_hold:
+            segment = speech.segment
+            now = asyncio.get_running_loop().time()
+            if segment.ended.done() and now <= segment.ended.result()[0] + self.eou_hold:
+                # Until the pending sentence is actually sent, a new start can keep its prefix.
+                # Keep the utterance bounded even if the caller repeatedly pauses.
+                if len(speech.segments) >= MAX_SPEECH_SEGMENTS or speech.turn.ms() >= SPEECH_LIMIT_SEC * 1000:
+                    return None
+                speech.resume(self.pre_roll)
+                continued = True
+        if not continued:
+            await self.cancel_probe("superseded")
+            if checking and not live:
+                await self.interrupt("vad")
+            speech = Speech(self.config["saveAudio"], self.pre_roll, checking_barge_in=live and checking,
+                            file_fallback=live and self.file_fallback)
+        self.pre_roll.clear()
+        self.pre_roll_bytes = 0
+        self.speech = speech
+        self.events.send("vad.state", {"state": "speaking", "decision": "silero",
+                                       "continued": continued,
+                                       "checkingBargeIn": speech.checking_barge_in and not speech.barge_in_confirmed}, speech.turn)
+        if not continued:
+            speech.task = asyncio.create_task(self.respond(speech))
+            if live:
+                self.probe = speech
+            else:
+                self.active, self.job = speech.turn, speech.task
+        self.timer = asyncio.create_task(self.input_limit(speech))
+        return speech
+
+    async def confirm_barge_in(self, speech, evidence):
+        # Caller holds the lock. The new input remains a probe so it can still be continued.
+        if self.probe is not speech:
+            raise asyncio.CancelledError
+        if not speech.barge_in_confirmed and await self.interrupt("vad", confirmed_by=evidence):
+            speech.barge_in_confirmed = True
+            speech.turn.mark("bargeIn")
+            self.events.send("user.speech.accepted", {"confirmedBy": evidence}, speech.turn)
+
+    async def admit_input(self, speech, segment):
+        async with self.lock:
+            if self.probe is not speech:
+                raise asyncio.CancelledError
+            if speech.segment is not segment:
+                return False
+            await self.confirm_barge_in(speech, "final")
+            self.active, self.job = speech.turn, speech.task
+            self.probe = None
+            return True
+
     async def input_limit(self, speech):
-        await asyncio.sleep(25)
+        await asyncio.sleep(max(0, SPEECH_LIMIT_SEC - speech.turn.ms() / 1000))
         async with self.lock:
             if self.speech is speech:
                 await self.stop_input("limit")
 
-    async def stop_input(self, reason="silero"):
+    def cancel_timer(self):
+        if self.timer and self.timer is not asyncio.current_task():
+            self.timer.cancel()
+        self.timer = None
+
+    async def stop_input(self, reason="silero", *, silent_ms=0):
         if self.speech:
             speech, self.speech = self.speech, None
-            speech.turn.mark("speechEnd")
-            self.events.send("vad.state", {"state": "quiet", "decision": reason}, speech.turn)
-            if self.timer and self.timer is not asyncio.current_task():
-                self.timer.cancel()
-            self.timer = None
-            # Leave space for the sentinel even if input overran the bounded queue.
-            if speech.audio.full():
-                speech.audio.get_nowait()
-            speech.audio.put_nowait(None)
-            self.pre_roll.clear()
+            speech.turn.marks["speechEnd"] = speech.turn.ms()
+            self.events.send("vad.state", {"state": "quiet", "decision": reason, **speech.turn.metrics()}, speech.turn)
+            self.cancel_timer()
+            speech.segment.end(silent_ms)
+
+    async def cancel_probe(self, reason=None):
+        probe, self.probe = self.probe, None
+        if probe is None:
+            return
+        if self.speech is probe:
+            self.speech = None
+            self.cancel_timer()
+        probe.discard_reason = reason
+        probe.task.cancel()
+        await asyncio.gather(probe.task, return_exceptions=True)
 
     async def abort(self):
-        if self.timer:
-            self.timer.cancel()
-            self.timer = None
+        await self.cancel_probe()
+        self.cancel_timer()
         self.speech = None
         if self.job and not self.job.done():
-            self.job.cancel()
+            if not self.job.cancelling():
+                self.job.cancel()
             await asyncio.gather(self.job, return_exceptions=True)
         self.job = None
 
-    async def interrupt(self, source):
+    async def interrupt(self, source, *, confirmed_by=None):
         turn = self.active
-        if not turn or (not self.job and not self.output_turn):
-            return
-        if turn is not self.output_turn and (not self.job or self.job.done()):
-            return
+        if not turn or (turn is not self.output_turn and (not self.job or self.job.done())):
+            return False
         turn.mark("interrupt")
-        self.events.send("assistant.interrupted", {"source": source}, turn)
-        # Pipecat clears queued output using its native interruption frame.
+        details = {"source": source}
+        if confirmed_by:
+            details["confirmedBy"] = confirmed_by
+        self.events.send("assistant.interrupted", details, turn)
+        # Stop producing audio before clearing Pipecat's output queue.
+        job, self.job = self.job, None
+        if job and not job.done():
+            job.cancel()
         await self.push_frame(InterruptionFrame())
-        await self.abort()
+        # A manual stop or accepted barge-in must not cancel the new microphone/ASR probe.
+        if job is not None:
+            await asyncio.gather(job, return_exceptions=True)
         self.output_turn = None
+        return True
 
     async def command(self, message):
-        if (not isinstance(message, dict) or set(message) != {"type", "sessionId"}
-                or message["sessionId"] != self.events.session_id
-                or message["type"] not in ("assistant.interrupt", "session.end")):
+        if not isinstance(message, dict) or message.get("sessionId") != self.events.session_id:
             return None
-        if message["type"] == "assistant.interrupt":
+        kind = message.get("type")
+        if kind == "user.text.submit" and set(message) == {"type", "sessionId", "text"}:
+            text = message["text"]
+            if self.config["mode"] != "live" or not isinstance(text, str) or not text.strip() or len(text) > 2000:
+                return None
             async with self.lock:
-                if not self.speech:
+                if self.speech:
+                    self.events.send("user.text.result", {"accepted": False, "reason": "speaking"})
+                else:
+                    await self.cancel_probe("superseded")
+                    await self.interrupt("text")
+                    turn = Turn(self.config["saveAudio"])
+                    turn.mark("textSubmit")
+                    self.active = turn
+                    self.events.send("user.text.result", {"accepted": True})
+                    self.job = asyncio.create_task(self.respond(user_text=text.strip(), turn=turn))
+            return None
+        if set(message) != {"type", "sessionId"} or kind not in ("assistant.interrupt", "session.end"):
+            return None
+        if kind == "assistant.interrupt":
+            async with self.lock:
+                if not self.speech or self.speech.turn is not self.active:
                     await self.interrupt("manual")
         return message["type"]
 
     async def emit_audio(self, turn, audio, sample_rate):
         if not audio or len(audio) % 2:
             raise ProviderError("invalid_pcm")
+        turn.output_samples += len(audio) // 2
+        turn.output_rate = sample_rate
         if "audio" not in turn.marks:
             turn.mark("audio")
-            self.events.send("assistant.audio.first", {}, turn)
+            self.events.send("assistant.audio.first", turn.metrics(), turn)
         self.output_turn = turn
         turn.capture("assistant", audio)
         await self.push_frame(TTSAudioRawFrame(audio=audio, sample_rate=sample_rate, num_channels=1))
 
-    async def respond(self, speech):
+    def ignored_input(self, turn, reason, text=""):
+        self.events.send("user.transcript.ignored", {"reason": reason, "text": text,
+                         "replyActive": self.active is not turn and self.reply_in_progress()}, turn)
+
+    async def read_segment(self, speech, segment, prefix, asr_tasks):
         turn = speech.turn
+        config = self.config["asr"]
+        loop = asyncio.get_running_loop()
+        final = loop.create_future()
+        early = loop.create_future() if speech.checking_barge_in and not speech.barge_in_confirmed else None
+        evidence = BargeInEvidence() if early is not None else None
+
+        def partial(text, committed=False):
+            first = "partial" not in turn.marks
+            turn.mark("partial")
+            self.events.send("user.transcript.partial", {"text": join_transcripts(prefix, text),
+                             **(turn.metrics() if first else {})}, turn)
+            if early is not None and not early.done() and evidence.observe(text, committed):
+                early.set_result("segment" if committed else "partial")
+
+        def mark(name):
+            if name == "asrFinishSent":
+                turn.marks[name] = turn.ms()
+            else:
+                turn.mark(name)
+
+        task = asyncio.create_task(recognize(config, segment.frames(), partial, on_final=final.set_result, mark=mark))
+        asr_tasks.append(task)
+        try:
+            async with asyncio.timeout(config.get("timeoutSec", 90)) as limit:
+                watching = {task, final, segment.ended}
+                if early is not None:
+                    watching.add(early)
+                while True:
+                    done, _ = await asyncio.wait(watching, return_when=asyncio.FIRST_COMPLETED)
+                    if final in done or task in done:
+                        text = final.result() if final.done() else task.result()
+                        break
+                    if segment.ended in done:
+                        watching.remove(segment.ended)
+                        ended_at, _ = segment.ended.result()
+                        limit.reschedule(min(limit.when(), ended_at + ASR_FINAL_TIMEOUT_SEC))
+                    if early is not None and early in done:
+                        async with self.lock:
+                            await self.confirm_barge_in(speech, early.result())
+                        watching.remove(early)
+            if speech_rejection(text) != "empty":
+                return text
+            failure = ProviderError("empty_transcript")
+        except Exception as error:
+            failure = error
+        reason = asr_failure_reason(failure)
+        if reason is None:
+            raise failure
+        if not task.done():
+            task.cancel()
+        fallback_allowed = (speech.file_fallback and not speech.fallback_used and segment.pcm
+                            and (not speech.checking_barge_in or speech.barge_in_confirmed))
+        if fallback_allowed:
+            _, silence_ms = await asyncio.shield(segment.ended)
+            # Exclude the safety lead-in and VAD's trailing silence from the retry threshold.
+            voiced_ms = segment.audio_bytes / (ASR_RATE * 2) * 1000 - 160 - silence_ms
+            if voiced_ms >= ASR_FALLBACK_MIN_MS:
+                speech.fallback_used = True
+                turn.asr_route = "file_fallback"
+                turn.asr_fallback_reason = reason
+                turn.mark("asrFallbackStart")
+                self.events.send("user.asr.fallback", {"reason": reason}, turn)
+                try:
+                    return await recognize_file(config, segment.pcm)
+                finally:
+                    turn.mark("asrFallbackEnd")
+        if reason == "empty":
+            return ""
+        raise failure
+
+    async def transcribe_turn(self, speech, asr_tasks):
+        turn = speech.turn
+        text, rejected = "", ""
+        turn.asr_route = "streaming"
+        turn.mark("asrStart")
+        # A continuation appends a segment to the same turn while the preceding ASR finishes.
+        # Only one final message is admitted to the LLM, without sending the first PCM twice.
+        for segment in speech.segments:
+            recognized = await self.read_segment(speech, segment, text, asr_tasks)
+            ended_at, _ = await asyncio.shield(segment.ended)
+            turn.marks["final"] = turn.ms()
+            if speech_rejection(recognized):
+                rejected = recognized
+            else:
+                text = join_transcripts(text, recognized)
+            if segment.resumed.is_set():
+                continue
+            if not text:
+                return rejected, speech_rejection(rejected)
+            now = asyncio.get_running_loop().time()
+            wait = ended_at + self.eou_hold - now
+            if self.eou_hold and wait > 0 and needs_continuation(text):
+                self.events.send("user.eou.wait", {"text": text, "waitMs": round(wait * 1000)}, turn)
+                try:
+                    await asyncio.wait_for(segment.resumed.wait(), wait)
+                except TimeoutError:
+                    pass
+                finally:
+                    turn.eou_wait_ms += round((asyncio.get_running_loop().time() - now) * 1000)
+            if await self.admit_input(speech, segment):
+                return text, None
+        raise asyncio.CancelledError
+
+    async def respond(self, speech=None, *, user_text=None, turn=None):
+        turn = speech.turn if speech else turn
         status = "ok"
-        stage = "asr"
-        session_task = None
+        stage = "asr" if speech else "llm"
+        asr_tasks = []
+        breeze_connection = None
+        tts_failure = None
         try:
             async with asyncio.timeout(self.config.get("asr", {}).get("timeoutSec", 90) + 90):
                 if self.config["mode"] == "loopback":
                     audio = bytearray()
-                    async for chunk in speech.frames():
+                    async for chunk in speech.segment.frames():
                         audio.extend(chunk)
                     self.events.send("user.transcript.final", {"text": "[回环音频]"}, turn)
-                    for start in range(0, len(audio), 640):
-                        await self.emit_audio(turn, bytes(audio[start:start + 640]), ASR_RATE)
-                        await asyncio.sleep(0.02)
+                    if audio:
+                        await self.play_audio(turn, self.single_audio(bytes(audio)), ASR_RATE)
                     return
-                turn.mark("asrStart")
-
-                def partial(text):
-                    turn.mark("partial")
-                    self.events.send("user.transcript.partial", {"text": text}, turn)
-
-                async with asyncio.timeout(self.config["asr"].get("timeoutSec", 90)):
-                    user_text = await recognize(self.config["asr"], speech.frames(), partial)
-                turn.mark("final")
-                self.events.send("user.transcript.final", {"text": user_text}, turn)
+                tts_cfg = self.config.get("tts", {})
+                breeze = tts_cfg.get("provider") == "breeze"
+                if self.breeze and not (speech and speech.checking_barge_in):
+                    self.breeze.warm()
+                if speech:
+                    user_text, reason = await self.transcribe_turn(speech, asr_tasks)
+                    if reason:
+                        status = "ignored"
+                        self.ignored_input(turn, reason, user_text)
+                        return
+                    if self.breeze and speech.checking_barge_in:
+                        self.breeze.warm()
+                self.events.send("user.transcript.final", {
+                    "text": user_text, "source": "asr" if speech else "typed", **turn.metrics(),
+                }, turn)
                 context = [*self.history, {"role": "user", "content": user_text}]
                 stage = "llm"
                 turn.mark("llmStart")
-                tts_cfg = self.config.get("tts", {})
-                # 官方建议实时对话用 stream-input WebSocket：一条连接承载整轮文本，
-                # 按句 flush，避免每句一次 HTTP 请求首包延迟叠加造成句间停顿。
-                # 会话创建与 LLM 并行，放在关键路径之外；speed/volume 仅 HTTP 支持。
-                if (not self.config.get("skipTts") and tts_cfg.get("provider") == "breeze"
-                        and tts_cfg.get("rate", 1) == 1 and tts_cfg.get("volume", 1) == 1):
-                    session_task = asyncio.create_task(create_breeze_realtime_session(tts_cfg))
                 if self.config.get("skipTts"):
                     async for _ in self.sentences(turn, context):
                         pass
                     return
                 sample_rate = self.config["tts"]["sampleRate"]
-                # Pull the first sentence before opening TTS to measure the stages independently.
+                # Breeze yields the finished reply here. The handshake can already be running.
                 chunks = self.sentences(turn, context)
                 async with aclosing(chunks):
                     first = await anext(chunks, None)
@@ -256,91 +538,160 @@ class VoiceTurns(FrameProcessor):
                     turn.mark("ttsStart")
 
                     async def text_source():
+                        turn.mark("ttsText")
                         yield first
                         async for chunk in chunks:
                             yield chunk
 
                     stream = None
-                    if session_task is not None:
+                    if self.breeze:
+                        turn.tts_route = "breeze_ws"
+                        turn.mark("ttsSetupWaitStart")
                         try:
-                            session = await session_task
-                            socket = await connect_breeze_realtime(session)
-                        except RealtimeUnavailable:
-                            socket = None
-                        if socket is not None:
-                            stream = synthesize_breeze_realtime(self.config["tts"], socket, text_source())
+                            breeze_connection, turn.tts_fallback_reason = await self.breeze.acquire()
+                        finally:
+                            turn.mark("ttsSetupWaitEnd")
+                        if breeze_connection is not None:
+                            turn.tts_connection = "reused" if breeze_connection.used else "warm"
+                            stream = synthesize_breeze_realtime(breeze_connection, first)
                     if stream is None:
-                        maker = synthesize_breeze if self.config["tts"].get("provider") == "breeze" else synthesize
-                        stream = maker(self.config["tts"], text_source())
+                        if breeze:
+                            turn.tts_route = "breeze_http_fallback" if self.breeze else "breeze_http"
+                            stream = synthesize_breeze(tts_cfg, first)
+                        elif tts_cfg.get("provider") == "qwen_audio":
+                            turn.tts_route = "qwen_audio_sse"
+                            stream = synthesize_qwen_audio(tts_cfg, text_source())
+                        else:
+                            turn.tts_route = "cosyvoice_ws"
+                            stream = synthesize(tts_cfg, text_source())
 
-                    playback_start = None
-                    emitted = 0.0
-
-                    async def emit_paced(pcm, sample_rate):
-                        nonlocal playback_start, emitted
-                        # Pipecat 的输出 transport 自己按实时节奏消费音频，这里不能再按
-                        # 「发 100ms 睡 100ms」去卡生产者，否则输出队列周期性断粮，
-                        # 每 100ms 掉一拍，听感就是持续卡顿/爆音。
-                        # 改成只允许领先真实播放 TTS_LEAD_SEC：既留抖动缓冲，又限制打断积压。
-                        step = max(2, sample_rate * 2 // 25)  # 40ms
-                        step -= step % 2
-                        for start in range(0, len(pcm), step):
-                            piece = pcm[start:start + step]
-                            if not piece:
-                                continue
-                            await self.emit_audio(turn, piece, sample_rate)
-                            emitted += len(piece) / (2 * sample_rate)
-                            if playback_start is None:
-                                playback_start = time.monotonic()
-                            ahead = playback_start + emitted - time.monotonic()
-                            if ahead > TTS_LEAD_SEC:
-                                await asyncio.sleep(ahead - TTS_LEAD_SEC)
-
+                    self.events.send("assistant.tts.start", turn.metrics(), turn)
+                    if breeze:
+                        turn.mark("ttsText")
                     async with aclosing(stream) as audio:
-                        async for pcm in audio:
-                            await emit_paced(pcm, sample_rate)
+                        await self.play_audio(turn, audio, sample_rate, breeze=breeze)
                     turn.mark("ttsDone")
                     if "audio" not in turn.marks:
                         raise ProviderError("empty_audio")
         except asyncio.CancelledError:
-            status = "interrupted" if "interrupt" in turn.marks else "disconnected"
+            if speech and speech.discard_reason:
+                status = "ignored"
+                self.ignored_input(turn, speech.discard_reason)
+            else:
+                status = "interrupted" if "interrupt" in turn.marks else "disconnected"
             raise
         except Exception as error:
             status = "error"
+            details = {}
             if isinstance(error, ProviderError):
                 code = error.code
+                tts_failure = error
+                if error.provider_code:
+                    details["providerCode"] = error.provider_code
+                if error.phase:
+                    details["phase"] = error.phase
+                if error.retry_after:
+                    details["retryAfterSec"] = error.retry_after
                 if code.startswith('llm_') or code == 'empty_llm':
                     stage = 'llm'
             elif isinstance(error, TimeoutError):
                 code = "timeout"
             else:
                 code = "upstream_failure"
-            self.events.send("session.error", {"stage": stage, "code": code}, turn)
-            if self.speech is speech:
+            self.events.send("session.error", {"stage": stage, "code": code, **details}, turn)
+            if speech and self.speech is speech:
                 await self.stop_input("error")
         finally:
-            if session_task is not None:
-                if not session_task.done():
-                    session_task.cancel()
-                await asyncio.gather(session_task, return_exceptions=True)
+            for task in asr_tasks:
+                if status != "ok" and not task.done():
+                    task.cancel()
+            if asr_tasks:
+                await asyncio.gather(*asr_tasks, return_exceptions=True)
+            if breeze_connection and (status != "ok" or not breeze_connection.available()):
+                await self.breeze.discard(breeze_connection, tts_failure)
             if status == 'interrupted' and not self.output_stopped.is_set():
                 try:
                     await asyncio.wait_for(self.output_stopped.wait(), 0.25)
                 except TimeoutError:
                     pass
+            if self.probe is speech:
+                self.probe = None
+            if status == "ok" and turn.reply_text:
+                memory = self.config.get("memoryTurns", 8)
+                self.history = [*context, {"role": "assistant", "content": turn.reply_text}][-2 * memory:] if memory else []
             self.events.finish(turn, status)
+
+    @staticmethod
+    async def single_audio(audio):
+        yield audio
+
+    async def play_audio(self, turn, stream, sample_rate, *, breeze=False):
+        bytes_per_sec = 2 * sample_rate
+        packet_size = round(sample_rate * PCM_PACKET_SEC) * 2
+        prefill, rebuffer = BREEZE_BUFFERS[self.config.get("breezeBuffer", "balanced")]
+        threshold = round(sample_rate * prefill) * 2 if breeze else packet_size
+        pending = bytearray()
+        play_until = None
+        if breeze:
+            turn.tts_rebuffers = 0
+
+        async def drain(*, final=False):
+            nonlocal play_until, threshold
+            if not pending:
+                return
+            now = time.monotonic()
+            if breeze and play_until is not None and now >= play_until:
+                play_until = None
+                threshold = round(sample_rate * rebuffer) * 2
+                turn.tts_rebuffers += 1
+            if play_until is None and len(pending) < threshold and not final:
+                return
+            # Keep partial packets across reads. Only the final packet may be shorter.
+            offset = 0
+            while len(pending) - offset >= packet_size or (final and offset < len(pending)):
+                piece = bytes(pending[offset:offset + packet_size])
+                offset += len(piece)
+                now = time.monotonic()
+                play_until = max(now, play_until or now) + len(piece) / bytes_per_sec
+                await self.emit_audio(turn, piece, sample_rate)
+                ahead = play_until - time.monotonic()
+                if ahead > TTS_LEAD_SEC:
+                    await asyncio.sleep(ahead - TTS_LEAD_SEC)
+            del pending[:offset]
+
+        try:
+            async for pcm in stream:
+                if not pcm:
+                    continue
+                if len(pcm) % 2:
+                    raise ProviderError("invalid_pcm")
+                if "upstreamPcm" not in turn.marks:
+                    turn.mark("upstreamPcm")
+                    self.events.send("assistant.audio.upstream", turn.metrics(), turn)
+                pending.extend(pcm)
+                await drain()
+            await drain(final=True)
+        finally:
+            # A normal stop flushes Pipecat's resampler and final incomplete transport packet.
+            # Interruption uses InterruptionFrame to discard both instead.
+            if "audio" in turn.marks and "interrupt" not in turn.marks and not asyncio.current_task().cancelling():
+                await self.push_frame(TTSStoppedFrame())
 
     async def sentences(self, turn, context):
         parts = []
+        breeze = self.config.get("tts", {}).get("provider") == "breeze"
         splitter = SentenceSplitter(self.config.get("split", {}))
         try:
             async with aclosing(complete(self.config["llm"], context)) as stream:
                 async for delta in stream:
                     parts.append(delta)
-                    turn.mark("delta")
+                    if "delta" not in turn.marks:
+                        turn.mark("delta")
+                        self.events.send("assistant.text.first", turn.metrics(), turn)
                     self.events.send("assistant.text.delta", {"text": delta}, turn)
-                    for sentence in splitter.feed(delta):
-                        yield sentence
+                    if not breeze:
+                        for sentence in splitter.feed(delta):
+                            yield sentence
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -349,10 +700,9 @@ class VoiceTurns(FrameProcessor):
         if not text:
             raise ProviderError("empty_llm")
         turn.mark("llmFinal")
-        self.events.send("assistant.text.final", {"text": text}, turn)
-        memory = self.config.get("memoryTurns", 8)
-        self.history = [*context, {"role": "assistant", "content": text}][-2 * memory:] if memory else []
-        final = splitter.clean(splitter.pending)
+        turn.reply_text = text
+        self.events.send("assistant.text.final", {"text": text, **turn.metrics()}, turn)
+        final = splitter.clean(text if breeze else splitter.pending)
         if final:
             yield final
 
@@ -361,12 +711,9 @@ async def run_bot(connection, session_id, config, signal_start):
     events = Events(connection, session_id, config, signal_start)
     transport = SmallWebRTCTransport(connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True,
                                                                 audio_out_10ms_chunks=2))
-    settings = config.get("vad", {})
-    vad = VADProcessor(vad_analyzer=SileroVADAnalyzer(params=VADParams(
-        confidence=settings.get("confidence", .7), min_volume=settings.get("volume", .6),
-        start_secs=settings.get("startMs", 120) / 1000, stop_secs=settings.get("stopMs", 550) / 1000,
-    )))
-    turns = VoiceTurns(config, events)
+    analyzer = WorkbenchVAD(config.get("vad", {}))
+    vad = VADProcessor(vad_analyzer=analyzer)
+    turns = VoiceTurns(config, events, analyzer)
     worker = PipelineWorker(Pipeline([transport.input(), vad, turns, transport.output()]),
                             params=PipelineParams(audio_in_sample_rate=ASR_RATE, audio_out_sample_rate=24000))
     runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
@@ -377,6 +724,8 @@ async def run_bot(connection, session_id, config, signal_start):
         events.signal_ms = round((time.monotonic() - signal_start) * 1000, 1)
         events.send("session.state", {"state": "connected", "offerToConnectedMs": events.signal_ms,
                                       "asrMode": events.config["asrMode"]})
+        if turns.breeze:
+            turns.breeze.warm()
 
     @transport.event_handler("on_client_disconnected")
     async def on_disconnected(_transport, _client):
@@ -390,4 +739,8 @@ async def run_bot(connection, session_id, config, signal_start):
     try:
         await runner.run()
     finally:
-        await turns.abort()
+        try:
+            await turns.abort()
+        finally:
+            if turns.breeze:
+                await turns.breeze.close()

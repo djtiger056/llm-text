@@ -22,7 +22,8 @@
     last: 'llm-voice-last-v1',
     session: 'llm-voice-session-v1',
     hf: 'llm-voice-hf-v1',
-    keys: 'llm-voice-keys-v1'   // 三个面板各自的 API Key，填了就记住，不依赖「保存到资源池」
+    keys: 'llm-voice-keys-v1', // LLM / ASR Key
+    ttsKeys: 'llm-voice-tts-keys-v2' // 未保存的 TTS 通道按协议、地址记忆；已保存的通道只使用自己的 Key
   };
   var pipecat = location.pathname === '/pipecat-voice.html';
   var voiceStore = Object.assign({}, LS);
@@ -38,6 +39,8 @@
     asr: [],
     activeLlm: '',
     activeTts: '',
+    ttsContext: null,
+    ttsOptions: null,
     activeAsr: '',
     asrModels: [],
     asrLangs: [],
@@ -97,11 +100,7 @@
     catch (e) { toast('本地保存失败：空间已满或隐私模式', true); return false; }
   }
 
-  /* ---------- API Key 即时记忆 ----------
-   * 之前只有点「保存到资源池」才会把 key 写进 localStorage，填完直接录音、
-   * 刷新后就被 applyXxx 的 `rec.apiKey || ''` 清空 —— 每次进来都要重新复制一遍。
-   * 现在输入即落盘，applyXxx 也会在配置没有 key 时兜底取这里。
-   */
+  /* ---------- LLM / ASR API Key 即时记忆 ---------- */
   function storedKeys() {
     var m = safeGet(LS.keys, null);
     return m && typeof m === 'object' ? m : {};
@@ -125,7 +124,7 @@
       if (!list[i] || list[i].id !== activeId) continue;
       if ((list[i].apiKey || '') === v) return;
       list[i].apiKey = v;
-      ({ llm: persistLlm, tts: persistTts, asr: persistAsr })[kind]();
+      ({ llm: persistLlm, asr: persistAsr })[kind]();
       return;
     }
   }
@@ -390,29 +389,99 @@
     return 'qwen-audio-tts';
   }
 
-  /**
-   * 协议与家族的一致性由模型名兜底。
-   * 只改模型输入框、没触发联动事件时（鼠标选 datalist / 回填旧通道 / 输入法组合态），
-   * kind 会停在 aliyun，请求打到 dashscope，Breeze 的 Key 直接 401。
-   */
+  function ttsProvider(rec) {
+    if (rec.kind === 'openai') return 'openai';
+    return rec.kind === 'breeze' || detectFamily(rec.model) === 'breeze' ? 'breeze' : 'aliyun';
+  }
+
+  var defaultTtsUrl = window.TtsCredentials.defaultUrl;
+  var normalizedTtsUrl = window.TtsCredentials.normalizeEndpoint;
+  var ttsScope = window.TtsCredentials.scope;
+
   function resolveTtsKind() {
-    var kind = $('ttsKind').value;
     var model = $('ttsModel').value.trim();
-    var fam = $('ttsFamily').value || detectFamily(model);
-    if (kind !== 'openai' && /^breeze-/i.test(model)) {
-      kind = 'breeze';
-      fam = 'breeze';
+    var kind = ttsProvider({ kind: $('ttsKind').value, model: model });
+    var family = kind === 'breeze' ? 'breeze' : ($('ttsFamily').value || detectFamily(model));
+    return { kind: kind, family: family };
+  }
+
+  function draftTtsKey(scope, value) {
+    if (!scope) return '';
+    var keys = safeGet(LS.ttsKeys, {}) || {};
+    if (value === undefined) return typeof keys[scope] === 'string' ? keys[scope] : '';
+    delete keys[scope];
+    if (value) keys[scope] = value;
+    var entries = Object.entries(keys);
+    safeSet(LS.ttsKeys, Object.fromEntries(entries.slice(-30)));
+    return value;
+  }
+
+  function ttsContext() {
+    var kind = resolveTtsKind().kind;
+    return { kind: kind, scope: ttsScope(kind, $('ttsUrl').value), model: $('ttsModel').value.trim(),
+      key: $('ttsKey').value.trim() };
+  }
+
+  function syncTtsContext() {
+    var prev = state.ttsContext;
+    var next = ttsContext();
+    if (!prev || (prev.scope === next.scope && prev.kind === next.kind && prev.model === next.model)) return;
+    // Switching model or endpoint edits a draft. An existing saved channel stays intact.
+    var sameEndpoint = next.scope && prev.scope === next.scope;
+    state.activeTts = '';
+    $('ttsKey').value = sameEndpoint ? prev.key : draftTtsKey(next.scope);
+    if (sameEndpoint) draftTtsKey(next.scope, prev.key);
+    $('ttsVoice').value = '';
+    if (prev.model !== next.model) {
+      if (state.ttsOptions) state.ttsOptions.languageCode = '';
+      if (pipecat) $('ttsBreezeLanguage').value = '';
     }
-    return { kind: kind, family: fam };
+    if (prev.kind !== next.kind) {
+      $('ttsInstruction').value = '';
+      state.ttsOptions = null;
+      if (pipecat) {
+        $('ttsBreezeLanguage').value = '';
+        $('ttsBreezeGuidance').value = '1';
+      }
+    }
+    state.ttsContext = ttsContext();
+    clearVoiceResults();
+    refreshVoices();
+    renderPool();
+    saveLast();
+  }
+
+  function editTtsKey() {
+    var value = $('ttsKey').value.trim();
+    syncTtsContext();
+    $('ttsKey').value = value;
+    var next = ttsContext();
+    var prev = state.ttsContext;
+    if (prev && prev.key === next.key) return;
+    var rec = activePoolRecord('tts');
+    if (prev && prev.key) $('ttsVoice').value = '';
+    if (rec && next.scope && next.scope === ttsScope(ttsProvider(rec), rec.url) && next.model === rec.model) {
+      rec.apiKey = value;
+      rec.voice = $('ttsVoice').value.trim();
+      persistTts();
+    } else {
+      draftTtsKey(next.scope, value);
+    }
+    state.ttsContext = next;
+    clearVoiceResults();
+    refreshVoices();
+    saveLast();
   }
 
   function collectTts() {
     var rk = resolveTtsKind();
+    var url = $('ttsUrl').value.trim();
+    if (rk.kind === 'breeze') url = normalizedTtsUrl(rk.kind, url) || url;
     return {
       id: state.activeTts || '',
       name: $('ttsName').value.trim() || $('ttsModel').value.trim() || '未命名 TTS',
       kind: rk.kind,
-      url: $('ttsUrl').value.trim(),
+      url: url,
       apiKey: $('ttsKey').value.trim(),
       family: rk.family,
       model: $('ttsModel').value.trim(),
@@ -424,9 +493,9 @@
       volume: num($('ttsVolume').value, 50),
       instruction: $('ttsInstruction').value.trim(),
       paramPlacement: $('ttsPlacement').value,
-      languageType: '',
-      languageCode: '',
-      guidanceScale: 1
+      languageType: state.ttsOptions?.languageType || '',
+      languageCode: pipecat ? $('ttsBreezeLanguage').value.trim() : (state.ttsOptions?.languageCode || ''),
+      guidanceScale: pipecat ? num($('ttsBreezeGuidance').value || 1, 1) : (state.ttsOptions?.guidanceScale || 1),
     };
   }
 
@@ -447,18 +516,15 @@
 
   function applyTts(rec) {
     rec = rec || {};
-    // 资源池里可能残留「breeze 模型 + 百炼协议」的旧组合，回填时按模型名纠正
     var recModel = String(rec.model || '');
-    var recIsBreeze = /^breeze-/i.test(recModel);
+    var kind = ttsProvider(rec);
+    if (kind === 'breeze' && !hasBreezeTtsOption()) $('ttsKind').add(new Option('Breeze Blue', 'breeze'));
     $('ttsName').value = rec.name || '';
-    $('ttsKind').value = rec.kind === 'openai'
-      ? 'openai'
-      : (rec.kind === 'breeze' || rec.family === 'breeze' || recIsBreeze ? 'breeze' : 'aliyun');
-    $('ttsUrl').value = rec.url || '';
-    setKeyField('tts', pickKey(rec, 'tts'));
-    $('ttsFamily').value = recIsBreeze ? 'breeze' : (rec.family || detectFamily(rec.model));
+    $('ttsKind').value = kind;
+    $('ttsUrl').value = rec.url || defaultTtsUrl(kind);
+    $('ttsFamily').value = kind === 'breeze' ? 'breeze' : (rec.family || detectFamily(recModel));
     ensureTtsModelOption(recModel);
-    $('ttsModel').value = rec.model || '';
+    $('ttsModel').value = recModel;
     $('ttsVoice').value = rec.voice || '';
     $('ttsFormat').value = rec.format || 'pcm';
     $('ttsSampleRate').value = String(rec.sampleRate || 24000);
@@ -468,7 +534,23 @@
     $('ttsInstruction').value = rec.instruction || '';
     $('ttsPlacement').value = rec.paramPlacement || 'input';
     state.activeTts = rec.id || '';
+    state.ttsOptions = { languageType: rec.languageType, languageCode: rec.languageCode, guidanceScale: rec.guidanceScale };
+    if (pipecat) {
+      $('ttsBreezeLanguage').value = rec.languageCode || '';
+      $('ttsBreezeGuidance').value = rec.guidanceScale || 1;
+    }
     syncTtsKind();
+    var scope = ttsScope(kind, $('ttsUrl').value);
+    var key = typeof rec.apiKey === 'string' ? rec.apiKey.trim() : '';
+    if (!state.activeTts) {
+      if (typeof rec.apiKey === 'string') draftTtsKey(scope, key);
+      else key = draftTtsKey(scope);
+    }
+    $('ttsKey').value = key;
+    // An unsaved restored voice is valid only alongside the remembered credential.
+    if (rec.hasDraftKey && !key) $('ttsVoice').value = '';
+    state.ttsContext = ttsContext();
+    clearVoiceResults();
     refreshVoices();
     renderPool();
     saveLast();
@@ -484,6 +566,15 @@
     var kind = $('ttsKind').value;
     var openai = kind === 'openai';
     var breeze = kind === 'breeze';
+    var qwenAudio = pipecat && isQwenAudioTts($('ttsModel').value);
+    if (pipecat) {
+      $('ttsBreezeFields').hidden = !breeze;
+      $('ttsInstructionField').hidden = !breeze && !qwenAudio;
+      $('ttsInstructionField').classList.remove('legacy-only');
+      $('ttsInstructionLabel').textContent = breeze ? '合成指令（最多 1000 字）' : '合成指令（最多 100 字）';
+      $('ttsInstruction').maxLength = breeze ? 1000 : 100;
+      $('ttsPlacementField').classList.toggle('legacy-only', !qwenAudio);
+    }
 
     $('ttsFamily').disabled = openai || breeze;
     $('ttsPlacement').disabled = openai || breeze;
@@ -498,26 +589,35 @@
     $('ttsPitch').disabled = breeze;
     if (breeze) $('ttsPitch').value = 1;
 
-    // 地址与音色占位符跟着协议走（只替换默认域名，自建中转原样保留）
-    var urlEl = $('ttsUrl');
-    var cur = urlEl.value.trim();
-    if (breeze) {
-      if (!cur || /dashscope(-intl)?\.aliyuncs\.com$|\.maas\.aliyuncs\.com$/i.test(cur)) {
-        urlEl.value = 'https://api.breeze.blue';
-      }
-    } else if (!cur || cur === 'https://api.breeze.blue') {
-      urlEl.value = 'https://dashscope.aliyuncs.com';
-    }
     $('ttsKey').placeholder = pipecat ? (breeze ? 'Breeze Key（brz_… / sk_…）' : '百炼 Key（sk-…）') : 'sk-...';
+    refreshTtsRouteHint();
     $('ttsVoice').placeholder = pipecat
-      ? (breeze ? '点「⟳ 拉取音色」后选择，或手输 voice_id' : '选择或手输 CosyVoice 音色 ID')
+      ? (breeze ? '点「⟳ 拉取音色」后选择，或手输 voice_id' : '选择或手输当前模型的音色 ID')
       : (breeze ? 'voc_xxxxxxxx' : 'longanhuan_v3.1');
+  }
+
+  function refreshTtsRouteHint() {
+    if (!pipecat) return;
+    var hint = $('ttsBreezeRouteHint');
+    if (isQwenAudioTts($('ttsModel').value)) {
+      hint.hidden = false;
+      hint.textContent = 'Qwen-Audio TTS 使用百炼 HTTP SSE 分段流式合成（PCM）。';
+      return;
+    }
+    hint.hidden = resolveTtsKind().kind !== 'breeze';
+    var realtime = num($('ttsRate').value, 1) === 1 && num($('ttsVolume').value, 50) === 50;
+    hint.textContent = realtime ? '默认语速和音量使用 Breeze 实时 WebSocket。'
+      : '自定义语速或音量使用 Breeze HTTP 流式。恢复语速 1、音量 50 可使用实时 WebSocket。';
+  }
+
+  function voiceCanSynthesize(voice) {
+    return !['UNAVAILABLE', 'UNDEPLOYED', 'DEPLOYING'].includes(voice.status);
   }
 
   function refreshVoices() {
     var model = $('ttsModel').value.trim();
     var lib = (window.TTS_VOICE_LIBRARY || {})[model] || [];
-    var fetched = voiceCache[model] || [];
+    var fetched = voiceResults;
     var total = 0;
     var html = [];
     var choices = [];
@@ -532,9 +632,10 @@
       var id = v && v.voiceId;
       if (!id) return;
       var extra = [v.language || '', v.gender || ''].filter(Boolean).join(' · ');
-      var label = (v.name || id) + ' · ' + id + (extra ? ' · ' + extra : '') + (v.status === 'UNAVAILABLE' ? ' · 不可用' : '');
+      var unavailable = !voiceCanSynthesize(v);
+      var label = (v.name || id) + ' · ' + id + (extra ? ' · ' + extra : '') + (unavailable ? ' · 不可用' : '');
       html.push('<option value="' + esc(id) + '">' + esc(label) + '</option>');
-      choices.push({ value: id, label: label });
+      choices.push({ value: id, label: label, unavailable: unavailable });
     });
     $('voiceOptions').innerHTML = html.join('');
 
@@ -549,7 +650,8 @@
         pickHtml.push('<option value="">— 选择音色（共 ' + choices.length + ' 个）—</option>');
         choices.forEach(function (c) {
           seen[c.value] = 1;
-          pickHtml.push('<option value="' + esc(c.value) + '"' + (c.value === cur ? ' selected' : '') + '>' + esc(c.label) + '</option>');
+          pickHtml.push('<option value="' + esc(c.value) + '"' + (c.value === cur ? ' selected' : '')
+            + (c.unavailable ? ' disabled' : '') + '>' + esc(c.label) + '</option>');
         });
         if (cur && !seen[cur]) {
           pickHtml.push('<option value="' + esc(cur) + '" selected>' + esc(cur) + '（当前手输）</option>');
@@ -567,42 +669,68 @@
       : (detectFamily(model) === 'breeze' ? '（Breeze 音色属于账号，需拉取）' : '（可手输）');
   }
 
+  var voiceResults = [];
+  var voiceRequest = null;
+
+  function clearVoiceResults() {
+    if (voiceRequest) voiceRequest.abort();
+    voiceRequest = null;
+    voiceResults = [];
+    var btn = $('btnFetchVoices');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '⟳ 拉取音色';
+    }
+    if ($('voiceFetchNote')) $('voiceFetchNote').textContent = '';
+  }
+
   function fetchTtsVoices() {
+    syncTtsContext();
     var btn = $('btnFetchVoices');
     if (!btn || btn.disabled) return;
-    var model = ($('ttsModel').value || '').trim();
-    if (!model) return toast('先选择 TTS 模型', true);
-    var family = detectFamily(model);
-    var key = ($('ttsKey').value || '').trim();
-    if (!key) {
+    var context = ttsContext();
+    if (!context.model) return toast('先选择 TTS 模型', true);
+    var family = detectFamily(context.model);
+    if (!context.key) {
       $('ttsKey').focus();
-      return toast('先填写 ' + (family === 'breeze' ? 'Breeze ' : '') + 'TTS API Key，再拉取音色', true);
+      return toast('请先填写当前地址的 TTS API Key，再拉取音色', true);
     }
-    var url = ($('ttsUrl').value || '').trim() || (family === 'breeze' ? 'https://api.breeze.blue' : 'https://dashscope.aliyuncs.com');
+    if (!context.scope) return toast('请填写有效的 TTS 地址', true);
+    var url = normalizedTtsUrl(context.kind, $('ttsUrl').value);
+    var request = voiceRequest = new AbortController();
     btn.disabled = true;
     btn.textContent = '⟳ 拉取中…';
     $('voiceFetchNote').textContent = '拉取中…';
     fetch('/api/tts/voices', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: url, apiKey: key, family: family, pageSize: 100 })
+      signal: request.signal,
+      body: JSON.stringify({ url: url, apiKey: context.key, family: family, pageSize: 100 })
     }).then(function (response) {
       return response.json().catch(function () { return null; }).then(function (json) {
         if (!response.ok || !json || json.error) throw new Error((json && json.error) || ('HTTP ' + response.status));
         return json;
       });
     }).then(function (json) {
-      var list = Array.isArray(json.voices) ? json.voices : [];
-      voiceCache[model] = list;
-      if (!$('ttsVoice').value.trim() && list.length) $('ttsVoice').value = list[0].voiceId;
+      if (voiceRequest !== request) return;
+      var list = voiceResults = Array.isArray(json.voices) ? json.voices.filter(function (voice) {
+        return voice?.voiceId && (!voice.targetModel || voice.targetModel === context.model);
+      }) : [];
+      var firstUsable = list.find(function (voice) { return voiceCanSynthesize(voice); });
+      // Breeze 返回的是账号可见列表。由用户选音色，避免静默选到不适用的声音。
+      if (family !== 'breeze' && !$('ttsVoice').value.trim() && firstUsable) $('ttsVoice').value = firstUsable.voiceId;
       refreshVoices();
+      saveLast();
       var note = '已拉取 ' + list.length + ' 个' + (json.truncated ? '（数量较多，已截断）' : '');
       $('voiceFetchNote').textContent = note;
-      toast(list.length ? note + '，可在下方选择音色' : '账号下没有可用音色', !list.length);
+      toast(firstUsable ? note + '，可在下方选择音色' : '未找到可用音色', !firstUsable);
     }).catch(function (error) {
+      if (voiceRequest !== request) return;
       $('voiceFetchNote').textContent = '拉取失败';
-      toast('拉取音色失败：' + error.message, true);
-    }).then(function () {
+      toast('拉取音色失败：' + String(error.message).split(context.key).join('[已隐藏]'), true);
+    }).finally(function () {
+      if (voiceRequest !== request) return;
+      voiceRequest = null;
       btn.disabled = false;
       btn.textContent = '⟳ 拉取音色';
     });
@@ -615,7 +743,9 @@
   }
 
   function saveTts() {
+    syncTtsContext();
     var rec = collectTts();
+    if (rec.kind === 'breeze' && !normalizedTtsUrl(rec.kind, rec.url)) return toast('请填写有效的 Breeze API 地址', true);
     if ((!pipecat && !rec.url) || !rec.model || !rec.voice) return toast('先填地址、模型和音色', true);
     var idx = -1;
     for (var i = 0; i < state.tts.length; i++) if (state.tts[i].id === state.activeTts) idx = i;
@@ -630,22 +760,14 @@
       state.tts.unshift(rec);
       state.activeTts = rec.id;
     }
-    persistTts(); rememberKey('tts', rec.apiKey); renderPool(); saveLast();
+    state.ttsContext = ttsContext();
+    persistTts(); renderPool(); saveLast();
     toast('已保存 TTS 通道');
   }
-
-  var voiceCache = {}; // pipecat：按模型缓存「⟳ 拉取音色」的结果
 
   function ttsConsoleProfiles() {
     var main = safeGet('llm-tts-config-v1', null);
     return main && main.modelId ? [main] : [];
-  }
-
-  function consoleKeyFor(family, inline) {
-    if (inline) return String(inline).trim();
-    var buckets = safeGet('llm-tts-keys-v1', {}) || {};
-    var provider = family === 'breeze' ? 'breeze' : 'aliyun';
-    return String(buckets[provider] || '').trim();
   }
 
   function ttsConsoleProfile(c) {
@@ -657,20 +779,20 @@
       name: c.modelId + (c.voice ? ' · ' + c.voice : ''),
       kind: breeze ? 'breeze' : 'aliyun',
       url: c.apiUrl || (breeze ? 'https://api.breeze.blue' : 'https://dashscope.aliyuncs.com'),
-      apiKey: consoleKeyFor(fam, c.apiKey),
+      apiKey: window.TtsCredentials.consoleKey(c, breeze ? 'breeze' : 'aliyun'),
       family: fam,
       model: c.modelId,
       voice: c.voice || '',
-      format: breeze && c.fmtBreeze ? c.fmtBreeze : 'pcm',
+      format: (breeze && (c.breezeFormat || c.fmtBreeze)) || 'pcm',
       sampleRate: breeze ? 24000 : num(c.sampleRate, 24000),
-      rate: breeze ? num(c.speedBreeze, 1) : num(c.rate, 1),
+      rate: breeze ? num((c.breezeSpeed ?? c.speedBreeze), 1) : num(c.rate, 1),
       pitch: breeze ? 1 : num(c.pitch, 1),
-      volume: breeze ? Math.round(num(c.volBreeze, 1) * 50) : num(c.volume, 50),
-      instruction: breeze ? (c.instrBreeze || '') : (c.instruction || ''),
+      volume: breeze ? Math.round(num((c.breezeVol ?? c.volBreeze), 1) * 50) : num(c.volume, 50),
+      instruction: breeze ? ((c.breezeInstr ?? c.instrBreeze) || '') : (c.instruction || ''),
       paramPlacement: c.placement === 'parameters' ? 'parameters' : 'input',
       languageType: c.languageType || '',
-      languageCode: breeze ? (c.langCode || '') : '',
-      guidanceScale: breeze ? num(c.guidance, 1) : 1,
+      languageCode: breeze ? ((c.breezeLang ?? c.langCode) || '') : '',
+      guidanceScale: breeze ? num((c.breezeGuidance ?? c.guidance), 1) : 1,
       createdAt: Date.now()
     };
   }
@@ -903,7 +1025,14 @@
   }
 
   function saveLast() {
-    safeSet(LS.last, { llmId: state.activeLlm, ttsId: state.activeTts, asrId: state.activeAsr });
+    var last = { llmId: state.activeLlm, ttsId: state.activeTts, asrId: state.activeAsr };
+    if (state.ttsContext && !state.activeTts) {
+      var draft = collectTts();
+      draft.hasDraftKey = !!draft.apiKey;
+      delete draft.apiKey;
+      last.ttsDraft = draft;
+    }
+    safeSet(LS.last, last);
   }
 
   function restoreLast() {
@@ -913,10 +1042,11 @@
     for (var j = 0; j < state.tts.length; j++) if (state.tts[j].id === last.ttsId) ttsRec = state.tts[j];
     for (var k = 0; k < state.asr.length; k++) if (state.asr[k].id === last.asrId) asrRec = state.asr[k];
     if (!llmRec && state.llm.length) llmRec = state.llm[0];
-    if (!ttsRec && state.tts.length) ttsRec = state.tts[0];
+    if (!ttsRec) ttsRec = last.ttsDraft || state.tts[0];
     if (!asrRec && state.asr.length) asrRec = state.asr[0];
     applyLlm(llmRec || { maxTokens: 256, temperature: 0.7, thinking: { enabled: false, style: 'auto', effort: 'medium' } });
-    applyTts(ttsRec || { kind: 'aliyun', family: 'qwen-audio-tts', format: 'pcm', sampleRate: 24000, rate: 1, pitch: 1, volume: 50, paramPlacement: 'input' });
+    applyTts(ttsRec || { kind: 'aliyun', model: pipecat ? 'cosyvoice-v3-flash' : '', voice: pipecat ? 'longanyang' : '',
+      format: 'pcm', sampleRate: 24000, rate: 1, pitch: 1, volume: 50, paramPlacement: 'input' });
     applyAsr(asrRec || { base: 'https://dashscope.aliyuncs.com', langs: ['zh'], anchor: true, storeAudio: true, timeoutSec: 90 });
   }
 
@@ -2479,6 +2609,10 @@
     var llm = collectLlm();
     var tts = collectTts();
     if (!dryRun && (!llm.url || !llm.apiKey || !llm.model)) { switchTab('llm'); return toast('LLM 配置不完整', true); }
+    if (!skipTts && tts.kind === 'breeze' && !normalizedTtsUrl(tts.kind, tts.url)) {
+      switchTab('tts');
+      return toast('请填写有效的 Breeze API 地址', true);
+    }
     if (!skipTts && (!tts.url || !tts.apiKey || !tts.model || !tts.voice)) { switchTab('tts'); return toast('TTS 配置不完整', true); }
 
     var turn = {
@@ -2937,7 +3071,8 @@
         : (t.status === 'ok' ? '<span class="turn-tag ok">完成</span>'
           : (t.status === 'partial' ? '<span class="turn-tag bad">部分失败</span>'
             : (t.status === 'stopped' ? '<span class="turn-tag">已停止</span>'
-              : (t.status === 'interrupted' ? '<span class="turn-tag bad">被打断</span>' : '<span class="turn-tag bad">失败</span>'))));
+              : (t.status === 'ignored' ? '<span class="turn-tag">已忽略</span>'
+                : (t.status === 'interrupted' ? '<span class="turn-tag bad">被打断</span>' : '<span class="turn-tag bad">失败</span>')))));
       var foot = [];
       if (t.vad) {
         foot.push('<span class="mini"><b>VAD</b> ' + (t.vad.speechMs / 1000).toFixed(1) + 's</span>');
@@ -2948,6 +3083,20 @@
       if (asrMs) foot.push('<span class="mini"><b>ASR</b> ' + fmtSec(asrMs) + '</span>');
       if (t.metrics && t.metrics.llmTtftMs != null) foot.push('<span class="mini"><b>TTFT</b> ' + Math.round(t.metrics.llmTtftMs) + 'ms</span>');
       if (pipecat && t.metrics && t.metrics.speechEndToPcmMs != null) foot.push('<span class="mini"><b>停说 → PCM</b> ' + fmtMs(t.metrics.speechEndToPcmMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.speechEndToAsrMs != null) foot.push('<span class="mini"><b>停说 → 转写</b> ' + fmtMs(t.metrics.speechEndToAsrMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.asrConnectMs != null) foot.push('<span class="mini"><b>ASR 建连</b> ' + fmtMs(t.metrics.asrConnectMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.asrFinishToFinalMs != null) foot.push('<span class="mini"><b>ASR 收尾</b> ' + fmtMs(t.metrics.asrFinishToFinalMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.ttsSetupWaitMs != null) {
+        foot.push('<span class="mini"><b>TTS 等待连接</b> ' + fmtMs(t.metrics.ttsSetupWaitMs) + '</span>');
+        if (t.metrics.ttsConnection === 'reused') foot.push('<span class="mini">复用连接</span>');
+      }
+      if (pipecat && t.metrics && t.metrics.ttsTextToPcmMs != null) foot.push('<span class="mini"><b>文本 → 上游 PCM</b> ' + fmtMs(t.metrics.ttsTextToPcmMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.ttsPrebufferMs != null) foot.push('<span class="mini"><b>播放预缓冲</b> ' + fmtMs(t.metrics.ttsPrebufferMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.continuations > 0) foot.push('<span class="mini"><b>续说合并</b> ' + Number(t.metrics.continuations) + ' 次</span>');
+      if (pipecat && t.metrics && t.metrics.eouWaitMs > 0) foot.push('<span class="mini"><b>等待续说</b> ' + fmtMs(t.metrics.eouWaitMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.asrRoute === 'file_fallback') foot.push('<span class="mini"><b>文件转写回退</b> ' + fmtMs(t.metrics.asrFallbackMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.textSubmitToPcmMs != null) foot.push('<span class="mini"><b>文本提交 → PCM</b> ' + fmtMs(t.metrics.textSubmitToPcmMs) + '</span>');
+      if (pipecat && t.metrics && t.metrics.ttsEstimatedRebuffers != null) foot.push('<span class="mini"><b>服务端估算重缓冲</b> ' + Number(t.metrics.ttsEstimatedRebuffers) + ' 次</span>');
       if (t.e2e != null) foot.push('<span class="mini"><b>首音</b> ' + Math.round(t.e2e) + 'ms</span>');
       if (t.metrics && t.metrics.totalMs != null) foot.push('<span class="mini"><b>总</b> ' + fmtSec(t.metrics.totalMs) + '</span>');
       if (t.metrics && t.metrics.sentenceCount != null) foot.push('<span class="mini"><b>句</b> ' + t.metrics.sentenceCount + '</span>');
@@ -3511,10 +3660,11 @@
           var id = del.getAttribute('data-del');
           state[kind] = state[kind].filter(function (r) { return r.id !== id; });
           if (kind === 'llm' && state.activeLlm === id) state.activeLlm = '';
-          if (kind === 'tts' && state.activeTts === id) state.activeTts = '';
+          if (kind === 'tts' && state.activeTts === id) newTts();
           if (kind === 'asr' && state.activeAsr === id) state.activeAsr = '';
           if (kind === 'llm') persistLlm(); else if (kind === 'tts') persistTts(); else persistAsr();
           renderPool();
+          saveLast();
           return;
         }
         var item = e.target.closest('[data-id]');
@@ -3556,7 +3706,7 @@
     });
 
     // Key 填了就落盘（Pipecat 页也一样），不用点「保存到资源池」也不会丢
-    ['llmKey', 'ttsKey', 'asrKey'].forEach(function (id) {
+    ['llmKey', 'asrKey'].forEach(function (id) {
       var kind = id.slice(0, -3);
       $(id).addEventListener('input', function () { editKey(kind, this.value); });
       $(id).addEventListener('change', function () { editKey(kind, this.value); });
@@ -3567,25 +3717,38 @@
       $(id).addEventListener('change', updateThinkPreview);
     });
 
-    /* input 与 change 双绑：鼠标从 datalist 选项确认、输入法组合态收尾时，
-       部分浏览器只派发 change。只绑 input 会漏掉「模型换了但协议没换」的情况，
-       结果就是 Breeze 的 Key 被发去请求百炼，拿回一个 401。 */
     var onTtsModelChange = function () {
-      var model = ($('ttsModel').value || '').trim();
-      var fam = detectFamily(model);
-      $('ttsFamily').value = fam;
-      var wantKind = fam === 'breeze' ? 'breeze' : ($('ttsKind').value === 'openai' ? 'openai' : 'aliyun');
-      if ($('ttsKind').value !== wantKind) $('ttsKind').value = wantKind;
+      var model = $('ttsModel').value.trim();
+      if (!model) return syncTtsContext();
+      var family = detectFamily(model);
+      var kind = $('ttsKind').value === 'openai' ? 'openai' : (family === 'breeze' ? 'breeze' : 'aliyun');
+      if (kind !== $('ttsKind').value) $('ttsUrl').value = defaultTtsUrl(kind);
+      if (kind === 'breeze' && !hasBreezeTtsOption()) $('ttsKind').add(new Option('Breeze Blue', 'breeze'));
+      $('ttsKind').value = kind;
+      $('ttsFamily').value = family;
       syncTtsKind();
-      refreshVoices();
-      $('voiceFetchNote').textContent = '';
+      syncTtsContext();
     };
-    $('ttsModel').addEventListener('input', onTtsModelChange);
-    $('ttsModel').addEventListener('change', onTtsModelChange);
-    $('ttsKind').addEventListener('change', syncTtsKind);
+    ['input', 'change'].forEach(function (event) {
+      $('ttsModel').addEventListener(event, onTtsModelChange);
+      $('ttsKey').addEventListener(event, editTtsKey);
+      $('ttsUrl').addEventListener(event, syncTtsContext);
+      ['ttsName', 'ttsVoice', 'ttsFormat', 'ttsSampleRate', 'ttsRate', 'ttsPitch', 'ttsVolume', 'ttsInstruction', 'ttsFamily',
+        'ttsPlacement', 'ttsBreezeLanguage', 'ttsBreezeGuidance'].forEach(function (id) {
+        $(id)?.addEventListener(event, function () { refreshTtsRouteHint(); saveLast(); });
+      });
+    });
+    $('ttsKind').addEventListener('change', function () {
+      var kind = $('ttsKind').value;
+      if (kind !== state.ttsContext?.kind) $('ttsUrl').value = defaultTtsUrl(kind);
+      if (kind !== 'breeze') $('ttsFamily').value = detectFamily($('ttsModel').value);
+      syncTtsKind();
+      syncTtsContext();
+    });
     if ($('ttsVoicePick')) {
       $('ttsVoicePick').addEventListener('change', function () {
         if (this.value) $('ttsVoice').value = this.value;
+        saveLast();
       });
     }
     if ($('btnFetchVoices')) $('btnFetchVoices').addEventListener('click', fetchTtsVoices);
@@ -3787,6 +3950,12 @@
       ['cosyvoice-v3-plus', 'cosyvoice-v3-plus · 复刻/设计音色'],
       ['cosyvoice-v2', 'cosyvoice-v2 · 旧版兼容']
     ]],
+    ['百炼 Qwen-Audio TTS（HTTP SSE）', [
+      ['qwen-audio-3.1-tts-flash', 'qwen-audio-3.1-tts-flash · 低延迟'],
+      ['qwen-audio-3.1-tts-plus', 'qwen-audio-3.1-tts-plus · 音质优先'],
+      ['qwen-audio-3.0-tts-flash', 'qwen-audio-3.0-tts-flash'],
+      ['qwen-audio-3.0-tts-plus', 'qwen-audio-3.0-tts-plus'],
+    ]],
     ['Breeze Blue（流式 PCM · 24kHz）', [
       ['breeze-tts-2', 'breeze-tts-2 · 中/英'],
       ['breeze-tts-2-multilingual', 'breeze-tts-2-multilingual · 52 语言']
@@ -3810,7 +3979,11 @@
   }
 
   function isPipecatTtsModel(model) {
-    return /^cosyvoice-[a-z0-9.-]+$/i.test(model || '') || /^breeze-tts-[a-z0-9.-]+$/i.test(model || '');
+    return isQwenAudioTts(model) || /^cosyvoice-[a-z0-9.-]+$/i.test(model || '') || /^breeze-tts-[a-z0-9.-]+$/i.test(model || '');
+  }
+
+  function isQwenAudioTts(model) {
+    return /^qwen-audio-3\.[01]-tts-(?:flash|plus)$/.test(model || '');
   }
 
   function legacyProfiles(kind) {
@@ -3823,7 +3996,7 @@
       return (String(b && b.id) === String(lastId) ? 1 : 0) - (String(a && a.id) === String(lastId) ? 1 : 0);
     }).map(function (record) {
       var copy = Object.assign({}, record);
-      if (!copy.apiKey) copy.apiKey = keys[kind] || '';
+      if (kind !== 'tts' && !copy.apiKey) copy.apiKey = keys[kind] || '';
       return copy;
     }).filter(function (record) { return record && typeof record === 'object'; });
   }
@@ -3837,8 +4010,8 @@
     ({ llm: applyLlm, tts: applyTts, asr: applyAsr })[kind](copy);
     var rec = { llm: collectLlm, tts: collectTts, asr: collectAsr }[kind]();
     var complete = kind === 'llm' ? !!(rec.url && rec.model)
-      : kind === 'tts' ? !!(rec.model && rec.voice) : !!(rec.model);
-    if (complete) ({ llm: saveLlm, tts: saveTts, asr: saveAsr })[kind]();
+      : kind === 'tts' ? !!(rec.model && rec.voice && rec.apiKey) : !!(rec.model);
+    if (kind === 'tts' ? rec.model && rec.voice : complete) ({ llm: saveLlm, tts: saveTts, asr: saveAsr })[kind]();
     return { rec: rec, complete: complete };
   }
 
@@ -3945,7 +4118,6 @@
         var legacyTts = legacyProfiles('tts').filter(function (r) { return isPipecatTtsModel(r.model); });
         tts = legacyTts.filter(function (r) { return r.apiKey; })[0] || legacyTts[0] || null;
       }
-      if (tts && !tts.apiKey) tts.apiKey = safeGet(voiceStore.keys, {}).tts || '';
 
       // ASR：语音对话 ASR 池（旧模型不支持时转为 Paraformer 实时）
       var asr = null;
@@ -3966,7 +4138,12 @@
       if (tts) {
         var filledTts = fillPipecatProfile('tts', tts);
         if (filledTts.complete) imported.push('TTS' + (/^breeze-/i.test(tts.model) ? '（Breeze）' : ''));
-        else { missing.push('TTS 音色'); switchTab('tts'); notes.push('已填入 ' + tts.model + '，请点「⟳ 拉取音色」选择音色'); }
+        else {
+          var needsKey = !filledTts.rec.apiKey;
+          missing.push(needsKey ? 'TTS API Key' : 'TTS 音色');
+          switchTab('tts');
+          notes.push('已填入 ' + tts.model + (needsKey ? '，请填写当前地址对应的 Key' : '，请点「⟳ 拉取音色」选择音色'));
+        }
       } else missing.push('TTS');
       if (asr) {
         fillPipecatProfile('asr', asr);
@@ -4026,21 +4203,6 @@
       }
       return legacyVoiceKey('llm');
     }
-    if (kind === 'tts') {
-      var buckets = safeGet('llm-tts-keys-v1', {}) || {};
-      var provider = rec.kind === 'breeze' || /^breeze-/i.test(rec.model || '') ? 'breeze' : 'aliyun';
-      if (buckets[provider]) return String(buckets[provider]).trim();
-      var main = safeGet('llm-tts-config-v1', null);
-      if (main && main.apiKey && String(main.modelId || '') === String(rec.model || '')) return String(main.apiKey).trim();
-      list = safeGet('llm-voice-tts-v1', []);
-      if (Array.isArray(list)) {
-        for (i = 0; i < list.length; i++) {
-          item = list[i];
-          if (item && item.apiKey && item.url === rec.url && item.model === rec.model) return String(item.apiKey).trim();
-        }
-      }
-      return legacyVoiceKey('tts');
-    }
     list = safeGet('llm-voice-asr-v1', []);
     if (Array.isArray(list)) {
       for (i = 0; i < list.length; i++) {
@@ -4061,14 +4223,14 @@
     var rec = activePoolRecord(kind);
     if (rec) {
       rec.apiKey = value;
-      ({ llm: persistLlm, tts: persistTts, asr: persistAsr })[kind]();
+      ({ llm: persistLlm, asr: persistAsr })[kind]();
     }
     return true;
   }
 
   function backfillPipecatKeys() {
     if (!pipecat) return;
-    ['llm', 'tts', 'asr'].forEach(function (kind) {
+    ['llm', 'asr'].forEach(function (kind) {
       if (($(kind + 'Key').value || '').trim()) return;
       var rec = activePoolRecord(kind);
       var key = sourcePipecatKey(kind, rec);
@@ -4122,7 +4284,6 @@
       restoreLast();
       backfillPipecatKeys();
       if (!state.llm.length) applyLlm({ url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', maxTokens: 512 });
-      if (!state.tts.length) applyTts({ url: 'https://dashscope.aliyuncs.com', kind: 'aliyun', model: 'cosyvoice-v3-flash', voice: 'longanyang' });
       if (!state.asr.length) newAsr();
       renderPool();
     });
