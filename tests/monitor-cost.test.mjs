@@ -73,6 +73,28 @@ test('填价格前记下的 token 不丢：补上单价后历史一起重算', (
   assert.equal(hit.costCents, 0, '没有单价时费用为 0');
   assert.equal(hit.tokensIn, 351, '但 token 必须照记，否则补价后历史就没了');
   assert.equal(hit.priceSource, 'none');
+  assert.equal(store.costReport({ days: 7 }).today.costCents, 0, '补价前历史是 0');
+
+  store.saveSettings({ costPerMTokIn: 100, costPerMTokOut: 100 });
+  const report = store.costReport({ days: 7 });
+  // 351×100/1e6 + 3×100/1e6 = 0.0354 元 = 3.54 分
+  assert.ok(Math.abs(report.today.costCents - 3.54) < 1e-6, `补价后历史应一起重算，实际 ${report.today.costCents}`);
+  assert.ok(Math.abs(report.last7.costYuan - 0.0354) < 1e-9);
+  assert.ok(Math.abs(store.targetCostSummary(tid).costCents - 3.54) < 1e-6, '模型行的今日费用同样要重算');
+});
+
+test('费用总览用当前单价：模型级单价要生效，改价后历史跟着重算', (t) => {
+  const { store, tid } = fixture(t, { targetCostIn: 100, targetCostOut: 100, settings: { costTz: '+08:00' } });
+  store.bumpCost(l3(tid), null);
+  let report = store.costReport({ days: 7 });
+  assert.equal(report.targets[0].effectivePriceIn, 100, '模型级价格要覆盖全局（listCards 得带 cost_in）');
+  assert.equal(report.pricing.configured, true, '只填了模型价也算配置了单价');
+  assert.ok(Math.abs(report.today.costCents - 3.54) < 1e-6, `实际 ${report.today.costCents}`);
+
+  store.updateTarget(tid, { costIn: 200, costOut: 200 });
+  report = store.costReport({ days: 7 });
+  assert.equal(report.targets[0].effectivePriceIn, 200);
+  assert.ok(Math.abs(report.today.costCents - 7.08) < 1e-6, `改价后历史金额要一起变，实际 ${report.today.costCents}`);
 });
 
 test('按天汇总：同一天多次探测累加，探针数、token、估算数分别统计', (t) => {
@@ -198,6 +220,21 @@ test('GET /costs 返回今天 / 近 7 天 / 序列 / 排行，并带上是否已
   assert.equal(empty.body.total.probes, 1);
   assert.equal(empty.body.model, 'm1');
   assert.equal(empty.body.series.length, 7);
+});
+
+test('GET /costs?targetId= 的历史金额也按当前单价重算', async (t) => {
+  const { store, call } = await withApi(t);
+  const cid = store.createChannel({ name: 'ch', baseUrl: 'https://example.invalid' });
+  const tid = store.createTarget(cid, { model: 'm' });
+  store.bumpCost(l3(tid), null);
+  const before = await call('/costs?days=7&targetId=' + encodeURIComponent(tid));
+  assert.equal(before.body.total.costCents, 0, '没填价时是 0');
+
+  await call('/settings', { method: 'PUT', body: JSON.stringify({ costPerMTokIn: 100, costPerMTokOut: 100 }) });
+  const after = await call('/costs?days=7&targetId=' + encodeURIComponent(tid));
+  assert.ok(after.body.total.costCents > 0, '补价后单目标视图也要重算');
+  assert.equal(after.body.series.at(-1).costCents, after.body.total.costCents);
+  assert.equal(after.body.pricing.effectiveIn, 100);
 });
 
 test('GET /costs 的 days 参数被夹紧，未知目标返回 404', async (t) => {

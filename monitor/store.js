@@ -451,7 +451,7 @@ export class MonitorStore {
     this._views.set('getState', q('SELECT * FROM target_state WHERE target_id = ?'));
     this._views.set('listCards', q(`
       SELECT t.id, t.channel_id, t.model, t.interval_sec, t.timeout_ms, t.max_tokens, t.levels,
-             t.deep_interval_sec, t.enabled, t.created_at,
+             t.deep_interval_sec, t.enabled, t.created_at, t.cost_in, t.cost_out,
              c.name AS channel_name, c.base_url, c.provider, c.group_name,
              c.enabled AS channel_enabled,
              s.state, s.score, s.since, s.consecutive_fail, s.consecutive_ok,
@@ -908,14 +908,22 @@ export class MonitorStore {
         COALESCE(SUM(estimated_probes),0) AS estimated,
         COALESCE(SUM(cost_cents),0) AS cents
       FROM cost_daily WHERE target_id = ? AND day >= ?`).get(targetId, fromDay);
+    const tokensIn = Number(row.tokensIn || 0);
+    const tokensOut = Number(row.tokensOut || 0);
+    const target = this.getTarget(targetId);
+    const price = target ? this.priceFor(target) : null;
+    // 与 costReport 同口径：按当前单价从 token 重算，不读写入时的 cost_cents 快照
+    const cents = price
+      ? costCents({ tokensIn, tokensOut, priceIn: price.in, priceOut: price.out })
+      : Number(row.cents || 0);
     return {
       days,
       probes: Number(row.probes || 0),
-      tokensIn: Number(row.tokensIn || 0),
-      tokensOut: Number(row.tokensOut || 0),
+      tokensIn,
+      tokensOut,
       estimatedProbes: Number(row.estimated || 0),
-      costCents: Number(row.cents || 0),
-      costYuan: Number(row.cents || 0) / 100
+      costCents: cents,
+      costYuan: cents / 100
     };
   }
 
@@ -927,19 +935,40 @@ export class MonitorStore {
     const sql = targetId
       ? 'SELECT * FROM cost_daily WHERE target_id = ? AND day >= ? ORDER BY day ASC'
       : 'SELECT * FROM cost_daily WHERE day >= ? ORDER BY day ASC';
+    const prices = new Map();
+    const priceOf = (id) => {
+      if (!prices.has(id)) {
+        const t = this.getTarget(id);
+        prices.set(id, t ? this.priceFor(t) : null);
+      }
+      return prices.get(id);
+    };
     return (targetId ? this.db.prepare(sql).all(targetId, fromDay) : this.db.prepare(sql).all(fromDay))
-      .map((r) => ({
-        day: Number(r.day),
-        dayStart: Number(r.day_start),
-        targetId: r.target_id,
-        probes: Number(r.probes || 0),
-        billedRequests: Number(r.billed_requests || 0),
-        tokensIn: Number(r.tokens_in || 0),
-        tokensOut: Number(r.tokens_out || 0),
-        estimatedProbes: Number(r.estimated_probes || 0),
-        costCents: Number(r.cost_cents || 0),
-        costYuan: Number(r.cost_cents || 0) / 100
-      }));
+      .map((r) => {
+        // cost_daily.cost_cents 是写入当时的快照：之后补单价 / 改价，历史行里的
+        // 金额还是旧价算出来的。展示一律按「当前单价 × token」重算（pricing.js 第 4 条）。
+        const price = priceOf(r.target_id);
+        const cents = price
+          ? costCents({
+            tokensIn: Number(r.tokens_in || 0),
+            tokensOut: Number(r.tokens_out || 0),
+            priceIn: price.in,
+            priceOut: price.out
+          })
+          : Number(r.cost_cents || 0);
+        return {
+          day: Number(r.day),
+          dayStart: Number(r.day_start),
+          targetId: r.target_id,
+          probes: Number(r.probes || 0),
+          billedRequests: Number(r.billed_requests || 0),
+          tokensIn: Number(r.tokens_in || 0),
+          tokensOut: Number(r.tokens_out || 0),
+          estimatedProbes: Number(r.estimated_probes || 0),
+          costCents: cents,
+          costYuan: cents / 100
+        };
+      });
   }
 
   /**
@@ -997,6 +1026,7 @@ export class MonitorStore {
         const guess = dayStart(r.dayStart, zone);
         key = bucket.has(guess) ? guess : null;
       }
+      const card = byTarget.get(r.targetId);
       const add = (into) => {
         into.probes += r.probes;
         into.billedRequests += r.billedRequests;
@@ -1008,7 +1038,6 @@ export class MonitorStore {
       const hit = key == null ? null : bucket.get(key);
       if (hit) {
         add(hit);
-        const card = byTarget.get(r.targetId);
         if (card) {
           const item = hit.items.get(r.targetId) || {
             targetId: r.targetId, channel: card.channel, model: card.model, ...blank(),
@@ -1019,7 +1048,6 @@ export class MonitorStore {
         }
       }
       add(total);
-      const card = byTarget.get(r.targetId);
       if (card) add(card);
     }
 

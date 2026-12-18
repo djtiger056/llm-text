@@ -21,6 +21,7 @@
     { group: '观测', items: [
       { id: 'wall', href: '/wall.html', label: '中控台', icon: 'grid', title: '实时运行中控台', eyebrow: 'OBSERVE / OVERVIEW' },
       { id: 'monitor', href: '/monitor.html', label: '渠道监控', icon: 'channel', title: '渠道资产与事件', eyebrow: 'OBSERVE / CHANNELS' },
+      { id: 'costs', href: '/monitor.html?tab=costs', label: '探测费用', icon: 'activity', title: '探测费用', eyebrow: 'OBSERVE / COSTS' },
       { id: 'ha', href: '/ha.html', label: '高可用路由', icon: 'pipeline', title: '高可用路由中控台', eyebrow: 'OBSERVE / HA ROUTING' }
     ] },
     { group: '诊断', items: [

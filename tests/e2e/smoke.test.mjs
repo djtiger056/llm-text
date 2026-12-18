@@ -28,7 +28,11 @@ function findChrome() {
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'
   ].filter(Boolean);
   return candidates.find((p) => existsSync(p)) || '';
 }
@@ -122,7 +126,7 @@ describe('前端冒烟', { skip: CHROME ? false : '未找到 Chromium，跳过�
   });
 
   test('系统分组深链能切到对应页签并高亮', async () => {
-    for (const [tab, label] of [['notify', '通知出口'], ['settings', '存储与设置']]) {
+    for (const [tab, label] of [['notify', '通知出口'], ['settings', '存储与设置'], ['costs', '探测费用']]) {
       const { ctx, page } = await openPage(`/monitor.html?tab=${tab}`);
       assert.equal(await page.getAttribute('.mon-tab.on', 'data-tab'), tab);
       assert.ok(await page.isVisible(`#p-${tab}`), `${tab} 面板未显示`);
