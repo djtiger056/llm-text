@@ -22,10 +22,12 @@ class Turn:
         self.events = []
         self.marks = {}
         self.reply_text = None
+        self.vad_silence_audio_ms = None
         self.continuations = 0
         self.eou_wait_ms = 0
         self.asr_route = None
         self.asr_fallback_reason = None
+        self.breeze_ttfa_ms = None
         self.tts_rebuffers = None
         self.tts_route = None
         self.tts_connection = None
@@ -34,11 +36,16 @@ class Turn:
         self.output_rate = None
         self.audio = {"user": bytearray(), "assistant": bytearray()} if save_audio else None
 
-    def ms(self):
-        return round((time.monotonic() - self.origin) * 1000, 1)
+    def ms(self, at=None):
+        return round(((time.monotonic() if at is None else at) - self.origin) * 1000, 1)
 
     def mark(self, name):
-        self.marks.setdefault(name, self.ms())
+        if name not in self.marks:
+            self.marks[name] = self.ms()
+
+    def note_breeze_ttfa(self, ms):
+        if self.breeze_ttfa_ms is None:
+            self.breeze_ttfa_ms = ms
 
     def capture(self, role, audio):
         if self.audio is not None:
@@ -56,23 +63,35 @@ class Turn:
             ("llmToTtsTextReadyMs", "llmStart", "ttsStart"),
             ("ttsUpstreamFirstPcmMs", "ttsStart", "upstreamPcm"),
             ("speechEndToAsrMs", "speechEnd", "final"), ("asrConnectMs", "asrStart", "asrReady"),
+            ("vadQuietToDecisionMs", "vadQuiet", "speechEnd"),
+            ("vadQuietToPcmMs", "vadQuiet", "audio"),
             ("asrFinishToFinalMs", "asrFinishSent", "final"),
+            ("asrFinishToProviderFinalMs", "asrFinishSent", "asrFinalReceived"),
             ("asrFallbackMs", "asrFallbackStart", "asrFallbackEnd"),
             ("ttsSetupWaitMs", "ttsSetupWaitStart", "ttsSetupWaitEnd"),
             ("ttsTextToPcmMs", "ttsText", "upstreamPcm"), ("ttsPrebufferMs", "upstreamPcm", "audio"),
+            ("ttsSubmitToPcmMs", "ttsSubmit", "upstreamPcm"),
+            ("ttsCommitToPcmMs", "ttsCommit", "upstreamPcm"),
+            ("pcmToOutputStartMs", "audio", "outputStart"),
             ("textSubmitToPcmMs", "textSubmit", "audio"),
             ("ttsTotalMs", "ttsStart", "ttsDone"), ("speechEndToPcmMs", "speechEnd", "audio"),
             ("bargeInAcceptedMs", None, "bargeIn"),
             ("interruptToOutputStoppedMs", "interrupt", "outputStopped"),
         ):
             if end in self.marks and (start is None or start in self.marks):
-                result[name] = round(self.marks[end] - self.marks.get(start, 0), 1)
+                elapsed = round(self.marks[end] - self.marks.get(start, 0), 1)
+                if elapsed >= 0:
+                    result[name] = elapsed
+        if self.vad_silence_audio_ms is not None:
+            result["vadSilenceAudioMs"] = self.vad_silence_audio_ms
         if self.tts_route is not None:
             result["ttsRoute"] = self.tts_route
         if self.tts_connection is not None:
             result["ttsConnection"] = self.tts_connection
         if self.tts_fallback_reason is not None:
             result["ttsFallbackReason"] = self.tts_fallback_reason
+        if self.breeze_ttfa_ms is not None:
+            result["breezeProviderTtfaMs"] = self.breeze_ttfa_ms
         if self.tts_rebuffers is not None:
             result["ttsEstimatedRebuffers"] = self.tts_rebuffers
         if self.asr_route is not None:
@@ -84,9 +103,13 @@ class Turn:
         if self.output_rate:
             result["assistantPcmMs"] = round(self.output_samples * 1000 / self.output_rate, 1)
         phases = {name: [self.marks[start], self.marks.get(end)] for name, start, end in (
-            ("asr", "asrStart", "final"), ("llm", "llmStart", "llmFinal"),
-            ("tts", "ttsStart", "ttsDone"), ("output", "audio", "outputStopped"),
-        ) if start in self.marks}
+            ("vad", "vadQuiet", "speechEnd"), ("asr", "asrStart", "final"),
+            ("asrTail", "asrFinishSent", "asrFinalReceived"),
+            ("llm", "llmStart", "llmFinal"), ("textReady", "delta", "ttsStart"),
+            ("tts", "ttsStart", "ttsDone"), ("ttsUpstream", "ttsSubmit", "upstreamPcm"),
+            ("buffer", "upstreamPcm", "audio"), ("output", "audio", "outputStopped"),
+        ) if start in self.marks and (name != "textReady" or end in self.marks)
+            and (end not in self.marks or self.marks[start] <= self.marks[end])}
         if phases:
             result["phaseTimes"] = phases
         return result

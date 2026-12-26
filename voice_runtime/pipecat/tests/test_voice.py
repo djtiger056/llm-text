@@ -16,7 +16,7 @@ from events import Events, Turn
 from speech_input import BargeInEvidence, WorkbenchVAD, join_transcripts, needs_continuation, speech_rejection
 from websockets.protocol import State
 import httpx
-from providers import (BreezeConnection, ProviderError, RealtimeUnavailable, _breeze_text_parts, connect_breeze_realtime,
+from providers import (BreezeConnection, BreezeSession, ProviderError, RealtimeUnavailable, _breeze_text_parts, connect_breeze_realtime,
                        create_breeze_realtime_session, recognize, recognize_file, synthesize, synthesize_breeze,
                        synthesize_breeze_realtime, synthesize_qwen_audio)
 
@@ -175,7 +175,7 @@ class ProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "ready")
         self.assertEqual(socket.requests[1:-1], [chunk * 5, chunk])
         self.assertEqual(socket.requests[-1]["header"]["action"], "finish-task")
-        self.assertEqual(marks, ["asrReady", "asrFinishSent"])
+        self.assertEqual(marks, ["asrReady", "asrFinishSent", "asrFinalReceived"])
 
     async def test_provider_error_and_empty(self):
         for name, script in [("empty_transcript", []), ("provider_rejected", ["task-failed"]), ("invalid_pcm", [b"bad"])]:
@@ -318,12 +318,13 @@ class SessionClient:
 
 
 class RealtimeSocket:
-    def __init__(self, subprotocol=None, chunks=()):
+    def __init__(self, subprotocol=None, chunks=(), ttfa=None):
         self.incoming = asyncio.Queue()
         self.sent = []
         self.closed = False
         self.subprotocol = subprotocol
         self.chunks = list(chunks)
+        self.ttfa = ttfa
         self.state = State.OPEN
         self.turn_id = None
 
@@ -333,6 +334,9 @@ class RealtimeSocket:
         if body.get("type") == "turn.start":
             self.turn_id = body["turn_id"]
         if body.get("type") == "turn.end":
+            if self.ttfa is not None:
+                for ttfa, turn_id in ((500, "wrong-turn"), ("123", self.turn_id), (self.ttfa, self.turn_id)):
+                    self.incoming.put_nowait(json.dumps({"type": "audio.started", "turn_id": turn_id, "ttfa_ms": ttfa}))
             for item in self.chunks:
                 self.incoming.put_nowait(item)
             self.incoming.put_nowait(json.dumps({"type": "turn.done", "turn_id": self.turn_id}))
@@ -344,6 +348,36 @@ class RealtimeSocket:
     async def close(self, code=None):
         self.closed = True
         self.state = State.CLOSED
+
+
+class InterruptedRealtimeSocket(RealtimeSocket):
+    """Hold the first turn open; tests control the old turn's terminal event."""
+
+    def __init__(self, first_pcm=b"\x01\x02", **kwargs):
+        super().__init__(**kwargs)
+        self.first_pcm = first_pcm
+        self.starts = 0
+        self.first_commit = asyncio.Event()
+        self.cancel_sent = asyncio.Event()
+
+    def emit(self, kind, turn_id=None):
+        self.incoming.put_nowait(json.dumps({"type": kind, "turn_id": turn_id or self.turn_id}))
+
+    async def send(self, message):
+        body = json.loads(message)
+        if body["type"] == "turn.start":
+            self.starts += 1
+        if body["type"] == "turn.end" and self.starts == 1:
+            self.sent.append(body)
+            if self.first_pcm:
+                self.emit("audio.started")
+                self.incoming.put_nowait(self.first_pcm)
+            self.first_commit.set()
+        elif body["type"] == "turn.cancel":
+            self.sent.append(body)
+            self.cancel_sent.set()
+        else:
+            await super().send(message)
 
 
 class BreezeRealtimeTest(unittest.IsolatedAsyncioTestCase):
@@ -379,13 +413,22 @@ class BreezeRealtimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_streams_pcm_with_no_flush_for_short_reply(self):
         socket = RealtimeSocket(chunks=[b"\x01\x02\x03", b"\x04\x05\x06"])
         connection = BreezeConnection(socket, {})
-        chunks = [chunk async for chunk in synthesize_breeze_realtime(connection, "Hello, friend. 再见！")]
+        marks = Turn(False)
+        chunks = [chunk async for chunk in synthesize_breeze_realtime(connection, "Hello, friend. 再见！", mark=marks.mark)]
+        self.assertEqual(list(marks.marks), ["ttsSubmit", "ttsCommit"])
         self.assertEqual(chunks, [b"\x01\x02", b"\x03\x04\x05\x06"])
         self.assertEqual([m["type"] for m in socket.sent], ["turn.start", "text.append", "turn.end"])
         self.assertEqual(socket.sent[1]["text"], "Hello, friend. 再见！")
         self.assertTrue(connection.used)
         self.assertTrue(connection.available())
         self.assertFalse(socket.closed)
+
+    async def test_reports_only_valid_ttfa_for_the_matching_turn(self):
+        socket = RealtimeSocket(chunks=[b"\x01\x02"], ttfa=123)
+        seen = []
+        chunks = [chunk async for chunk in synthesize_breeze_realtime(BreezeConnection(socket, {}), "你好。", on_ttfa=seen.append)]
+        self.assertEqual(chunks, [b"\x01\x02"])
+        self.assertEqual(seen, [123])
 
     async def test_long_reply_flushes_at_the_group_boundary_in_one_turn(self):
         socket = RealtimeSocket(chunks=[b"\x01\x02"])
@@ -428,7 +471,7 @@ class BreezeRealtimeTest(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertTrue(socket.closed)
 
-    async def test_fallback_signals_and_cancel(self):
+    async def test_fallback_signals_and_invalid_pcm(self):
         unsupported = SessionClient(SessionResponse(status=404))
         with self.assertRaises(RealtimeUnavailable):
             await create_breeze_realtime_session(self.CONFIG, client_factory=lambda: unsupported)
@@ -443,24 +486,95 @@ class BreezeRealtimeTest(unittest.IsolatedAsyncioTestCase):
             async for _ in synthesize_breeze_realtime(BreezeConnection(odd, {}), "你好。"):
                 pass
 
-        hanging = RealtimeSocket()
+    async def test_pending_read_hands_socket_to_background_recovery(self):
+        socket = InterruptedRealtimeSocket(first_pcm=b"")
+        session = BreezeSession(self.CONFIG)
+        connection = session.connection = BreezeConnection(socket, {})
+        self.addAsyncCleanup(session.close)
+        with patch("providers.BREEZE_CANCEL_WAIT_SECONDS", 2), \
+                patch("providers.create_breeze_realtime_session") as create:
+            async with aclosing(synthesize_breeze_realtime(connection, "你好。")) as stream:
+                task = asyncio.create_task(anext(stream))
+                try:
+                    await asyncio.wait_for(socket.first_commit.wait(), 1)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+            self.assertFalse(connection.available())
+            self.assertFalse(socket.cancel_sent.is_set())
+            session.recover_after_interrupt(connection)
+            await asyncio.wait_for(socket.cancel_sent.wait(), 1)
+            self.assertFalse(connection.available())
+            socket.emit("turn.cancelled")
+            self.assertEqual(await session.acquire(), (connection, None))
+            self.assertTrue(connection.available())
+            create.assert_not_called()
 
-        async def noop():
-            await asyncio.sleep(60)
+    async def test_queued_completion_can_be_reused_without_sending_cancel(self):
+        session = BreezeSession(self.CONFIG)
+        self.addAsyncCleanup(session.close)
+        socket = InterruptedRealtimeSocket()
+        connection = session.connection = BreezeConnection(socket, {})
+        async with aclosing(synthesize_breeze_realtime(connection, "旧的回复。")) as stream:
+            self.assertEqual(await anext(stream), socket.first_pcm)
+            socket.incoming.put_nowait(b"\xaa\xbb")
+            socket.emit("turn.done")
+        with patch("providers.create_breeze_realtime_session") as create:
+            session.recover_after_interrupt(connection)
+            self.assertEqual(await session.acquire(), (connection, None))
+            create.assert_not_called()
+        self.assertFalse(socket.cancel_sent.is_set())
+        self.assertFalse(socket.closed)
 
-        hanging.recv = noop
-        connection = BreezeConnection(hanging, {})
-        stream = synthesize_breeze_realtime(connection, "你好。")
-        task = asyncio.create_task(anext(stream))
-        for _ in range(20):
-            if any(m["type"] == "turn.end" for m in hanging.sent):
-                break
-            await asyncio.sleep(0.01)
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
-        self.assertIn("turn.cancel", [m["type"] for m in hanging.sent])
-        self.assertFalse(connection.available())
+    async def test_missing_or_ambiguous_cancel_confirmation_opens_one_replacement(self):
+        for outcome in ("timeout", "wrong-turn", "done-after-cancel"):
+            with self.subTest(outcome=outcome):
+                session = BreezeSession(self.CONFIG)
+                socket = InterruptedRealtimeSocket()
+                connection = session.connection = BreezeConnection(socket, {})
+                replacement = BreezeConnection(RealtimeSocket(), {})
+                async with aclosing(synthesize_breeze_realtime(connection, "旧的回复。")) as stream:
+                    await anext(stream)
+                # Only the timeout case needs a short deadline; the others send their event explicitly.
+                deadline = .03 if outcome == "timeout" else 2
+                with patch("providers.BREEZE_CANCEL_WAIT_SECONDS", deadline), \
+                        patch("providers.create_breeze_realtime_session", return_value={}) as create, \
+                        patch("providers.connect_breeze_realtime", return_value=replacement) as connect:
+                    try:
+                        session.recover_after_interrupt(connection)
+                        await asyncio.wait_for(socket.cancel_sent.wait(), 1)
+                        if outcome == "wrong-turn":
+                            socket.emit("turn.cancelled", "another-turn")
+                        elif outcome == "done-after-cancel":
+                            socket.emit("turn.done")
+                            socket.emit("error")  # May follow a late cancel when no turn remains.
+                        session.warm()
+                        session.recover_after_interrupt(connection)
+                        self.assertEqual(await session.acquire(), (replacement, None))
+                        self.assertTrue(socket.closed)
+                        create.assert_awaited_once_with(self.CONFIG)
+                        connect.assert_awaited_once_with({})
+                    finally:
+                        await session.close()
+
+    async def test_closing_session_cancels_recovery_without_starting_a_replacement(self):
+        session = BreezeSession(self.CONFIG)
+        self.addAsyncCleanup(session.close)
+        socket = InterruptedRealtimeSocket()
+        connection = session.connection = BreezeConnection(socket, {})
+        async with aclosing(synthesize_breeze_realtime(connection, "旧的回复。")) as stream:
+            await anext(stream)
+        with patch("providers.BREEZE_CANCEL_WAIT_SECONDS", 2), \
+                patch("providers.create_breeze_realtime_session") as create:
+            session.recover_after_interrupt(connection)
+            await asyncio.wait_for(socket.cancel_sent.wait(), 1)
+            await session.close()
+            self.assertTrue(socket.closed)
+            self.assertIsNone(session.setup)
+            self.assertIsNone(session.connection)
+            session.warm()
+            create.assert_not_called()
 
 
 class Connection:
@@ -501,13 +615,22 @@ class PlaybackTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_phase_timing_preserves_overlap_and_separates_pcm_from_playback_stop(self):
         turn = Turn(False)
-        turn.marks.update(asrStart=10, final=210, llmStart=212, delta=440, llmFinal=650,
-                          ttsStart=450, ttsText=490, upstreamPcm=560, audio=580,
+        turn.marks.update(asrStart=10, vadQuiet=100, speechEnd=180, asrFinishSent=190, asrFinalReceived=207,
+                          final=210, llmStart=212, delta=440, llmFinal=650, ttsStart=450, ttsText=490,
+                          ttsSubmit=520, ttsCommit=536, upstreamPcm=560, audio=580, outputStart=589,
                           ttsDone=800, outputStopped=920)
         turn.reply_text = "回答。"
         stats = turn.metrics()
-        self.assertEqual(stats["phaseTimes"], {"asr": [10, 210], "llm": [212, 650],
-                                               "tts": [450, 800], "output": [580, 920]})
+        self.assertEqual(stats["phaseTimes"], {"vad": [100, 180], "asr": [10, 210], "asrTail": [190, 207],
+                                                "llm": [212, 650], "textReady": [440, 450], "tts": [450, 800],
+                                                "ttsUpstream": [520, 560], "buffer": [560, 580], "output": [580, 920]})
+        self.assertEqual(stats["vadQuietToDecisionMs"], 80)
+        self.assertEqual(stats["vadQuietToPcmMs"], 480)
+        self.assertEqual(stats["asrFinishToProviderFinalMs"], 17)
+        self.assertEqual(stats["asrFinishToFinalMs"], 20)
+        self.assertEqual(stats["ttsSubmitToPcmMs"], 40)
+        self.assertEqual(stats["ttsCommitToPcmMs"], 24)
+        self.assertEqual(stats["pcmToOutputStartMs"], 9)
         self.assertEqual(stats["llmToTtsTextReadyMs"], 238)
         self.assertEqual(stats["assistantTextChars"], 3)
         self.assertEqual(stats["ttsPrebufferMs"], 20)
@@ -597,6 +720,32 @@ class SpeechInputTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(evidence.observe("等一下"))
         self.assertTrue(evidence.observe("等一下我问个事"))
         self.assertTrue(BargeInEvidence().observe("停", True))
+
+    async def test_vad_stop_timing_uses_final_cooldown_without_changing_gate(self):
+        vad = WorkbenchVAD({"startMs": 100, "stopMs": 300, "dynamicVolume": False})
+        vad.set_sample_rate(16000)
+        voice = b"\x00\x10" * 512
+        silence = b"\x00\x00" * 512
+        try:
+            with patch.object(vad, "voice_confidence", return_value=.95):
+                for _ in range(10):
+                    state = await vad.analyze_audio(voice)
+                self.assertEqual(state, VADState.SPEAKING)
+            with patch.object(vad, "voice_confidence", return_value=0):
+                self.assertEqual(await vad.analyze_audio(silence), VADState.STOPPING)
+            self.assertIsNone(vad.take_stop_timing())
+            with patch.object(vad, "voice_confidence", return_value=.95):
+                self.assertEqual(await vad.analyze_audio(voice), VADState.SPEAKING)
+            with patch.object(vad, "voice_confidence", return_value=0):
+                for _ in range(11):
+                    state = await vad.analyze_audio(silence)
+            self.assertEqual(state, VADState.QUIET)
+            quiet_at, audio_ms = vad.take_stop_timing()
+            self.assertGreater(quiet_at, 0)
+            self.assertEqual(audio_ms, 320)
+            self.assertIsNone(vad.take_stop_timing())
+        finally:
+            await vad.cleanup()
 
     async def test_playback_gate_needs_volume_probability_and_sustained_onset(self):
         vad = WorkbenchVAD({"startMs": 160, "bargeInConfirmMs": 320, "dynamicVolume": False})
@@ -938,7 +1087,7 @@ class TurnsTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(allow_llm_done.wait(), .5)
             yield "第二句。"
 
-        async def tts(_config, source):
+        async def tts(_config, source, **_kwargs):
             async for text in source:
                 sentences.append(text)
                 yield b"\x01\x02" * 960
@@ -1015,7 +1164,7 @@ class TurnsTest(unittest.IsolatedAsyncioTestCase):
             llm_inputs.append(history)
             yield "回答。"
 
-        async def tts(_config, text):
+        async def tts(_config, text, **_kwargs):
             async for _ in text:
                 yield b"\0\0" * 240
 
@@ -1072,7 +1221,7 @@ class TurnsTest(unittest.IsolatedAsyncioTestCase):
         async def llm(_config, history):
             yield "回答。"
 
-        async def http(_config, text):
+        async def http(_config, text, **_kwargs):
             calls.append("http")
             self.assertEqual(text, "回答。")
             yield b"\x02\x00" * 480
@@ -1106,6 +1255,77 @@ class TurnsTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(metrics[0]["ttsSetupWaitMs"], 300)
         self.assertEqual([m["ttsConnection"] for m in metrics[1:]], ["warm", "reused", "warm"])
         self.assertTrue(all(m["status"] == "ok" for m in metrics))
+
+    async def test_breeze_barge_in_does_not_wait_for_cancel_and_next_reply_has_no_old_pcm(self):
+        config = {"mode": "live", "saveAudio": False, "asr": CONFIG, "llm": CONFIG,
+                  "tts": {**CONFIG, "provider": "breeze", "volume": 1}, "breezeBuffer": "stable"}
+        connection = Connection()
+        processor = VoiceTurns(config, Events(connection, "breeze-barge-in", config, 0))
+        new_pcm = b"\x03\x04" * 480
+        socket = InterruptedRealtimeSocket(first_pcm=b"\x01\x02" * 16000, chunks=[new_pcm], ttfa=74)
+        processor.breeze.connection = BreezeConnection(socket, {})
+        old_audio = asyncio.Event()
+        second_llm = asyncio.Event()
+        llm_done = asyncio.Event()
+        frames = []
+
+        async def push(frame):
+            frames.append(frame)
+            if isinstance(frame, TTSAudioRawFrame):
+                old_audio.set()
+
+        async def llm(_config, history):
+            if history[-1]["content"] == "开始聊天":
+                yield "先说一段话。"
+            else:
+                yield "现在回答你。"
+                second_llm.set()
+                await llm_done.wait()
+                yield "继续说完。"
+
+        async def asr(_config, audio, partial, **_kwargs):
+            partial("等一下，我还有问题", committed=True)
+            async for _ in audio:
+                pass
+            return "等一下，我还有问题。"
+
+        with tempfile.TemporaryDirectory() as path, patch.dict(os.environ, {"PIPECAT_LOG_DIR": path}), \
+                patch.object(processor, "push_frame", push), patch("bot.complete", llm), patch("bot.recognize", asr), \
+                patch("providers.BREEZE_CANCEL_WAIT_SECONDS", 2), \
+                patch("providers.create_breeze_realtime_session") as create, patch("bot.synthesize_breeze") as http:
+            try:
+                processor.active = Turn(False)
+                old_job = processor.job = asyncio.create_task(processor.respond(user_text="开始聊天", turn=processor.active))
+                await asyncio.wait_for(old_audio.wait(), 1)
+                async with processor.lock:
+                    speech = await processor.start_input()
+                await asyncio.wait_for(socket.cancel_sent.wait(), 1)
+                await asyncio.wait_for(speech_acceptance(speech), 1)
+                self.assertTrue(old_job.cancelled())
+                clear_at = next(i for i, frame in enumerate(frames) if isinstance(frame, InterruptionFrame))
+                await processor.stop_input()
+                await asyncio.wait_for(second_llm.wait(), 1)  # ASR/LLM are not blocked by the outstanding ACK.
+                self.assertEqual(socket.starts, 1)  # The new reply still waits for complete LLM text.
+
+                socket.incoming.put_nowait(b"\x09\x0a" * 100)
+                socket.emit("turn.cancelled")
+                socket.emit("audio.started")  # A stale marker and bytes must not unlock playback of the next turn.
+                socket.incoming.put_nowait(b"\x0b\x0c" * 100)
+                llm_done.set()
+                await asyncio.wait_for(speech.task, 1)
+                self.assertFalse(socket.closed)
+                self.assertEqual(socket.starts, 2)
+                self.assertEqual([m["text"] for m in socket.sent if m["type"] == "text.append"],
+                                 ["先说一段话。", "现在回答你。继续说完。"])
+                self.assertEqual(b"".join(f.audio for f in frames[clear_at + 1:] if isinstance(f, TTSAudioRawFrame)), new_pcm)
+                create.assert_not_called()
+                http.assert_not_called()
+                metrics = [event["data"] for event in connection.messages if event["type"] == "turn.metrics"]
+                self.assertEqual([m["status"] for m in metrics], ["interrupted", "ok"])
+                self.assertEqual((metrics[-1]["ttsRoute"], metrics[-1]["ttsConnection"]), ("breeze_ws", "reused"))
+            finally:
+                await processor.abort()
+                await processor.breeze.close()
 
     async def test_breeze_turn_error_is_safe_and_does_not_retry_over_http(self):
         tts = {**CONFIG, "provider": "breeze", "rate": 1, "volume": 1}

@@ -152,7 +152,7 @@ test('Pipecat routes bound signaling to a session and sanitize failures', async 
   const calls = [];
   let failOffer = false;
   const runtime = {
-    start: async () => ({ ready: true, sessionIds: ['internal'] }),
+    start: async () => ({ ready: true, sessionIds: ['internal'], runtimeStart: 'cold' }),
     request: async (path, options) => {
       calls.push({ path, ...options });
       if (path === '/api/offer' && options.method === 'POST') {
@@ -174,11 +174,12 @@ test('Pipecat routes bound signaling to a session and sanitize failures', async 
     return { status: response.status, body: await response.json() };
   }
   assert.equal((await request('/health', 'GET', null, { Origin: 'https://external.example' })).status, 403);
-  assert.deepEqual((await request('/health')).body, { ready: true });
+  assert.deepEqual((await request('/health')).body, { ready: true, runtimeStart: 'cold' });
   assert.equal((await request('/sessions', 'POST', { prompt: 'x'.repeat(99_000) })).status, 413);
   const create = await request('/sessions', 'POST', live);
   assert.equal(create.status, 201);
   assert.equal(create.body.asrMode, 'streaming');
+  assert.equal(create.body.runtimeStart, 'cold');
   const route = `/sessions/${create.body.sessionId}`;
   const answer = await request(route + '/offer', 'POST', offer);
   assert.deepEqual(answer.body, { pc_id: 'test-pc', sdp: 'answer-sdp', type: 'answer' });

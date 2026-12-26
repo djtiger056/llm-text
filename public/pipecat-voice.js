@@ -1,4 +1,5 @@
-import { monitorAudio, renderTimeline, renderVadLevel, webRtcAudioStats } from './pipecat-monitor.js';
+import { formatLatencyMs, monitorAudio, renderTimeline, renderVadLevel, RUNTIME_START_LABELS, summarizeLatency,
+  webRtcAudioStats, webRtcJitterBufferSample, webRtcJitterBufferMs } from './pipecat-monitor.js';
 
 const $ = id => document.getElementById(id);
 const workbench = window.pipecatWorkbench;
@@ -15,12 +16,19 @@ const timeMetrics = {
   asrFallbackMs: 'pcAsrFallbackMs', llmTotalMs: 'pcLlmTotal', llmToTtsTextReadyMs: 'pcTtsTextReady',
   ttsSetupWaitMs: 'pcTtsSetup', ttsTextToPcmMs: 'pcTtsUpstream', ttsPrebufferMs: 'pcTtsBuffer',
   ttsTotalMs: 'pcTtsTotal', assistantPcmMs: 'pcPcmDuration',
+  vadQuietToDecisionMs: 'pcVadQuiet', vadSilenceAudioMs: 'pcVadSilence', vadQuietToPcmMs: 'pcQuietToPcm',
+  asrFinishToProviderFinalMs: 'pcAsrProviderFinal', ttsSubmitToPcmMs: 'pcTtsSubmit',
+  ttsCommitToPcmMs: 'pcTtsCommit', breezeProviderTtfaMs: 'pcBreezeTtfa', pcmToOutputStartMs: 'pcOutputStart',
 };
+const connectMetrics = { totalMs: 'pcConnectTotal', micMs: 'pcConnectMic', sessionMs: 'pcConnectSession',
+  offerMs: 'pcOfferRoundTrip', answerToReadyMs: 'pcAfterAnswer' };
+const rtcMetricIds = ['pcRtcRtt', 'pcRtcJitter', 'pcRtcJitterBuffer', 'pcRtcLoss'];
 const metricEvents = new Set(['vad.state', 'user.transcript.partial', 'user.transcript.final', 'assistant.text.first',
   'assistant.text.final', 'assistant.tts.start', 'assistant.audio.upstream', 'assistant.audio.first',
   'assistant.audio.stopped', 'turn.metrics']);
 const pipelineSteps = [...$('pcSignalFlow').children];
 const turns = new Map();
+const latencySamples = new Map();
 let current;
 let reconnect;
 let resumePlan;
@@ -144,28 +152,77 @@ function visibleMetrics(turn) {
   $('pcAsrRoute').textContent = metrics.asrRoute === 'file_fallback' ? '文件转写回退'
     : metrics.asrRoute === 'streaming' ? '实时流式' : '—';
   const route = ttsRoutes[metrics.ttsRoute || turn?.ttsRoute];
-  $('pcTtsRoute').textContent = route ? route + (metrics.ttsConnection === 'reused' ? ' · 复用' : '') : '—';
+  const connection = metrics.ttsConnection === 'reused' ? ' · 复用' : metrics.ttsConnection === 'warm' ? ' · 已预热' : '';
+  $('pcTtsRoute').textContent = route ? route + connection : '—';
+  $('pcTtsRoute').title = metrics.ttsFallbackReason || '';
   $('pcEouMetric').textContent = metrics.eouWaitMs == null ? '—'
     : Math.round(metrics.eouWaitMs) + ' ms / ' + (metrics.continuations ?? 0) + ' 次';
   const typed = turn?.source === 'typed';
-  $('pcPcmLabel').textContent = typed ? '收到文字 → 首 PCM' : '停说 → 首 PCM';
+  $('pcPcmLabel').textContent = typed ? '收到文字 → 首 PCM' : 'VAD 确认 → 首 PCM';
   workbench.setMetric('pcSpeechToPcm', workbench.fmtMs(typed ? metrics.textSubmitToPcmMs : metrics.speechEndToPcmMs));
   workbench.setMetric('pcAudioDetected', workbench.fmtMs(turn?.markerToSignalMs));
-  $('pcBrowserFirstLabel').textContent = typed ? '发送文字 → 浏览器首音' : '停说事件 → 浏览器首音';
+  $('pcBrowserFirstLabel').textContent = typed ? '发送文字 → 浏览器探针' : '停说事件 → 浏览器探针';
   workbench.setMetric('pcBrowserFirst', workbench.fmtMs(turn?.browserFirstMs), 'v-accent');
-  renderTimeline(metrics.phaseTimes, turn?.elapsedMs, turn && !['ok', 'running'].includes(turn.status));
+  renderTimeline(metrics.phaseTimes, turn?.elapsedMs, turn?.status);
 }
 function resetConnectionMetrics() {
-  for (const id of ['pcSignal', 'pcStopped', 'pcRtcRtt', 'pcRtcJitter', 'pcRtcLoss']) workbench.setMetric(id, '—');
+  for (const id of ['pcSignal', 'pcStopped', 'pcStartKind', ...Object.values(connectMetrics), ...rtcMetricIds]) workbench.setMetric(id, '—');
 }
+function showConnectMetrics(session) {
+  const marks = session.connectTiming;
+  const timings = { ...marks, totalMs: session.readyAt - session.connectAt, answerToReadyMs: session.readyAt - session.answerAt };
+  for (const [key, id] of Object.entries(connectMetrics)) workbench.setMetric(id, workbench.fmtMs(timings[key]));
+  workbench.setMetric('pcStartKind', RUNTIME_START_LABELS[session.runtimeStart] || '—');
+  if (records.length < 12_000) records.push({ type: 'browser.session.timing', sessionId: session.id, turnId: null,
+    timestamp: Date.now(), data: { ...timings, runtimeStart: session.runtimeStart, recovering: session.recovering,
+      mode: session.mode, breezeBuffer: session.plan.config.breezeBuffer } });
+}
+function renderLatencySummary() {
+  if (!$('pcLatencySummary').open) return;
+  const groups = summarizeLatency(latencySamples.values(), $('pcLatencyGroup').value, $('pcLatencyStage').value);
+  const rows = groups.map(group => {
+    const row = document.createElement('tr');
+    const rate = group.failureRate == null ? '—' : (group.failureRate * 100).toFixed(0) + '%';
+    for (const value of [group.label, group.n, formatLatencyMs(group.p50), formatLatencyMs(group.p95), rate]) {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.append(cell);
+    }
+    row.lastElementChild.title = group.failed + ' / ' + group.attempts;
+    return row;
+  });
+  $('pcLatencyRows').replaceChildren(...rows);
+  const interrupted = groups.reduce((n, group) => n + group.interrupted, 0);
+  const ignored = groups.reduce((n, group) => n + group.ignored, 0);
+  $('pcLatencyNote').textContent = groups.length
+    ? '本页近 ' + latencySamples.size + ' 轮 · 中断 ' + interrupted + ' · 忽略 ' + ignored : '尚无轮次。';
+}
+function recordLatency(session, turnId, turn, status) {
+  if (!['ok', 'error', 'disconnected', 'interrupted', 'ignored'].includes(status)) return;
+  const metrics = turn.metrics || {};
+  latencySamples.set(turnId, { mode: session.mode, source: turn.source, firstTurn: session.firstTurnId === turnId,
+    runtimeStart: session.runtimeStart, breezeBuffer: session.plan.config.breezeBuffer, skipTts: session.plan.config.skipTts, status,
+    metrics: { ...metrics, firstPcmMs: turn.source === 'typed' ? metrics.textSubmitToPcmMs : metrics.speechEndToPcmMs,
+      browserFirstMs: turn.browserFirstMs } });
+  if (latencySamples.size > 120) latencySamples.delete(latencySamples.keys().next().value);
+  renderLatencySummary();
+}
+$('pcLatencySummary').addEventListener('toggle', renderLatencySummary);
+$('pcLatencyGroup').addEventListener('change', renderLatencySummary);
+$('pcLatencyStage').addEventListener('change', renderLatencySummary);
 function watchWebRtc(session) {
   if (session.statsTimer || typeof session.pc?.getStats !== 'function') return;
   async function updateStats() {
     if (current !== session || document.hidden || session.statsPending) return;
     session.statsPending = true;
     try {
-      const stats = webRtcAudioStats(await session.pc.getStats());
+      const report = await session.pc.getStats();
       if (current !== session) return;
+      const stats = webRtcAudioStats(report);
+      const buffer = webRtcJitterBufferSample(report);
+      const bufferedMs = webRtcJitterBufferMs(session.lastRtcBuffer, buffer);
+      session.lastRtcBuffer = buffer;
+      workbench.setMetric('pcRtcJitterBuffer', workbench.fmtMs(bufferedMs));
       workbench.setMetric('pcRtcRtt', workbench.fmtMs(stats.rttMs));
       workbench.setMetric('pcRtcJitter', workbench.fmtMs(stats.jitterMs));
       $('pcRtcLoss').textContent = stats.lost ?? '—';
@@ -200,8 +257,12 @@ function teardown(session, label = '已结束', retry = false) {
   $('pcRemote').srcObject = null;
   $('hfNote').textContent = 'Silero VAD · 待连接';
   renderVadLevel(null);
-  for (const id of ['pcRtcRtt', 'pcRtcJitter', 'pcRtcLoss']) workbench.setMetric(id, '—');
-  for (const turn of turns.values()) if (turn.status === 'running') turn.status = 'stopped';
+  for (const id of rtcMetricIds) workbench.setMetric(id, '—');
+  for (const [turnId, turn] of turns) {
+    if (turn.sessionId !== session.id || turn.status !== 'running') continue;
+    turn.status = 'stopped';
+    if (retry && !turn.latencyStatus) recordLatency(session, turnId, turn, 'disconnected');
+  }
   updateTurns(session);
   const ended = session.id ? api(sessionPath(session.id, 'end'), 'POST', {}, true, 3500).catch(() => {}) : Promise.resolve();
   const plan = session.plan;
@@ -276,6 +337,7 @@ function renderEvent(session, event) {
     setTurnState(data.asrMode === 'loopback' ? '请说话测试回环'
       : session.recovering ? '已重连 · 可继续对话，未完成的消息不会重发' : '等待输入', 'listen');
     workbench.setMetric('pcSignal', workbench.fmtMs(data.offerToConnectedMs));
+    showConnectMetrics(session);
     watchWebRtc(session);
   }
   if (event.type === 'session.error') fail(errorMessage(data));
@@ -297,7 +359,9 @@ function renderEvent(session, event) {
   };
   let turn = turns.get(event.turnId);
   if (!turn) {
-    turn = { index: session.turnCount++, ts: event.timestamp, source: 'asr', status: 'running', userText: '', assistantText: '', note: '' };
+    session.firstTurnId ??= event.turnId;
+    turn = { index: session.turnCount++, sessionId: session.id, ts: event.timestamp, source: 'asr', status: 'running',
+      userText: '', assistantText: '', note: '' };
     nextTurnIndex = session.turnCount;
     turns.set(event.turnId, turn);
     session.newestTurnId = event.turnId;
@@ -310,11 +374,11 @@ function renderEvent(session, event) {
   const showReplyStatus = latest && (newest || turns.get(session.newestTurnId)?.status !== 'running');
   if (Number.isFinite(event.elapsedMs)) turn.elapsedMs = event.elapsedMs;
   const freshMetrics = metricEvents.has(event.type) && (
-    data.phaseTimes || data.ttsFirstPcmMs != null || event.type === 'turn.metrics' || event.type === 'assistant.tts.start'
+    data.phaseTimes || data.ttsFirstPcmMs != null || data.continued === true || event.type === 'turn.metrics' || event.type === 'assistant.tts.start'
   );
   if (freshMetrics) {
     const { text, ...metrics } = data;
-    turn.metrics = { ...turn.metrics, ...metrics };
+    turn.metrics = data.continued === true ? metrics : { ...turn.metrics, ...metrics };
   }
   switch (event.type) {
     case 'vad.state':
@@ -406,10 +470,14 @@ function renderEvent(session, event) {
       break;
     case 'assistant.interrupted':
       turn.status = 'interrupted';
+      turn.latencyStatus = 'interrupted';
+      if (latencySamples.has(event.turnId)) recordLatency(session, event.turnId, turn, turn.latencyStatus);
       if (session.audioMarker?.turnId === event.turnId) session.audioMarker = null;
       if (showReplyStatus) setTurnState('回复已打断', 'interrupted');
       break;
     case 'turn.metrics':
+      turn.latencyStatus = turn.status === 'interrupted' ? 'interrupted' : data.status;
+      recordLatency(session, event.turnId, turn, turn.latencyStatus);
       turn.status = turn.status === 'interrupted' ? 'interrupted' : data.status === 'disconnected' ? 'stopped' : data.status;
       if (turn.status !== 'ignored') turn.note = '';
       if (showReplyStatus) {
@@ -436,6 +504,7 @@ function detectAudio(session, now) {
   const typed = turn.source === 'typed';
   const start = typed ? turn.browserTextAt : turn.browserSpeechEndAt;
   if (Number.isFinite(start)) turn.browserFirstMs = Math.max(0, Math.round(now - start));
+  if (latencySamples.has(turnId)) recordLatency(session, turnId, turn, turn.latencyStatus);
   if (records.length < 12_000) records.push({ type: 'browser.audio.detected', sessionId: session.id,
     turnId, timestamp: Date.now(), data: { markerToSignalMs: turn.markerToSignalMs,
       ...(Number.isFinite(turn.browserFirstMs) && { [typed ? 'textSubmitToSignalMs' : 'speechEndEventToSignalMs']: turn.browserFirstMs }) } });
@@ -515,7 +584,8 @@ $('connect').addEventListener('click', () => {
 
 async function connect(plan, recovering = false) {
   const { config, micId } = plan;
-  const session = { ice: [], patch: Promise.resolve(), turnCount: nextTurnIndex, mode: config.mode, plan, recovering };
+  const session = { ice: [], patch: Promise.resolve(), turnCount: nextTurnIndex, mode: config.mode, plan, recovering,
+    connectAt: performance.now(), connectTiming: {} };
   current = session;
   updateTurns(session);
   visibleMetrics();
@@ -531,8 +601,10 @@ async function connect(plan, recovering = false) {
         void session.audioContext.resume().catch(() => {});
       }
     } catch { /* The <audio> element can still play without the diagnostics context. */ }
+    const micAt = performance.now();
     session.media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true,
       noiseSuppression: true, autoGainControl: plan.agc, ...(micId ? { deviceId: { exact: micId } } : {}) } });
+    session.connectTiming.micMs = performance.now() - micAt;
     if (current !== session) { session.media.getTracks().forEach(track => track.stop()); return; }
     void workbench.refreshMicList(false);
     const track = session.media.getAudioTracks()[0];
@@ -549,7 +621,10 @@ async function connect(plan, recovering = false) {
     renderVadLevel(null, plan.muted);
     state('启动 Runtime 并创建会话…');
     const payload = recovering ? { ...config, initialHistory: completedHistory(Number(config.memoryTurns || 8)) } : config;
-    const { sessionId } = await api(endpoint('/sessions'), 'POST', payload);
+    const sessionAt = performance.now();
+    const { sessionId, runtimeStart } = await api(endpoint('/sessions'), 'POST', payload);
+    session.connectTiming.sessionMs = performance.now() - sessionAt;
+    session.runtimeStart = runtimeStart;
     session.id = sessionId;
     if (current === session) updateTurns(session);
     if (current !== session) { void api(sessionPath(sessionId, 'end'), 'POST', {}, true).catch(() => {}); return; }
@@ -599,8 +674,11 @@ async function connect(plan, recovering = false) {
     for (const track of session.media.getAudioTracks()) pc.addTrack(track, session.media);
     state('正在建立 WebRTC 连接…');
     await pc.setLocalDescription(await pc.createOffer());
+    const offerAt = performance.now();
     const { sdp, type, pc_id } = await api(patchPath, 'POST', { sdp: pc.localDescription.sdp, type: 'offer' });
     if (current !== session) return;
+    session.answerAt = performance.now();
+    session.connectTiming.offerMs = session.answerAt - offerAt;
     session.pcId = pc_id;
     session.timer = setTimeout(() => teardown(session, 'WebRTC 或事件通道建立超时', recovering), 14_000);
     await pc.setRemoteDescription({ sdp, type });
@@ -658,6 +736,8 @@ $('end').addEventListener('click', endSession);
 $('btnNewSession').addEventListener('click', () => {
   endSession();
   turns.clear();
+  latencySamples.clear();
+  renderLatencySummary();
   records = [];
   $('pcExport').disabled = true;
   workbench.renderTurns([]);

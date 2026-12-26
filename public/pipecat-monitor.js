@@ -152,8 +152,8 @@ export function renderVadLevel(level, muted = false) {
   $('pcVadThreshold').textContent = threshold.hidden ? '黄线表示开口音量门槛' : '开口 RMS 门槛 ' + level.onsetRms.toFixed(3);
 }
 
-const time = ms => ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s';
-export function renderTimeline(phases = {}, elapsed = 0, stopped = false) {
+export const formatLatencyMs = ms => !Number.isFinite(ms) ? '—' : ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(2) + ' s';
+export function renderTimeline(phases = {}, elapsed = 0, status = 'running') {
   const rows = [...document.querySelectorAll('#pcTimeline [data-phase]')];
   let total = Math.max(1, elapsed);
   let present = false;
@@ -163,7 +163,7 @@ export function renderTimeline(phases = {}, elapsed = 0, stopped = false) {
     present = true;
     total = Math.max(total, span[0], Number.isFinite(span[1]) ? span[1] : 0);
   }
-  $('pcTimelineScale').textContent = present ? '0–' + time(total) + ' · 服务端' : '轮次起点 · 服务端';
+  $('pcTimelineScale').textContent = present ? '0–' + formatLatencyMs(total) + ' · 服务端' : '轮次起点 · 服务端';
   for (const row of rows) {
     const span = phases[row.dataset.phase];
     const bar = row.querySelector('i');
@@ -179,14 +179,31 @@ export function renderTimeline(phases = {}, elapsed = 0, stopped = false) {
     bar.style.left = (start / total * 100) + '%';
     bar.style.width = (Math.max(0, (ongoing ? total : end) - start) / total * 100) + '%';
     bar.dataset.open = ongoing;
-    value.textContent = ongoing ? (stopped ? '未完成' : '进行中') : time(Math.max(0, end - start));
-    row.title = '轮次内 ' + time(start) + (ongoing ? ' 开始' : ' → ' + time(end));
+    const finished = status !== 'running' && (status !== 'ok' || row.dataset.phase !== 'output');
+    value.textContent = ongoing ? (finished ? '未完成' : '进行中') : formatLatencyMs(Math.max(0, end - start));
+    row.title = '轮次内 ' + formatLatencyMs(start) + (ongoing ? ' 开始' : ' → ' + formatLatencyMs(end));
   }
+}
+
+export function webRtcJitterBufferSample(stats) {
+  const inbound = audioInbound(stats);
+  return inbound && typeof inbound.id === 'string' && Number.isFinite(inbound.jitterBufferDelay) &&
+    Number.isFinite(inbound.jitterBufferEmittedCount)
+    ? { id: inbound.id, delay: inbound.jitterBufferDelay, count: inbound.jitterBufferEmittedCount } : null;
+}
+
+export function webRtcJitterBufferMs(previous, sample) {
+  if (!previous || !sample || previous.id !== sample.id || sample.count <= previous.count || sample.delay < previous.delay) return null;
+  return (sample.delay - previous.delay) * 1000 / (sample.count - previous.count);
+}
+
+function audioInbound(stats) {
+  return [...stats.values()].find(r => r.type === 'inbound-rtp' && (r.kind || r.mediaType) === 'audio');
 }
 
 export function webRtcAudioStats(stats) {
   const reports = [...stats.values()];
-  const inbound = reports.find(r => r.type === 'inbound-rtp' && (r.kind || r.mediaType) === 'audio');
+  const inbound = audioInbound(stats);
   const transport = stats.get(inbound?.transportId) || reports.find(r => r.type === 'transport' && r.selectedCandidatePairId);
   const pair = stats.get(transport?.selectedCandidatePairId);
   return {
@@ -194,4 +211,52 @@ export function webRtcAudioStats(stats) {
     jitterMs: Number.isFinite(inbound?.jitter) ? inbound.jitter * 1000 : null,
     lost: Number.isFinite(inbound?.packetsLost) ? Math.max(0, inbound.packetsLost) : null,
   };
+}
+
+const LATENCY_ROUTES = {
+  breeze_ws: 'Breeze WS', breeze_http: 'Breeze HTTP', breeze_http_fallback: 'Breeze HTTP（回退）',
+  qwen_audio_sse: 'Qwen-Audio SSE', cosyvoice_ws: 'CosyVoice WS',
+};
+export const RUNTIME_START_LABELS = { warm: '已运行', cold: '冷启动', waiting: '等待就绪' };
+const LATENCY_STATUSES = new Set(['ok', 'error', 'disconnected', 'interrupted', 'ignored']);
+
+// Always separate microphone, text, and loopback; their timers do not have the same origin.
+export function summarizeLatency(samples, grouping, metric) {
+  const groups = new Map();
+  for (const sample of samples) {
+    if (!LATENCY_STATUSES.has(sample.status)) continue;
+    const mode = sample.mode === 'loopback' ? '回环' : sample.source === 'typed' ? '文字' : '语音';
+    let label;
+    if (grouping === 'session') {
+      label = sample.firstTurn ? '首轮 / ' + (RUNTIME_START_LABELS[sample.runtimeStart] || '启动状态未知') : '后续轮';
+    } else if (grouping === 'length') {
+      const n = sample.metrics.assistantTextChars;
+      label = !Number.isFinite(n) ? '字数未记录' : n <= 20 ? '≤20 字' : n <= 60 ? '21–60 字' : '>60 字';
+    } else if (grouping === 'fallback') {
+      const asr = sample.metrics.asrRoute === 'file_fallback';
+      const tts = sample.metrics.ttsRoute === 'breeze_http_fallback';
+      label = asr && tts ? 'ASR + TTS 回退' : asr ? 'ASR 回退' : tts ? 'TTS 回退' : '无已记录回退';
+    } else {
+      const route = sample.metrics.ttsRoute;
+      const buffer = route?.startsWith('breeze_') && sample.breezeBuffer ? ' / ' + sample.breezeBuffer : '';
+      label = sample.mode === 'loopback' ? '回环音频' : sample.skipTts ? '只跑文本' : (LATENCY_ROUTES[route] || '未进入 TTS') + buffer;
+    }
+    const key = mode + ' · ' + label;
+    let group = groups.get(key);
+    if (!group) groups.set(key, group = { label: key, values: [], attempts: 0, failed: 0, interrupted: 0, ignored: 0 });
+    if (sample.status === 'interrupted' || sample.status === 'ignored') {
+      group[sample.status]++;
+      continue;
+    }
+    group.attempts++;
+    if (sample.status !== 'ok') { group.failed++; continue; }
+    const ms = sample.metrics[metric];
+    if (Number.isFinite(ms) && ms >= 0) group.values.push(ms);
+  }
+  return [...groups.values()].map(({ values, ...group }) => {
+    const n = values.length;
+    values.sort((a, b) => a - b);
+    const percentile = p => n ? values[Math.ceil(p * n) - 1] : null;
+    return { ...group, n, p50: percentile(.5), p95: percentile(.95), failureRate: group.attempts ? group.failed / group.attempts : null };
+  }).sort((a, b) => b.attempts - a.attempts || a.label.localeCompare(b.label));
 }

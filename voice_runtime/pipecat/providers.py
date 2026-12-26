@@ -31,6 +31,7 @@ BREEZE_GROUP_LOOKAHEAD = 80
 BREEZE_IDLE_SECONDS = 60
 BREEZE_WARMUP_SECONDS = 9
 BREEZE_READY_WAIT_SECONDS = 0.8
+BREEZE_CANCEL_WAIT_SECONDS = 0.35
 BREEZE_SETUP_RETRY_SECONDS = 15
 
 # Only recognized codes reach the event log. Arbitrary strings may contain credentials.
@@ -145,7 +146,7 @@ async def dash_stream(config, task, function, parameters, source, *, socket_fact
             name, _ = event(await socket.recv(), task_id)
         if name != "task-started":
             raise ProviderError("start_missing")
-        if mark:
+        if mark and task == "asr":
             mark("asrReady")
 
         async def send():
@@ -165,7 +166,9 @@ async def dash_stream(config, task, function, parameters, source, *, socket_fact
             else:
                 async for item in source:
                     await socket.send(wire("continue-task", task_id, {"input": {"text": item}}))
-            if mark:
+                    if mark:
+                        mark("ttsSubmit")
+            if mark and task == "asr":
                 mark("asrFinishSent")
             await socket.send(wire("finish-task", task_id, {"input": {}}))
 
@@ -189,6 +192,8 @@ async def dash_stream(config, task, function, parameters, source, *, socket_fact
                 name, payload = event(message, task_id)
                 if name == "task-finished":
                     if task == "asr":
+                        if mark:
+                            mark("asrFinalReceived")
                         yield None
                     return
                 if name == "result-generated" and task == "asr":
@@ -275,11 +280,11 @@ async def recognize_file(config, pcm, *, client_factory=None):
         raise ProviderError("asr_fallback_failed") from None
 
 
-def synthesize(config, text, *, socket_factory=connect):
+def synthesize(config, text, *, socket_factory=connect, mark=None):
     parameters = {"text_type": "PlainText", "voice": config["voice"], "format": "pcm",
                   "sample_rate": config["sampleRate"], "rate": config["rate"],
                   "pitch": config.get("pitch", 1), "volume": config.get("volume", 50)}
-    return dash_stream(config, "tts", "SpeechSynthesizer", parameters, text, socket_factory=socket_factory)
+    return dash_stream(config, "tts", "SpeechSynthesizer", parameters, text, socket_factory=socket_factory, mark=mark)
 
 
 def _qwen_oss_audio_url(url):
@@ -308,7 +313,7 @@ async def _qwen_audio_payloads(response):
         yield response.json()
 
 
-async def _qwen_audio_segment(client, config, text):
+async def _qwen_audio_segment(client, config, text, mark=None):
     params = {"format": "pcm", "sample_rate": config["sampleRate"], "rate": config["rate"],
               "volume": config["volume"], "pitch": config.get("pitch", 1)}
     if config.get("instruction"):
@@ -323,6 +328,8 @@ async def _qwen_audio_segment(client, config, text):
     got_bytes = False
     download = ""
     try:
+        if mark:
+            mark("ttsSubmit")  # HTTP request dispatch, not a wire timestamp.
         async with client.stream("POST", config["endpoint"], json=body, headers=headers) as response:
             if response.status_code != 200:
                 raise ProviderError("qwen_tts_rejected", provider_code=f"HTTP_{response.status_code}")
@@ -360,12 +367,12 @@ async def _qwen_audio_segment(client, config, text):
         raise ProviderError("empty_audio")
 
 
-async def synthesize_qwen_audio(config, text_source, *, client_factory=None):
+async def synthesize_qwen_audio(config, text_source, *, client_factory=None, mark=None):
     """Stream PCM sentence-by-sentence using Qwen-Audio's HTTP SSE, not CosyVoice's WebSocket."""
     factory = client_factory or (lambda: httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=6.0)))
     async with factory() as client:
         async for text in text_source:
-            async with aclosing(_qwen_audio_segment(client, config, text)) as audio:
+            async with aclosing(_qwen_audio_segment(client, config, text, mark)) as audio:
                 async for chunk in audio:
                     yield chunk
 
@@ -406,7 +413,7 @@ def _breeze_text_parts(text, limit, *, group_long=False):
         yield text
 
 
-async def synthesize_breeze(config, text, *, client_factory=None):
+async def synthesize_breeze(config, text, *, client_factory=None, mark=None):
     """Stream raw PCM for each Breeze text group."""
     base = str(config["endpoint"]).rstrip("/")
     url = f"{base}/v1/text-to-speech/{quote(config['voice'], safe='')}/stream"
@@ -416,11 +423,11 @@ async def synthesize_breeze(config, text, *, client_factory=None):
         for part in _breeze_text_parts(text, BREEZE_HTTP_TEXT_LIMIT, group_long=True):
             if not part.strip():
                 continue
-            async with aclosing(stream_breeze_segment(client, url, headers, config, part.strip())) as audio:
+            async with aclosing(stream_breeze_segment(client, url, headers, config, part.strip(), mark)) as audio:
                 async for chunk in audio:
                     yield chunk
 
-async def stream_breeze_segment(client, url, headers, config, text):
+async def stream_breeze_segment(client, url, headers, config, text, mark=None):
     body = {"text": text, "model_id": config["model"]}
     if config.get("instruction"):
         body["instructions"] = config["instruction"]
@@ -437,6 +444,8 @@ async def stream_breeze_segment(client, url, headers, config, text):
         voice_settings["guidance_scale"] = config["guidanceScale"]
     if voice_settings:
         body["voice_settings"] = voice_settings
+    if mark:
+        mark("ttsSubmit")  # HTTP request dispatch, not a wire timestamp.
     async with client.stream("POST", url, params={"output_format": "pcm"}, headers=headers, json=body) as response:
         if response.status_code != 200:
             headers = getattr(response, "headers", {})
@@ -517,10 +526,19 @@ class BreezeConnection:
         self.lifetime = _ready_limit(ready.get("max_session_seconds"), 1800)
         self.used = False
         self.retire = False
+        self.active_turn_id = None
+        self.turn_committed = False
+        self.require_audio_start = False
+
+    def finish_turn(self):
+        self.active_turn_id = None
+        self.turn_committed = False
+        self.used = True
+        self.recent = time.monotonic()
 
     def available(self):
         now = time.monotonic()
-        return (not self.retire and self.socket.state is State.OPEN
+        return (self.active_turn_id is None and not self.retire and self.socket.state is State.OPEN
                 and now - self.recent < max(.1, self.idle_seconds - 2)
                 and now - self.created < self.lifetime - min(120, self.lifetime / 2))
 
@@ -586,6 +604,49 @@ async def close_breeze_socket(socket):
         pass
 
 
+async def _settle_interrupted_breeze_turn(connection):
+    """Drain old PCM without playing it. Only an unambiguous turn boundary is reusable."""
+    socket, turn_id = connection.socket, connection.active_turn_id
+    if turn_id is None or not connection.turn_committed or connection.retire or socket.state is not State.OPEN:
+        return False
+
+    async def terminal():
+        # The old sender and reader have already exited. This task owns the socket until it is ready again.
+        while True:
+            message = await socket.recv()
+            if isinstance(message, bytes):
+                continue  # Binary PCM has no turn ID; never carry it into the next turn.
+            event = json.loads(message)
+            if not isinstance(event, dict):
+                return None
+            kind = event.get("type")
+            if kind in ("turn.done", "turn.cancelled"):
+                return kind if event.get("turn_id") == turn_id else None
+            if kind in ("error", "session.closed", "session.expiring"):
+                return None
+
+    try:
+        async with asyncio.timeout(BREEZE_CANCEL_WAIT_SECONDS):
+            try:
+                # The provider can have finished while the application was still pacing old audio.
+                # Read what is already buffered without waiting. Cancelling websockets.recv() is safe.
+                async with asyncio.timeout(0):
+                    outcome = await terminal()
+            except TimeoutError:
+                await socket.send(json.dumps({"type": "turn.cancel"}))
+                outcome = await terminal()
+                # If completion raced the cancel, a cancel error may still follow turn.done.
+                if outcome != "turn.cancelled":
+                    return False
+            if outcome is None:
+                return False
+    except (TimeoutError, ConnectionClosed, OSError, TypeError, ValueError):
+        return False
+    connection.finish_turn()
+    connection.require_audio_start = True
+    return True
+
+
 class BreezeSession:
     """One physical connection and one bounded setup task per configured conversation."""
 
@@ -595,11 +656,19 @@ class BreezeSession:
         self.setup = None
         self.failure = None
         self.retry_at = 0
+        self.closed = False
 
     def warm(self):
-        if self.setup or (self.connection and self.connection.available()) or time.monotonic() < self.retry_at:
+        connection = self.connection
+        if (self.closed or self.setup or time.monotonic() < self.retry_at
+                or (connection and (connection.active_turn_id is not None or connection.available()))):
             return
         self.setup = asyncio.create_task(self._open())
+
+    def recover_after_interrupt(self, connection):
+        if not self.closed and not self.setup and self.connection is connection and not connection.available():
+            # Neither cancellation acknowledgement nor reconnect should block ASR or clearing the output queue.
+            self.setup = asyncio.create_task(self._open(recover=True))
 
     def _failed(self, error):
         self.failure = error
@@ -609,11 +678,15 @@ class BreezeSession:
         else:
             self.retry_at = time.monotonic() + max(BREEZE_SETUP_RETRY_SECONDS, error.retry_after or 0)
 
-    async def _open(self):
-        stale, self.connection = self.connection, None
+    async def _open(self, *, recover=False):
         try:
+            stale = self.connection
             if stale:
-                await close_breeze_socket(stale.socket)
+                if recover and await _settle_interrupted_breeze_turn(stale) and stale.available():
+                    return
+                await self.discard(stale)
+            if time.monotonic() < self.retry_at:
+                return
             async with asyncio.timeout(BREEZE_WARMUP_SECONDS):
                 session = await create_breeze_realtime_session(self.config)
                 self.connection = await connect_breeze_realtime(session)
@@ -626,6 +699,8 @@ class BreezeSession:
             self.setup = None
 
     async def acquire(self):
+        if self.closed:
+            return None, "breeze_realtime_unavailable"
         self.warm()
         if self.setup:
             try:
@@ -642,16 +717,20 @@ class BreezeSession:
         return None, reason
 
     async def discard(self, connection, error=None):
-        if self.connection is connection:
-            self.connection = None
+        connection.retire = True
         if error and (error.provider_code in BREEZE_CAPACITY_CODES or error.retry_after):
             self._failed(error)
+        # Keep ownership until close completes so session shutdown can still close a cancelled setup's socket.
         await close_breeze_socket(connection.socket)
+        if self.connection is connection:
+            self.connection = None
 
     async def close(self):
+        self.closed = True
         if self.setup:
             self.setup.cancel()
             await asyncio.gather(self.setup, return_exceptions=True)
+            self.setup = None
         if self.connection:
             await self.discard(self.connection)
 
@@ -669,9 +748,11 @@ def _append_chunks(text, limit):
         data = data[cut:]
 
 
-async def _breeze_turn(connection, text):
+async def _breeze_turn(connection, text, mark=None, on_ttfa=None):
     socket = connection.socket
-    turn_id = uuid4().hex
+    if connection.active_turn_id is not None:
+        raise ProviderError("breeze_protocol", phase="turn")
+    turn_id = connection.active_turn_id = uuid4().hex
     carry = b""
     receiver = None
 
@@ -681,9 +762,17 @@ async def _breeze_turn(connection, text):
         for index, group in enumerate(groups):
             if index:
                 await socket.send(json.dumps({"type": "text.flush"}))
+                if mark:
+                    mark("ttsCommit")
             for piece in _append_chunks(group, connection.max_append):
                 await socket.send(json.dumps({"type": "text.append", "text": piece}, ensure_ascii=False))
+                if mark:
+                    mark("ttsSubmit")
         await socket.send(json.dumps({"type": "turn.end"}))
+        # If interrupted during a write, close instead of trying to reuse a possibly partial turn.
+        connection.turn_committed = True
+        if mark:
+            mark("ttsCommit")
 
     sender = asyncio.create_task(send_text())
     try:
@@ -699,6 +788,8 @@ async def _breeze_turn(connection, text):
                         raise failure
                 message = await receiver
             if isinstance(message, bytes):
+                if connection.require_audio_start:
+                    continue  # After recovery, accept PCM only after the new turn's matching audio.started.
                 data = carry + message
                 carry, data = (data[-1:], data[:-1]) if len(data) % 2 else (b"", data)
                 if data:
@@ -709,12 +800,20 @@ async def _breeze_turn(connection, text):
             except (TypeError, ValueError):
                 raise ProviderError("breeze_protocol", phase="turn") from None
             kind = body.get("type") if isinstance(body, dict) else None
-            if kind in ("turn.done", "turn.cancelled") and body.get("turn_id") == turn_id:
+            if kind in ("audio.started", "turn.done", "turn.cancelled") and body.get("turn_id") == turn_id:
                 if kind == "turn.cancelled":
                     raise ProviderError("breeze_turn_cancelled", phase="turn")
+                if on_ttfa:
+                    ttfa = body.get("ttfa_ms")
+                    if type(ttfa) is int and 0 <= ttfa < 2**53:
+                        on_ttfa(ttfa)
+                if kind == "audio.started":
+                    connection.require_audio_start = False
+                    continue
                 await sender
                 if carry:
                     raise ProviderError("invalid_pcm", phase="turn")
+                connection.finish_turn()
                 return
             if kind == "error":
                 raise _breeze_error(body, "turn")
@@ -733,25 +832,15 @@ async def _breeze_turn(connection, text):
         await asyncio.gather(*[task for task in (sender, receiver) if task is not None], return_exceptions=True)
 
 
-async def synthesize_breeze_realtime(connection, text):
-    """Stream audio. Only a completed reply leaves this socket eligible for reuse."""
-    completed = False
-    try:
-        for part in _breeze_text_parts(text, connection.max_characters):
-            if part.strip():
-                async with aclosing(_breeze_turn(connection, part)) as audio:
-                    async for chunk in audio:
-                        yield chunk
-        completed = True
-        connection.used = True
-        connection.recent = time.monotonic()
-    finally:
-        if not completed:
-            connection.retire = True
-            try:
-                await asyncio.wait_for(connection.socket.send(json.dumps({"type": "turn.cancel"})), .25)
-            except Exception:
-                pass
+async def synthesize_breeze_realtime(connection, text, *, mark=None, on_ttfa=None):
+    """Stream audio. On interruption the owner settles or replaces the socket after the stream exits."""
+    for part in _breeze_text_parts(text, connection.max_characters):
+        if part.strip():
+            async with aclosing(_breeze_turn(connection, part, mark, on_ttfa)) as audio:
+                async for chunk in audio:
+                    yield chunk
+            # A very long reply can require multiple provider turns; report only the first.
+            on_ttfa = None
 
 
 async def complete(config, history):

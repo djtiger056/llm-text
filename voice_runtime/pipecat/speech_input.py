@@ -2,6 +2,7 @@
 
 import re
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
@@ -41,6 +42,8 @@ class WorkbenchVAD(SileroVADAnalyzer):
         self._window_ms = self.num_frames_required() * 1000 / self.sample_rate
         self._pending_pcm = b""
         self._audio_ms = 0.
+        self._quiet_at = None
+        self._stop_timing = None
         self.level = None
         self.gate = VADGate(VADConfig(
             vad_start_threshold=params.confidence, vad_stop_threshold=min(.25, params.confidence),
@@ -62,10 +65,24 @@ class WorkbenchVAD(SileroVADAnalyzer):
             self._audio_ms += self._window_ms
             confidence = np.asarray(self.voice_confidence(window)).item()
             event = self.gate.process_signal(confidence, rms, self._audio_ms)
+            if event.transitioned:
+                if event.state == GateState.COOLDOWN:
+                    self._quiet_at = time.monotonic()
+                elif event.state == GateState.SPEAKING:
+                    self._quiet_at = self._stop_timing = None
+                elif event.state == GateState.IDLE and self._quiet_at is not None:
+                    if event.silence_duration_ms > 0:
+                        # Runtime observation and PCM length are different clocks. Neither is the mic's acoustic end.
+                        self._stop_timing = (self._quiet_at, event.silence_duration_ms)
+                    self._quiet_at = None
             self._vad_state = self._states[event.state]
             # Publish a single immutable snapshot from the inference worker; no additional VAD pass.
             self.level = event, self.gate.ai_speaking and self.settings.get("bargeIn", True)
         return self._vad_state
+
+    def take_stop_timing(self):
+        timing, self._stop_timing = self._stop_timing, None
+        return timing
 
     def level_snapshot(self):
         if self.level is None:

@@ -442,7 +442,7 @@
   .pc-vad .vm { grid-template-columns:76px minmax(0,1fr) 54px; }
   .pc-timeline { margin:10px 0 9px; padding:8px; border:1px solid var(--glass-border); border-radius:var(--radius-sm); }
   .pc-timeline .sec-head { margin-bottom:6px; }
-  .pc-lane-row { display:grid; grid-template-columns:44px minmax(0,1fr) 62px; align-items:center; gap:6px; margin:5px 0; color:var(--text-secondary); font-size:.65rem; }
+  .pc-lane-row { display:grid; grid-template-columns:72px minmax(0,1fr) 62px; align-items:center; gap:6px; margin:5px 0; color:var(--text-secondary); font-size:.65rem; }
   .pc-lane-row b { font: .65rem var(--font-mono); text-align:right; }
   .pc-lane-track { position:relative; height:7px; border-radius:4px; overflow:hidden; background:var(--glass-border); }
   .pc-lane-track i { position:absolute; top:0; bottom:0; min-width:2px; border-radius:4px; background:var(--accent); }
@@ -451,6 +451,12 @@
   .pc-lane-row[data-phase="output"] i { background:var(--success); }
   .pc-lane-track i[data-open="true"] { opacity:.6; }
   .pc-diagnostics .metrics { margin:3px 0 7px; }
+  .pc-summary-controls { display:flex; flex-wrap:wrap; gap:6px; margin:5px 0; }
+  .pc-summary-controls .field { flex:1 1 105px; min-width:0; }
+  .pc-summary-table { width:100%; table-layout:fixed; border-collapse:collapse; font-size:.65rem; }
+  .pc-summary-table :is(th,td) { text-align:right; padding:4px 2px; overflow-wrap:anywhere; border-bottom:1px solid var(--glass-border); }
+  .pc-summary-table :is(th,td):first-child { text-align:left; }
+  .pc-summary-table th:first-child { width:35%; }
   .voice-pipecat .metric-card .m-label { white-space:normal; }
   .voice-pipecat .metric-card .m-value { overflow-wrap:anywhere; }
   .m-value.pc-label-value { font-family:inherit; font-size:.72rem; line-height:1.45; }
@@ -930,19 +936,25 @@
           <div class="metric-card legacy-only"><div class="m-label">欠载次数</div><div class="m-value" id="m-underrun">—</div></div>
           <div class="metric-card"><div class="m-label">总耗时</div><div class="m-value" id="m-total">—</div></div>
           <div class="metric-card legacy-only"><div class="m-label">Tokens</div><div class="m-value" id="m-tokens">—</div></div>
-          <div class="metric-card pc-only"><div class="m-label" id="pcPcmLabel" title="从服务端 VAD 确认停说（或收到文字）到推送首块 PCM">停说 → 首 PCM</div><div class="m-value" id="pcSpeechToPcm">—</div></div>
-          <div class="metric-card pc-only"><div class="m-label" id="pcBrowserFirstLabel" title="浏览器收到停说事件（或发送文字）到检测到回传音频，不含硬件扬声器延迟">浏览器首音</div><div class="m-value v-accent" id="pcBrowserFirst">—</div></div>
+          <div class="metric-card pc-only"><div class="m-label" id="pcPcmLabel" title="从服务端 VAD 确认停说（或收到文字）到推送首块 PCM，不含 VAD 停说确认">VAD 确认 → 首 PCM</div><div class="m-value" id="pcSpeechToPcm">—</div></div>
+          <div class="metric-card pc-only"><div class="m-label" id="pcBrowserFirstLabel" title="浏览器收到停说事件（或发送文字）到检测到回传音频，不含硬件扬声器延迟">浏览器首音探针</div><div class="m-value v-accent" id="pcBrowserFirst">—</div></div>
+          <div class="metric-card pc-only"><div class="m-label" title="从服务端首次判为静音的音频窗开始计时，包含停说确认；不是麦克风真实停说">静音候选 → 首 PCM</div><div class="m-value" id="pcQuietToPcm">—</div></div>
         </div>
 
         <div class="warn-list" id="warnList"></div>
 
         <div class="pc-timeline pc-only" id="pcTimeline">
-          <div class="sec-head"><span class="sec-title">阶段时间线</span><span class="sec-note" id="pcTimelineScale">轮次起点 · 服务端</span></div>
+          <div class="sec-head"><span class="sec-title">本轮耗时瀑布</span><span class="sec-note" id="pcTimelineScale">轮次起点 · 服务端</span></div>
+          <div class="pc-lane-row" data-phase="vad"><span>静音确认</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
           <div class="pc-lane-row" data-phase="asr"><span>ASR</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="asrTail"><span>ASR 收尾</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
           <div class="pc-lane-row" data-phase="llm"><span>LLM</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="textReady"><span>等合成文本</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
           <div class="pc-lane-row" data-phase="tts"><span>TTS</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
-          <div class="pc-lane-row" data-phase="output"><span>输出</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
-          <div class="sec-note">各阶段可重叠；输出指服务端传输，不代表扬声器已经出声。</div>
+          <div class="pc-lane-row" data-phase="ttsUpstream"><span>请求到首块</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="buffer"><span>起播预缓冲</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="pc-lane-row" data-phase="output"><span>服务端输出</span><div class="pc-lane-track"><i hidden></i></div><b>—</b></div>
+          <div class="sec-note">各行可重叠，不能直接相加。浏览器探针与服务端分开计时；真实停说 → 扬声器首音需另做音频回采。</div>
         </div>
         <div class="pc-diagnostics pc-only" id="pcMetrics">
           <details class="fold" open>
@@ -950,7 +962,10 @@
             <div class="metrics">
               <div class="metric-card"><div class="m-label">ASR 建连</div><div class="m-value" id="pcAsrConnect">—</div></div>
               <div class="metric-card"><div class="m-label" title="确认开口到第一个流式部分转写">ASR 首次出字</div><div class="m-value" id="pcAsrPartial">—</div></div>
-              <div class="metric-card"><div class="m-label">ASR 收尾</div><div class="m-value" id="pcAsrFinish">—</div></div>
+              <div class="metric-card"><div class="m-label" title="同一服务端时钟；含静音观察与决策送达轮次处理器，不等于真实停说">静音候选 → VAD 决策</div><div class="m-value" id="pcVadQuiet">—</div></div>
+              <div class="metric-card"><div class="m-label" title="VAD 判定前累计的静音 PCM 时长，不是墙钟时间">静音音频长度</div><div class="m-value" id="pcVadSilence">—</div></div>
+              <div class="metric-card"><div class="m-label" title="发起 finish-task 到收到 task-finished；与本地最终转写不是同一时间点">ASR finish → 上游完成</div><div class="m-value" id="pcAsrProviderFinal">—</div></div>
+              <div class="metric-card"><div class="m-label" title="包括本地采纳结果；走文件回退时可能含回退耗时">ASR finish → 采纳文本</div><div class="m-value" id="pcAsrFinish">—</div></div>
               <div class="metric-card"><div class="m-label">识别路径</div><div class="m-value pc-label-value" id="pcAsrRoute">—</div></div>
               <div class="metric-card"><div class="m-label">文件回退</div><div class="m-value" id="pcAsrFallbackMs">—</div></div>
               <div class="metric-card"><div class="m-label">续说等待 / 合并</div><div class="m-value pc-label-value" id="pcEouMetric">—</div></div>
@@ -960,12 +975,15 @@
           <details class="fold" open>
             <summary>生成与合成</summary>
             <div class="metrics">
-              <div class="metric-card"><div class="m-label">LLM 完整生成</div><div class="m-value" id="pcLlmTotal">—</div></div>
+              <div class="metric-card"><div class="m-label" title="从请求到读完正文；逐段合成时可能受消费节奏影响">LLM 读完整文</div><div class="m-value" id="pcLlmTotal">—</div></div>
               <div class="metric-card"><div class="m-label">输出字符</div><div class="m-value" id="pcTextChars">—</div></div>
               <div class="metric-card"><div class="m-label" title="从 LLM 请求到首段可合成文本就绪；Breeze 等完整回复">合成文本就绪</div><div class="m-value" id="pcTtsTextReady">—</div></div>
               <div class="metric-card"><div class="m-label">合成路径</div><div class="m-value pc-label-value" id="pcTtsRoute">—</div></div>
               <div class="metric-card"><div class="m-label">TTS 等待连接</div><div class="m-value" id="pcTtsSetup">—</div></div>
-              <div class="metric-card"><div class="m-label">文本 → 上游 PCM</div><div class="m-value" id="pcTtsUpstream">—</div></div>
+              <div class="metric-card"><div class="m-label" title="现有应用层口径；不等于请求已发">应用取文 → 上游首块</div><div class="m-value" id="pcTtsUpstream">—</div></div>
+              <div class="metric-card"><div class="m-label" title="WS: 首段文本交给 socket；HTTP: 请求发起，不以网络抓包计时">提交文本 → 上游首块</div><div class="m-value" id="pcTtsSubmit">—</div></div>
+              <div class="metric-card"><div class="m-label" title="WS: 首次 flush 或短回复的 turn.end 交给 socket 到首 PCM">Breeze flush/end → 首块</div><div class="m-value" id="pcTtsCommit">—</div></div>
+              <div class="metric-card"><div class="m-label" title="Breeze 实时接口可选上报：供应商收到 turn.start 到生成首音，不含本地播放缓冲">Breeze 上报 TTFA</div><div class="m-value" id="pcBreezeTtfa">—</div></div>
               <div class="metric-card"><div class="m-label">播放预缓冲</div><div class="m-value" id="pcTtsBuffer">—</div></div>
               <div class="metric-card"><div class="m-label" title="含连接等待及输出节流，不是纯上游推理时间">TTS 到输出提交</div><div class="m-value" id="pcTtsTotal">—</div></div>
               <div class="metric-card"><div class="m-label" title="已送给传输层的音频样本长度，不是听到的时长">输出音频时长</div><div class="m-value" id="pcPcmDuration">—</div></div>
@@ -973,17 +991,44 @@
             </div>
           </details>
           <details class="fold">
-            <summary>WebRTC 与播放</summary>
+            <summary>建连、WebRTC 与播放</summary>
             <div class="metrics">
-              <div class="metric-card"><div class="m-label">WebRTC 建连</div><div class="m-value" id="pcSignal">—</div></div>
+              <div class="metric-card"><div class="m-label" title="本机浏览器单调时钟；含麦克风、会话创建和信令">点击 → 通话就绪</div><div class="m-value" id="pcConnectTotal">—</div></div>
+              <div class="metric-card"><div class="m-label">麦克风授权/启动</div><div class="m-value" id="pcConnectMic">—</div></div>
+              <div class="metric-card"><div class="m-label">创建会话 / Runtime</div><div class="m-value" id="pcConnectSession">—</div></div>
+              <div class="metric-card"><div class="m-label">Runtime 状态</div><div class="m-value pc-label-value" id="pcStartKind">—</div></div>
+              <div class="metric-card"><div class="m-label">发送 offer → SDP 应答</div><div class="m-value" id="pcOfferRoundTrip">—</div></div>
+              <div class="metric-card"><div class="m-label">SDP 应答 → 通话就绪</div><div class="m-value" id="pcAfterAnswer">—</div></div>
+              <div class="metric-card"><div class="m-label" title="服务端计时，和浏览器计时有重叠">Runtime 收 offer → 连接</div><div class="m-value" id="pcSignal">—</div></div>
+              <div class="metric-card"><div class="m-label" title="Pipecat 输出侧通知，不等于 RTP 真发出或设备出声">首 PCM → 输出侧开始</div><div class="m-value" id="pcOutputStart">—</div></div>
               <div class="metric-card"><div class="m-label" title="浏览器收到服务端首 PCM 事件到检测到回传声音">首帧事件 → 检测</div><div class="m-value" id="pcAudioDetected">—</div></div>
               <div class="metric-card"><div class="m-label" title="最近一次打断到服务端确认输出结束，不含设备缓冲">打断 → 输出停止</div><div class="m-value" id="pcStopped">—</div></div>
               <div class="metric-card"><div class="m-label">网络 RTT</div><div class="m-value" id="pcRtcRtt">—</div></div>
               <div class="metric-card"><div class="m-label">回传抖动</div><div class="m-value" id="pcRtcJitter">—</div></div>
+              <div class="metric-card"><div class="m-label" title="WebRTC 相邻统计区间内样本平均等待；无支持或无新样本时为 —">近期抖动缓冲</div><div class="m-value" id="pcRtcJitterBuffer">—</div></div>
               <div class="metric-card"><div class="m-label" title="WebRTC 接收音频流的累计丢包">回传丢包</div><div class="m-value" id="pcRtcLoss">—</div></div>
             </div>
           </details>
         </div>
+        <details class="fold pc-only" id="pcLatencySummary">
+          <summary>近 120 轮耗时统计</summary>
+          <div class="pc-summary-controls">
+            <div class="field"><label class="lbl" for="pcLatencyGroup">按什么分组</label><select id="pcLatencyGroup">
+              <option value="route">TTS 路由 / 缓冲</option><option value="session">首轮 / Runtime 状态</option>
+              <option value="fallback">ASR / TTS 回退</option><option value="length">回复长度</option>
+            </select></div>
+            <div class="field"><label class="lbl" for="pcLatencyStage">看哪个环节</label><select id="pcLatencyStage">
+              <option value="firstPcmMs">VAD 确认 / 文字 → PCM</option><option value="vadQuietToPcmMs">静音候选 → PCM</option>
+              <option value="browserFirstMs">浏览器首音探针</option><option value="vadQuietToDecisionMs">静音候选 → VAD 决策</option>
+              <option value="asrFinishToProviderFinalMs">ASR finish → 上游完成</option><option value="llmTtftMs">LLM 首个正文</option>
+              <option value="ttsSubmitToPcmMs">TTS 提交 → 上游首块</option><option value="breezeProviderTtfaMs">Breeze 上报 TTFA</option>
+              <option value="ttsPrebufferMs">TTS 起播预缓冲</option>
+            </select></div>
+          </div>
+          <table class="pc-summary-table" aria-label="本页通话耗时聚合"><thead><tr><th>分组</th><th>N</th><th>P50</th><th>P95</th><th>失败</th></tr></thead><tbody id="pcLatencyRows"></tbody></table>
+          <div class="sec-note" id="pcLatencyNote">尚无轮次。</div>
+          <div class="sec-note">N 是该项有值的成功样本。失败计错误和已知意外断开，不含抢话中断或忽略；不同模型配置请勿当作受控对比。</div>
+        </details>
         <div class="legend legacy-only">
           <span><em style="background:#78e2e9"></em>首句切分</span>
           <span><em style="background:#34d399"></em>服务端首块音频</span>

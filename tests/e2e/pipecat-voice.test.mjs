@@ -64,12 +64,17 @@ test('Pipecat microphone loopback, interrupt, reconnect, and cleanup', { skip, t
           return /\d/.test(first) && /\d/.test(duration) && !document.querySelector('#pcTimeline [data-phase="output"] i').hidden;
         });
         assert.match(await page.locator('#pcBrowserFirstLabel').textContent(), /停说事件/);
+        assert.match(await page.locator('#pcQuietToPcm').textContent(), /\d/);
+        assert.match(await page.locator('#pcConnectTotal').textContent(), /\d/);
         await page.locator('#turns .turn-foot .mini').filter({ hasText: '停说 → PCM' }).first().waitFor({ timeout: 10_000 });
         await page.locator('#turns .turn-body.user').getByText('[回环音频]', { exact: true }).nth(1).waitFor({ timeout: 20_000 });
         const active = page.locator('#turns .turn').filter({ hasText: '[回环音频]' }).nth(1);
         const turnId = await active.getAttribute('data-turn');
         await page.locator('#interrupt').click();
         await page.locator(`[data-turn="${turnId}"] .turn-tag`).filter({ hasText: '被打断' }).waitFor({ timeout: 5000 });
+        await page.locator('#pcLatencySummary > summary').click();
+        await page.waitForFunction(() => /中断 [1-9]\d*/.test(document.querySelector('#pcLatencyNote').textContent));
+        await page.locator('#pcLatencySummary > summary').click();
         await page.locator('#mute').click();
         await page.getByText('已静音', { exact: true }).first().waitFor();
         assert.equal(await page.locator('#pcMicWave').getAttribute('data-signal'), 'muted');
@@ -513,6 +518,7 @@ test('Pipecat keeps whole Breeze replies and reconnects without replaying unfini
         if (message.type === 'text.flush') flushed.push(text);
         if (message.type === 'turn.end') {
           synthesized.push(text);
+          socket.send(JSON.stringify({ type: 'audio.started', turn_id: turnId, ttfa_ms: 123 }));
           const pcm = Buffer.alloc(24000 * 2 * 0.4);
           for (let i = 0; i < pcm.length / 2; i++) pcm.writeInt16LE(Math.round(2000 * Math.sin(i / 10)), i * 2);
           socket.send(pcm);
@@ -578,11 +584,18 @@ test('Pipecat keeps whole Breeze replies and reconnects without replaying unfini
         assert.equal(await turn.getByText('播放预缓冲', { exact: true }).count(), 1);
         assert.equal(await page.locator('#pcTextChars').textContent(), String([...reply].length));
         assert.match(await page.locator('#pcTtsRoute').textContent(), /Breeze 实时 WebSocket/);
+        assert.equal(await page.locator('#pcBreezeTtfa').textContent(), '123ms');
+        assert.match(await page.locator('#pcTtsCommit').textContent(), /\d/);
         assert.match(await page.locator('#pcBrowserFirst').textContent(), /\d/);
         assert.match(await page.locator('#pcPcmLabel').textContent(), /收到文字/);
         assert.equal(await page.locator('#pcTimeline [data-phase="llm"] i').isVisible(), true);
         assert.equal(await page.locator('#pcTimeline [data-phase="tts"] i').isVisible(), true);
       }
+      await page.locator('#pcLatencySummary > summary').click();
+      await page.locator('#pcLatencyStage').selectOption('breezeProviderTtfaMs');
+      const cohort = page.locator('#pcLatencyRows tr').filter({hasText: '文字 · Breeze WS'});
+      assert.deepEqual(await cohort.locator('td').allTextContents(), ['文字 · Breeze WS / balanced', '2', '123 ms', '123 ms', '0%']);
+      await page.locator('#pcLatencySummary > summary').click();
       assert.equal(sessionCreations, 1);
       assert.equal(turnIds.length, 2);
       assert.equal(new Set(turnIds).size, 2);

@@ -32,6 +32,21 @@ MAX_SPEECH_SEGMENTS = 4
 ASR_FINAL_TIMEOUT_SEC = 2.5
 ASR_FALLBACK_MIN_MS = 1200
 EOU_HOLD_MS = 900
+_VAD_TIMING = "workbench_vad_stop_timing"
+
+
+class TimedVADProcessor(VADProcessor):
+    def __init__(self, analyzer):
+        super().__init__(vad_analyzer=analyzer)
+        self.analyzer = analyzer
+
+    async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
+            # Attach the snapshot *before* queuing the exact VAD decision frame, not on later consumption.
+            timing = self.analyzer.take_stop_timing()
+            if timing is not None:
+                frame.metadata[_VAD_TIMING] = timing
+        await super().push_frame(frame, direction)
 
 
 class SpeechSegment:
@@ -83,7 +98,9 @@ class Speech:
         self.segment.resumed.set()
         self.segments.append(SpeechSegment(self, pre_roll))
         self.turn.continuations = len(self.segments) - 1
-        self.turn.marks.pop("final", None)
+        for name in ("final", "speechEnd", "vadQuiet", "asrFinishSent", "asrFinalReceived"):
+            self.turn.marks.pop(name, None)
+        self.turn.vad_silence_audio_ms = None
 
 
 class SentenceSplitter:
@@ -185,9 +202,12 @@ class VoiceTurns(FrameProcessor):
                     return
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
             async with self.lock:
-                await self.stop_input(silent_ms=round(frame.stop_secs * 1000))
+                await self.stop_input(silent_ms=round(frame.stop_secs * 1000),
+                                      vad_timing=frame.metadata.get(_VAD_TIMING))
         elif isinstance(frame, BotStartedSpeakingFrame) and direction == FrameDirection.UPSTREAM:
             self.output_stopped.clear()
+            if self.output_turn:
+                self.output_turn.mark("outputStart")
             if self.vad:
                 self.vad.playing = True
         elif isinstance(frame, BotStoppedSpeakingFrame) and direction == FrameDirection.UPSTREAM:
@@ -249,7 +269,8 @@ class VoiceTurns(FrameProcessor):
         self.speech = speech
         self.events.send("vad.state", {"state": "speaking", "decision": "silero",
                                        "continued": continued,
-                                       "checkingBargeIn": speech.checking_barge_in and not speech.barge_in_confirmed}, speech.turn)
+                                       "checkingBargeIn": speech.checking_barge_in and not speech.barge_in_confirmed,
+                                       **(speech.turn.metrics() if continued else {})}, speech.turn)
         if not continued:
             speech.task = asyncio.create_task(self.respond(speech))
             if live:
@@ -267,6 +288,8 @@ class VoiceTurns(FrameProcessor):
             speech.barge_in_confirmed = True
             speech.turn.mark("bargeIn")
             self.events.send("user.speech.accepted", {"confirmedBy": evidence}, speech.turn)
+            if self.breeze:
+                self.breeze.warm()  # An interrupted LLM/HTTP reply may not have owned a WS yet.
 
     async def admit_input(self, speech, segment):
         async with self.lock:
@@ -290,10 +313,17 @@ class VoiceTurns(FrameProcessor):
             self.timer.cancel()
         self.timer = None
 
-    async def stop_input(self, reason="silero", *, silent_ms=0):
+    async def stop_input(self, reason="silero", *, silent_ms=0, vad_timing=None):
         if self.speech:
             speech, self.speech = self.speech, None
-            speech.turn.marks["speechEnd"] = speech.turn.ms()
+            turn = speech.turn
+            turn.marks["speechEnd"] = turn.ms()
+            if vad_timing is not None:
+                quiet_at, audio_ms = vad_timing
+                quiet = turn.ms(quiet_at)
+                if 0 <= quiet <= turn.marks["speechEnd"]:
+                    turn.marks["vadQuiet"] = quiet
+                    turn.vad_silence_audio_ms = round(audio_ms, 1)
             self.events.send("vad.state", {"state": "quiet", "decision": reason, **speech.turn.metrics()}, speech.turn)
             self.cancel_timer()
             speech.segment.end(silent_ms)
@@ -400,10 +430,10 @@ class VoiceTurns(FrameProcessor):
                 early.set_result("segment" if committed else "partial")
 
         def mark(name):
-            if name == "asrFinishSent":
-                turn.marks[name] = turn.ms()
-            else:
-                turn.mark(name)
+            # Keep finish/final on the same ASR task if the user has already started a continuation.
+            if name in ("asrFinishSent", "asrFinalReceived") and speech.segment is not segment:
+                return
+            turn.mark(name)
 
         task = asyncio.create_task(recognize(config, segment.frames(), partial, on_final=final.set_result, mark=mark))
         asr_tasks.append(task)
@@ -465,13 +495,13 @@ class VoiceTurns(FrameProcessor):
         for segment in speech.segments:
             recognized = await self.read_segment(speech, segment, text, asr_tasks)
             ended_at, _ = await asyncio.shield(segment.ended)
-            turn.marks["final"] = turn.ms()
             if speech_rejection(recognized):
                 rejected = recognized
             else:
                 text = join_transcripts(text, recognized)
             if segment.resumed.is_set():
                 continue
+            turn.marks["final"] = turn.ms()
             if not text:
                 return rejected, speech_rejection(rejected)
             now = asyncio.get_running_loop().time()
@@ -553,17 +583,18 @@ class VoiceTurns(FrameProcessor):
                             turn.mark("ttsSetupWaitEnd")
                         if breeze_connection is not None:
                             turn.tts_connection = "reused" if breeze_connection.used else "warm"
-                            stream = synthesize_breeze_realtime(breeze_connection, first)
+                            stream = synthesize_breeze_realtime(breeze_connection, first, mark=turn.mark,
+                                                                on_ttfa=turn.note_breeze_ttfa)
                     if stream is None:
                         if breeze:
                             turn.tts_route = "breeze_http_fallback" if self.breeze else "breeze_http"
-                            stream = synthesize_breeze(tts_cfg, first)
+                            stream = synthesize_breeze(tts_cfg, first, mark=turn.mark)
                         elif tts_cfg.get("provider") == "qwen_audio":
                             turn.tts_route = "qwen_audio_sse"
-                            stream = synthesize_qwen_audio(tts_cfg, text_source())
+                            stream = synthesize_qwen_audio(tts_cfg, text_source(), mark=turn.mark)
                         else:
                             turn.tts_route = "cosyvoice_ws"
-                            stream = synthesize(tts_cfg, text_source())
+                            stream = synthesize(tts_cfg, text_source(), mark=turn.mark)
 
                     self.events.send("assistant.tts.start", turn.metrics(), turn)
                     if breeze:
@@ -607,8 +638,11 @@ class VoiceTurns(FrameProcessor):
                     task.cancel()
             if asr_tasks:
                 await asyncio.gather(*asr_tasks, return_exceptions=True)
-            if breeze_connection and (status != "ok" or not breeze_connection.available()):
-                await self.breeze.discard(breeze_connection, tts_failure)
+            if breeze_connection:
+                if status == "interrupted":
+                    self.breeze.recover_after_interrupt(breeze_connection)
+                elif status != "ok" or not breeze_connection.available():
+                    await self.breeze.discard(breeze_connection, tts_failure)
             if status == 'interrupted' and not self.output_stopped.is_set():
                 try:
                     await asyncio.wait_for(self.output_stopped.wait(), 0.25)
@@ -712,7 +746,7 @@ async def run_bot(connection, session_id, config, signal_start):
     transport = SmallWebRTCTransport(connection, TransportParams(audio_in_enabled=True, audio_out_enabled=True,
                                                                 audio_out_10ms_chunks=2))
     analyzer = WorkbenchVAD(config.get("vad", {}))
-    vad = VADProcessor(vad_analyzer=analyzer)
+    vad = TimedVADProcessor(analyzer)
     turns = VoiceTurns(config, events, analyzer)
     worker = PipelineWorker(Pipeline([transport.input(), vad, turns, transport.output()]),
                             params=PipelineParams(audio_in_sample_rate=ASR_RATE, audio_out_sample_rate=24000))

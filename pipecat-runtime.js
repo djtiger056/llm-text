@@ -244,7 +244,8 @@ export function createPipecatRuntime({ appDir, logDir, nodePort, env = process.e
     starting = (async () => {
       if (closed || !validPort) return { ready: false, port, error: 'PIPECAT_PORT 无效或服务正在退出' };
       const current = await ready();
-      if (current) return current;
+      if (current) return { ...current, runtimeStart: 'warm' };
+      const runtimeStart = proc ? 'waiting' : 'cold';
       if (!proc) {
         if (!isAbsolute(python) || !existsSync(python)) {
           return { ready: false, port, error: '未找到独立 Python 环境。请按 README 执行 uv sync，或设置绝对路径 PIPECAT_PYTHON。' };
@@ -272,7 +273,7 @@ export function createPipecatRuntime({ appDir, logDir, nodePort, env = process.e
       }
       for (let until = Date.now() + 15_000; proc && !closed && Date.now() < until;) {
         const health = await ready();
-        if (health) return health;
+        if (health) return { ...health, runtimeStart };
         await delay(150);
       }
       proc?.stdin.end();
@@ -358,7 +359,8 @@ export function createPipecatRouter(runtime, { transcribeFile } = {}) {
     const id = randomUUID();
     const timer = setTimeout(() => void end(id), PENDING_TTL).unref();
     sessions.set(id, { config, timer });
-    res.status(201).json({ sessionId: id, mode: config.mode, asrMode: config.mode === 'live' ? 'streaming' : 'loopback' });
+    res.status(201).json({ sessionId: id, mode: config.mode, asrMode: config.mode === 'live' ? 'streaming' : 'loopback',
+      runtimeStart: health.runtimeStart });
   }));
   router.post('/sessions/:id/offer', wrap(async (req, res) => {
     const { id } = req.params;
