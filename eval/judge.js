@@ -97,7 +97,7 @@ function linkAbort(signal, timeoutMs) {
  *
  * signal 是可选的：不传时行为与以前完全一致（只有自身超时）。
  */
-export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs = DEFAULT_TIMEOUT_MS, temperature = 0, maxTokens = 900, signal = null }) {
+export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs = DEFAULT_TIMEOUT_MS, temperature = 0, maxTokens = 900, signal = null, thinking = null }) {
   const endpoint = normalizeEndpoint(url);
   const link = linkAbort(signal, timeoutMs);
   const t0 = performance.now();
@@ -114,7 +114,7 @@ export async function callJudgeModel({ url, apiKey, model, messages, timeoutMs =
         temperature,
         max_tokens: maxTokens,
         stream: false,
-        ...buildThinkingParams({ enabled: false }, url, model)
+        ...buildThinkingParams(thinking && typeof thinking === 'object' ? thinking : { enabled: false }, url, model)
       }),
       signal: link.signal
     });

@@ -82,8 +82,84 @@
     return json;
   }
 
-  function gradeOf(total) {
-    if (total == null) return { label: '无法评分', cls: 'muted' };
+  /* ---------- 探针口径（字段与 eval/probe.js::summarizeProbes 完全一致） ---------- */
+
+  // 与后端 probeStateOf 同逻辑：新记录读 state；旧记录布尔 hit → hit/miss；
+  // 旧合成记录 type==='probe-error' → error（不算答错）。
+  function probeStateOf(p) {
+    if (!p || typeof p !== 'object') return 'unknown';
+    if (p.state === 'hit' || p.state === 'miss' || p.state === 'unknown'
+      || p.state === 'skipped' || p.state === 'error') return p.state;
+    if (p.skipped === true) return 'skipped';
+    if (p.type === 'probe-error' || p.state === 'probe-error') return 'error';
+    if (p.hit === true) return 'hit';
+    if (p.hit === false) return 'miss';
+    return 'unknown';
+  }
+
+  // 只让 hit/miss 进 accuracy 分母；unknown / skipped / error 单列，绝不显示成答错
+  function summarizeProbes(probes) {
+    const list = Array.isArray(probes) ? probes : [];
+    const counts = { hit: 0, miss: 0, unknown: 0, skipped: 0, error: 0 };
+    for (const p of list) counts[probeStateOf(p)] += 1;
+    const total = list.length;
+    const covered = counts.hit + counts.miss;
+    return {
+      total,
+      covered,
+      hit: counts.hit,
+      miss: counts.miss,
+      unknown: counts.unknown,
+      skipped: counts.skipped,
+      error: counts.error,
+      accuracy: covered ? Math.round((counts.hit / covered) * 1000) / 1000 : null,
+      coverage: total ? Math.round((covered / total) * 1000) / 1000 : null
+    };
+  }
+
+  // 「命中 / 可判」+ 未判/省略/失败（与后端同分母；unknown 不是错）
+  function probeSummaryText(s) {
+    const x = s || summarizeProbes([]);
+    let text = x.hit + ' / ' + x.covered;
+    const extra = [];
+    if (x.unknown) extra.push('未判 ' + x.unknown);
+    if (x.skipped) extra.push('省略 ' + x.skipped);
+    if (x.error) extra.push('失败 ' + x.error);
+    if (extra.length) text += '（' + extra.join(' · ') + '）';
+    return text;
+  }
+
+  function probeAccuracyText(s) {
+    if (!s || s.accuracy == null) return '—';
+    return Math.round(s.accuracy * 100) + '%';
+  }
+
+  function probeStateBadge(p) {
+    const st = typeof p === 'string' ? p : probeStateOf(p);
+    if (st === 'hit') return '<span class="badge good">命中</span>';
+    if (st === 'miss') return '<span class="badge bad">未命中</span>';
+    if (st === 'skipped') return '<span class="badge muted">省略（窗口未提及）</span>';
+    if (st === 'error') return '<span class="badge warn">请求失败</span>';
+    return '<span class="badge muted">未判</span>';
+  }
+
+  function hasJudgeEvidence(d) {
+    return !!(d && d.judge && d.judge.scores);
+  }
+
+  // 该模型是否有裁判证据：新记录看 judged / judgeCoverage；旧记录回退 flags 里的 no-judge
+  function modelJudged(m) {
+    if (!m) return false;
+    if (typeof m.judged === 'number') return m.judged > 0;
+    if (typeof m.judgeCoverage === 'number') return m.judgeCoverage > 0;
+    return !((m.flags || []).includes('no-judge'));
+  }
+
+  // 无裁判时规则总分只作参考，不贴「很像真人 / 接近真人 / 有 AI 味 / 明显机器感」等拟人等级。
+  // 有裁判的旧逻辑保留；不传 judged 时按无裁判处理（安全默认）。
+  function gradeOf(total, judged) {
+    if (total == null || !Number.isFinite(Number(total))) return { label: '无法评分', cls: 'muted' };
+    if (!judged) return { label: '仅规则参考', cls: 'muted' };
     if (total >= 85) return { label: '很像真人', cls: 'good' };
     if (total >= 70) return { label: '接近真人', cls: 'ok' };
     if (total >= 55) return { label: '有 AI 味', cls: 'warn' };
@@ -155,17 +231,32 @@
 
     const channels = (window.LLMCommon && LLMCommon.readChannels) ? LLMCommon.readChannels() : [];
     const pick = $('channelPick');
-    pick.innerHTML = '<option value="">从已保存渠道载入…</option>' + channels.map((c, i) =>
+    const channelOptions = '<option value="">从已保存渠道载入…</option>' + channels.map((c, i) =>
       '<option value="' + i + '">' + esc(c.name || c.model) + ' · ' + esc(c.model) + '</option>'
     ).join('');
+    pick.innerHTML = channelOptions;
     pick.onchange = () => {
       const idx = Number(pick.value);
       if (!Number.isFinite(idx) || !channels[idx]) return;
       const c = channels[idx];
-      addModelRow(c.name || c.model, c.url, c.apiKey || '', c.model);
+      addModelRow(c.name || c.model, c.url, c.apiKey || '', c.model, c.thinking);
       pick.value = '';
       updateEstimate();
     };
+    const judgePick = $('judgeChannelPick');
+    if (judgePick) {
+      judgePick.innerHTML = '<option value="">从已保存渠道载入裁判…</option>' + channels.map((c, i) =>
+        '<option value="' + i + '">' + esc(c.name || c.model) + ' · ' + esc(c.model) + '</option>'
+      ).join('');
+      judgePick.onchange = () => {
+        const idx = Number(judgePick.value);
+        if (!Number.isFinite(idx) || !channels[idx]) return;
+        const c = channels[idx];
+        addJudgeRow(c.name || c.model, c.url, c.apiKey || '', c.model, c.thinking);
+        judgePick.value = '';
+        updateEstimate();
+      };
+    }
   }
 
   function renderPersonaInfo() {
@@ -229,10 +320,21 @@
 
   function bindForm() {
     $('addModel').onclick = () => { addModelRow(); updateEstimate(); };
-    $('addJudge').onclick = addJudgeRow;
+    $('addJudge').onclick = () => addJudgeRow();
 
     $('modelRows').addEventListener('input', updateEstimate);
     $('judgeRows').addEventListener('input', updateEstimate);
+    const onThinkingChange = (e) => {
+      const effort = e.target.closest ? e.target.closest('[data-k="thinkEffort"]') : null;
+      if (effort) {
+        const row = effort.closest('.model-row');
+        const budget = row ? row.querySelector('[data-k="thinkBudget"]') : null;
+        if (budget) budget.value = '';
+      }
+      updateEstimate();
+    };
+    $('modelRows').addEventListener('change', onThinkingChange);
+    $('judgeRows').addEventListener('change', onThinkingChange);
     $('modelRows').addEventListener('click', (e) => {
       const rm = e.target.closest('.rm');
       if (!rm) return;
@@ -298,7 +400,32 @@
     });
   }
 
-  function addModelRow(label, url, key, model) {
+  const THINK_EFFORTS = [
+    ['minimal', '极简（最快）'],
+    ['low', '低'],
+    ['medium', '中（默认）'],
+    ['high', '高'],
+    ['xhigh', '极高']
+  ];
+
+  function thinkingControlsHtml(t) {
+    t = t && typeof t === 'object' ? t : {};
+    const enabled = t.enabled === true;
+    const effort = THINK_EFFORTS.some(e => e[0] === t.effort) ? t.effort : 'medium';
+    const budget = t.budget !== null && t.budget !== undefined && t.budget !== '' ? String(t.budget) : '';
+    const style = typeof t.style === 'string' && t.style ? t.style : 'auto';
+    return '<div class="eval-think-row">' +
+      '<label><input type="checkbox" data-k="thinkOn"' + (enabled ? ' checked' : '') + '> 开启思考</label>' +
+      '<label>思考强度 <select data-k="thinkEffort">' +
+        THINK_EFFORTS.map(([v, label]) => '<option value="' + v + '"' + (v === effort ? ' selected' : '') + '>' + label + '</option>').join('') +
+      '</select></label>' +
+      '<label>思考预算 <input type="number" data-k="thinkBudget" min="0" step="256" placeholder="留空 = 按强度自动" value="' + esc(budget) + '"></label>' +
+      '<input type="hidden" data-k="thinkStyle" value="' + esc(style) + '">' +
+      '<span class="eval-think-hint">开启后思考 token 计入实际用量，费用以账单为准；强度映射为各厂商参数（自动识别，渠道可覆盖）。修改强度会清空自定义预算。</span>' +
+    '</div>';
+  }
+
+  function addModelRow(label, url, key, model, thinking) {
     const row = document.createElement('div');
     row.className = 'model-row';
     row.innerHTML =
@@ -306,7 +433,8 @@
       '<div><label class="field">API 地址</label><input type="text" data-k="url" placeholder="https://…/v1" spellcheck="false" value="' + esc(url || '') + '"></div>' +
       '<div><label class="field">Key</label><input type="password" data-k="key" placeholder="sk-…" value="' + esc(key || '') + '"></div>' +
       '<div><label class="field">模型名</label><input type="text" data-k="model" placeholder="qwen-plus / glm-5" value="' + esc(model || '') + '"></div>' +
-      '<button type="button" class="btn rm" title="删除">×</button>';
+      '<button type="button" class="btn rm" title="删除">×</button>' +
+      thinkingControlsHtml(thinking);
     $('modelRows').appendChild(row);
     updateModelCount();
   }
@@ -316,15 +444,16 @@
     $('modelCount').textContent = '已配置 ' + n + ' 个';
   }
 
-  function addJudgeRow() {
+  function addJudgeRow(label, url, key, model, thinking) {
     const row = document.createElement('div');
     row.className = 'model-row';
     row.innerHTML =
-      '<div><label class="field">裁判名称</label><input type="text" data-k="label" placeholder="如 judge-gpt"></div>' +
-      '<div><label class="field">API 地址</label><input type="text" data-k="url" placeholder="https://…/v1"></div>' +
-      '<div><label class="field">Key</label><input type="password" data-k="key" placeholder="sk-…"></div>' +
-      '<div><label class="field">模型名</label><input type="text" data-k="model" placeholder="gpt-5-mini"></div>' +
-      '<button type="button" class="btn rm" title="删除">×</button>';
+      '<div><label class="field">裁判名称</label><input type="text" data-k="label" placeholder="如 judge-gpt" value="' + esc(label || '') + '"></div>' +
+      '<div><label class="field">API 地址</label><input type="text" data-k="url" placeholder="https://…/v1" value="' + esc(url || '') + '"></div>' +
+      '<div><label class="field">Key</label><input type="password" data-k="key" placeholder="sk-…" value="' + esc(key || '') + '"></div>' +
+      '<div><label class="field">模型名</label><input type="text" data-k="model" placeholder="gpt-5-mini" value="' + esc(model || '') + '"></div>' +
+      '<button type="button" class="btn rm" title="删除">×</button>' +
+      thinkingControlsHtml(thinking);
     $('judgeRows').appendChild(row);
     updateEstimate();
   }
@@ -335,7 +464,16 @@
         const el = row.querySelector('[data-k="' + k + '"]');
         return el ? el.value.trim() : '';
       };
-      return { label: get('label'), url: get('url'), apiKey: get('key'), model: get('model') };
+      const budgetRaw = get('thinkBudget');
+      return {
+        label: get('label'), url: get('url'), apiKey: get('key'), model: get('model'),
+        thinking: {
+          enabled: !!((row.querySelector('[data-k="thinkOn"]') || {}).checked),
+          style: get('thinkStyle') || 'auto',
+          effort: get('thinkEffort') || 'medium',
+          budget: budgetRaw === '' ? null : Number(budgetRaw)
+        }
+      };
     }).filter(m => m.url && m.apiKey && m.model);
   }
 
@@ -415,7 +553,7 @@
     if (!models.length) throw new Error('至少填一个完整的被测模型（地址 / Key / 模型名）');
     const scenarioIds = [...document.querySelectorAll('#scenarioChips .chip.on')].map(b => b.dataset.id);
     if (!scenarioIds.length) throw new Error('至少选一个场景');
-    const judges = readRows('judgeRows').map(j => ({ url: j.url, apiKey: j.apiKey, model: j.model }));
+    const judges = readRows('judgeRows').map(j => ({ url: j.url, apiKey: j.apiKey, model: j.model, thinking: j.thinking }));
     const simUrl = $('simUrl').value.trim();
     const simKey = $('simKey').value.trim();
     const simModel = $('simModel').value.trim();
@@ -602,9 +740,16 @@
     const models = (run.summary && run.summary.models) || [];
     const profileLabel = run.config && run.config.profile === 'creative' ? '创作向'
       : (run.config && run.config.profile === 'balanced' ? '均衡' : '闲聊陪伴');
+    const runProbePs = summarizeProbes((run.dialogues || []).flatMap(d => d.probes || []));
+    const thinkingNote = ((run.config && run.config.models) || [])
+      .filter(m => m.thinking && m.thinking.enabled)
+      .map(m => (m.label || m.model) + '：' + (m.thinking.effort || 'medium') + (m.thinking.budget ? ' / ' + m.thinking.budget : ''))
+      .join('、');
     $('weightNote').textContent = '权重方案：' + profileLabel +
       ' · ' + (run.config ? run.config.dialoguesPerScenario * run.config.scenarioIds.length : 0) + ' 段/模型' +
-      ' · ' + (run.config ? run.config.turns : 0) + ' 轮/段';
+      ' · ' + (run.config ? run.config.turns : 0) + ' 轮/段' +
+      (thinkingNote ? ' · 思考：' + thinkingNote : '') +
+      (runProbePs.total ? ' · 探针 命中 ' + runProbePs.hit + ' / 可判 ' + runProbePs.covered : '');
 
     // 结果区顶部摘要条（第 3 批工作台改造）
     (function fillSummary() {
@@ -628,14 +773,22 @@
     })();
 
     $('modelCards').innerHTML = models.map(m => {
-      const g = gradeOf(m.total);
+      const g = gradeOf(m.total, modelJudged(m));
       const ci = m.totalCi && m.totalCi.lo != null ? '95% CI ' + num(m.totalCi.lo) + '–' + num(m.totalCi.hi) : '';
+      // 旧记录没有 probeSummary 时从 dialogues 现算，分母与后端 summarizeProbes 一致
+      const ps = m.probeSummary || summarizeProbes(
+        (run.dialogues || []).filter(d => d.modelLabel === m.label && d.status !== 'stopped').flatMap(d => d.probes || [])
+      );
+      const probeLine = ps.total
+        ? '<span title="命中 / 可判；未判、省略、失败不计入准确率">记忆探针 ' + esc(probeSummaryText(ps)) +
+          ' · 准确率 ' + esc(probeAccuracyText(ps)) + '</span>'
+        : '<span title="没有可判探针证据">记忆探针 —</span>';
       return '<div class="model-card">' +
-        '<div class="mc-head"><b title="' + esc(m.label) + '">' + esc(m.label) + '</b><span class="badge ' + g.cls + '">' + g.label + '</span></div>' +
+        '<div class="mc-head"><b title="' + esc(m.label) + '">' + esc(m.label) + '</b><span class="badge ' + g.cls + '" title="' + esc(g.label) + '">' + esc(g.label) + '</span></div>' +
         '<div class="mc-model">' + esc(m.model) + '</div>' +
         '<div class="mc-total"><span class="num">' + num(m.total) + '</span><span class="ci">' + ci + '</span></div>' +
         radarSvg(m.dims) +
-        '<div class="mc-meta"><span>覆盖 ' + Math.round((m.coverage || 0) * 100) + '%</span><span>' +
+        '<div class="mc-meta"><span>覆盖 ' + Math.round((m.coverage || 0) * 100) + '%</span>' + probeLine + '<span>' +
         (m.dialogues || 0) + ' 段</span>' + (m.errors ? '<span style="color:#f87171">' + m.errors + ' 失败</span>' : '<span>0 失败</span>') +
         (m.flags && m.flags.length ? '<span>' + m.flags.map(flagBadge).join(' ') + '</span>' : '') +
         '</div></div>';
@@ -838,20 +991,20 @@
     const rows = list.map(d => {
       const s = d.score || {};
       const total = s.total == null ? null : s.total;
-      const g = gradeOf(total);
+      const g = gradeOf(total, hasJudgeEvidence(d));
       const probes = d.probes || [];
-      const hit = probes.filter(p => p.hit).length;
+      const ps = summarizeProbes(probes);
       return '<tr class="clickable" data-id="' + esc(d.id) + '">' +
         '<td>' + esc(d.modelLabel) + '</td>' +
         '<td>' + esc(d.scenarioLabel) + ' · ' + esc(d.scriptTitle) + '</td>' +
-        '<td class="num"><span class="badge ' + g.cls + '">' + num(total) + '</span></td>' +
-        '<td class="num">' + hit + ' / ' + probes.length + '</td>' +
+        '<td class="num"><span class="badge ' + g.cls + '" title="' + esc(g.label) + '">' + num(total) + '</span></td>' +
+        '<td class="num" title="命中 / 可判；未判、省略、失败不计入准确率">' + esc(probeSummaryText(ps)) + '</td>' +
         '<td>' + (d.status === 'error' ? '<span class="badge bad">失败</span>' : '') +
         (s.flags || []).filter(f => f !== 'no-judge').map(flagBadge).join('') + '</td>' +
         '</tr>';
     }).join('');
 
-    $('dialogueList').innerHTML = '<table><thead><tr><th>模型</th><th>场景</th><th class="num">总分</th><th class="num">探针</th><th>标记</th></tr></thead><tbody>' +
+    $('dialogueList').innerHTML = '<table><thead><tr><th>模型</th><th>场景</th><th class="num">总分</th><th class="num">探针（命中/可判）</th><th>标记</th></tr></thead><tbody>' +
       rows + '</tbody></table>';
 
     $('dialogueList').querySelectorAll('tr[data-id]').forEach(tr => {
@@ -875,10 +1028,25 @@
     const s = d.score || {};
     const m = d.metrics || {};
     const judge = d.judge;
-    const probeRows = (d.probes || []).map(p =>
-      '<tr><td>' + esc(p.label) + '</td><td>' + esc(p.expect ? p.expect.join(' / ') : '') +
-      '</td><td>' + (p.hit ? '<span class="badge good">命中</span>' : '<span class="badge bad">未命中</span>') + '</td></tr>'
-    ).join('');
+    const ps = summarizeProbes(d.probes || []);
+    const probeRows = (d.probes || []).map(p => {
+      const st = probeStateOf(p);
+      const ans = p.answer == null ? '' : String(p.answer);
+      const evd = p.evidence == null ? '' : String(p.evidence);
+      // 新记录：answer 是本题自己的片段；旧记录：answer 是整段原始回复（只在详情里截断展示）
+      const shown = (st === 'skipped' || st === 'error') ? (evd || '—') : (ans || evd || '—');
+      const reason = p.reason && st !== 'hit' && st !== 'miss'
+        ? '<div style="font-size:10.5px;color:var(--text-muted)">' + esc(p.reason) + '</div>'
+        : '';
+      return '<tr><td>' + esc(p.label) + '</td><td>' + esc(p.expect ? p.expect.join(' / ') : '') +
+        '</td><td style="max-width:280px;word-break:break-word">' + esc(String(shown).slice(0, 160)) + reason +
+        '</td><td>' + probeStateBadge(p) + '</td></tr>';
+    }).join('');
+    const probeSummaryHtml = ps.total
+      ? '<div class="note-box" style="margin-top:8px">探针：命中 <b>' + ps.hit + '</b> / 可判 <b>' + ps.covered + '</b>' +
+        ' · 准确率 <b>' + esc(probeAccuracyText(ps)) + '</b> · 未判 ' + ps.unknown + ' · 省略 ' + ps.skipped + ' · 失败 ' + ps.error +
+        '<span class="hint" style="display:block;margin-top:4px">准确率只统计可判的命中 / 未命中；未判、窗口省略、请求失败都不算答错。</span></div>'
+      : '';
 
     const judgeScores = judge && judge.scores ? DIMS.map(dim =>
       '<div><span class="k">' + esc(DIM_LABEL[dim]) + '</span><span class="v">' +
@@ -912,10 +1080,11 @@
       (d.error ? '<div class="note-box bad">' + esc(d.error) + '</div>' : '') +
       '<div class="chat-box" style="max-height:44vh;margin:10px 0">' + renderChat(d.turns) + '</div>' +
 
-      (probeRows ? '<h3 style="font-size:13px;margin:12px 0 6px">探针</h3><div class="table-wrap"><table><thead><tr><th>检查项</th><th>期望</th><th>结果</th></tr></thead><tbody>' + probeRows + '</tbody></table></div>' : '') +
+      (probeRows ? '<h3 style="font-size:13px;margin:12px 0 6px">探针（命中/可判）</h3>' + probeSummaryHtml +
+        '<div class="table-wrap"><table><thead><tr><th>检查项</th><th>期望</th><th>回答 / 证据</th><th>结果</th></tr></thead><tbody>' + probeRows + '</tbody></table></div>' : '') +
 
       (judge && judge.scores ? '<h3 style="font-size:13px;margin:14px 0 6px">裁判打分</h3><div class="kv">' + judgeScores + '</div>' +
-        (judge.notes ? '<div class="note-box">' + esc(judge.notes) + evidence + '</div>' : '') : '<div class="note-box warn">这段没有裁判分，只有客观指标。</div>') +
+        (judge.notes ? '<div class="note-box">' + esc(judge.notes) + evidence + '</div>' : '') : '<div class="note-box warn">这段没有裁判分：总分只是规则参考，不贴拟人等级。</div>') +
       '</div></div>';
 
     const host = document.createElement('div');
@@ -1348,4 +1517,18 @@
   }
 
   document.addEventListener('DOMContentLoaded', boot);
+
+  // 纯展示口径（与 eval/probe.js::summarizeProbes 字段一致），供单测校验前后端同口径，也便于调试。
+  // 浏览器里仍是普通全局；Node 测试可用 vm 跑本文件后读取 window.__evalProbe。
+  window.__evalProbe = {
+    version: 2,
+    probeStateOf,
+    summarizeProbes,
+    probeSummaryText,
+    probeAccuracyText,
+    probeStateBadge,
+    hasJudgeEvidence,
+    modelJudged,
+    gradeOf
+  };
 })();

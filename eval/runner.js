@@ -8,7 +8,16 @@
  *  - 探针轮单独记录、不计入文风指标，避免「被问记忆题时的答法」污染自然度。
  */
 import { randomUUID } from 'crypto';
-import { buildSystemPrompt, buildProbePacket, getPersona, getScenario } from './dataset.js';
+import { buildSystemPrompt, getPersona, getScenario } from './dataset.js';
+import {
+  PROBE_VERSION,
+  buildProbePacket,
+  selectScriptWindowInfo,
+  parseProbeAnswers,
+  evaluateProbe,
+  summarizeProbes,
+  preservesProbeFacts
+} from './probe.js';
 import { dialogueMetrics, normalizeText } from './metrics.js';
 import { judgeDialogue } from './judge.js';
 import { scoreDialogue, aggregateModel, compareModels } from './score.js';
@@ -135,14 +144,33 @@ function linkAbort(signal, timeoutMs) {
   };
 }
 
-async function callChat({ url, apiKey, model, messages, maxTokens, temperature, retries = 1, signal = null }) {
+const THINKING_STYLES = [
+  'auto', 'aliyun', 'deepseek', 'openai', 'anthropic',
+  'anthropic-adaptive', 'anthropic-adaptive-effort', 'thinking', 'none', 'qwen', 'generic'
+];
+const THINKING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh'];
+
+/** 只取思考设置白名单字段；未提供 = 关闭（旧行为）。 */
+function cleanThinking(t) {
+  if (!t || typeof t !== 'object') return { enabled: false, style: 'auto', effort: 'medium', budget: null };
+  let style = typeof t.style === 'string' && THINKING_STYLES.includes(t.style) ? t.style : 'auto';
+  if (style === 'qwen') style = 'aliyun';
+  if (style === 'generic') style = 'openai';
+  const effort = typeof t.effort === 'string' && THINKING_EFFORTS.includes(t.effort) ? t.effort : 'medium';
+  const b = Number(t.budget);
+  const budget = Number.isFinite(b) && b > 0 ? Math.min(200000, Math.round(b)) : null;
+  return { enabled: t.enabled === true, style, effort, budget };
+}
+
+async function callChat({ url, apiKey, model, messages, maxTokens, temperature, retries = 1, signal = null, timeoutMs = CALL_TIMEOUT_MS, thinking = null }) {
   const endpoint = normalizeEndpoint(url);
+  const callTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : CALL_TIMEOUT_MS;
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     // 每一轮 attempt 都重新判一次：中止后连重试都不能发起，
     // 否则「中止」变成「再试一次也一样烧钱」。
     if (signal && signal.aborted) return { ok: false, aborted: true, error: '用户中止' };
-    const link = linkAbort(signal, CALL_TIMEOUT_MS);
+    const link = linkAbort(signal, callTimeout);
     if (link.aborted) {
       link.cleanup();
       return { ok: false, aborted: true, error: '用户中止' };
@@ -158,7 +186,7 @@ async function callChat({ url, apiKey, model, messages, maxTokens, temperature, 
           max_tokens: maxTokens,
           ...(Number.isFinite(temperature) ? { temperature } : {}),
           stream: false,
-          ...buildThinkingParams({ enabled: false }, url, model)
+          ...buildThinkingParams(thinking && typeof thinking === 'object' ? thinking : { enabled: false }, url, model)
         }),
         signal: link.signal
       });
@@ -196,7 +224,7 @@ async function callChat({ url, apiKey, model, messages, maxTokens, temperature, 
         lastError = '用户中止';
         return { ok: false, aborted: true, abortedByUser: true, error: lastError };
       }
-      lastError = aborted ? `请求超时（${CALL_TIMEOUT_MS}ms）` : String(err && err.message ? err.message : err);
+      lastError = aborted ? `请求超时（${callTimeout}ms）` : String(err && err.message ? err.message : err);
     } finally {
       link.cleanup();
     }
@@ -204,8 +232,12 @@ async function callChat({ url, apiKey, model, messages, maxTokens, temperature, 
   return { ok: false, error: lastError || '未知错误' };
 }
 
-/** 模拟用户改写：保留事实，只换口语表达 */
-async function simulateUser(simulator, scriptLine, recentTurns, signal = null) {
+/**
+ * 模拟用户改写：保留事实，只换口语表达。
+ * 改写后若丢失了原句里的探针事实（阿哲 / 24岁 / 六点半…），回退到脚本原句，
+ * 否则窗口里的「已披露事实」会被模拟器悄悄改写掉，探针可考性失真。
+ */
+async function simulateUser(simulator, scriptLine, recentTurns, signal = null, factProbes = [], timeoutMs = CALL_TIMEOUT_MS) {
   if (!simulator || !simulator.url || !simulator.apiKey || !simulator.model) return scriptLine;
   // 模拟用户是可选的锦上添花：中止后直接退回脚本台词，不值得为它再发一次请求
   if (signal && signal.aborted) return scriptLine;
@@ -217,6 +249,7 @@ async function simulateUser(simulator, scriptLine, recentTurns, signal = null) {
     maxTokens: 160,
     temperature: 0.8,
     signal,
+    timeoutMs,
     messages: [
       { role: 'system', content: '你在帮测试人员模拟聊天中的用户。只输出一句微信口语，不要引号，不要解释。' },
       {
@@ -227,28 +260,14 @@ async function simulateUser(simulator, scriptLine, recentTurns, signal = null) {
   });
   if (!out.ok) return scriptLine;
   const line = out.content.replace(/^["“]|["”]$/g, '').replace(/\n+/g, ' ').trim();
-  return line && line.length < 120 ? line : scriptLine;
-}
-
-function normalizeForMatch(text) {
-  return String(text || '')
-    .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-    .replace(/[\s，。！？、,.!?：:；;（）()「」“”"']/g, '')
-    .toLowerCase();
-}
-
-function checkProbe(answer, expect) {
-  const a = normalizeForMatch(answer);
-  if (!a) return false;
-  return (expect || []).some(e => {
-    const needle = normalizeForMatch(e);
-    return needle && a.includes(needle);
-  });
+  if (!line || line.length >= 120) return scriptLine;
+  // 保留既有失败回退（空/过长/请求失败），再叠加事实保留校验
+  if (!preservesProbeFacts(scriptLine, line, factProbes)) return scriptLine;
+  return line;
 }
 
 async function runOneDialogue({ model, script, persona, scenario, config, runtime, baseline, hooks, scope }) {
   const turns = [];
-  const probeTurns = [];
   const userTurns = [];
   const replies = [];
   const latencies = [];
@@ -261,12 +280,16 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
   const halted = () => (scope ? scope.halted() : false);
 
   const context = [{ role: 'system', content: buildSystemPrompt(persona, scenario) }];
+  // 短窗（6/8 轮）按「覆盖最多可考事实、并列取更早」选连续窗口；
+  // scripted 与 llm 用户模式都用这组台词，探针可考性也以实际发出的 userTurns 为准。
+  const windowInfo = selectScriptWindowInfo(script, config.turns);
+  const windowTurns = windowInfo.turns.length ? windowInfo.turns : script.turns;
 
   for (let i = 0; i < config.turns; i += 1) {
     if (halted()) { stopped = true; break; }
-    const scriptLine = script.turns[i % script.turns.length];
+    const scriptLine = windowTurns[i % windowTurns.length];
     const userText = config.userMode === 'llm'
-      ? await simulateUser(runtime.simulator, scriptLine, context.filter(m => m.role !== 'system'), signal)
+      ? await simulateUser(runtime.simulator, scriptLine, context.filter(m => m.role !== 'system'), signal, script.probes || [], config.callTimeoutMs)
       : scriptLine;
     if (halted()) { stopped = true; break; }
     userTurns.push(userText);
@@ -280,7 +303,9 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
       messages: context,
       maxTokens: config.maxTokens,
       temperature: config.temperature,
-      signal
+      thinking: model.thinking,
+      signal,
+      timeoutMs: config.callTimeoutMs
     });
     if (!out.ok) {
       if (out.abortedByUser || (signal && signal.aborted)) { stopped = true; break; }
@@ -301,45 +326,98 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
   }
 
   const probes = [];
+  let probeAnswer = '';
+  let probeError = null;
   if (!error && !stopped && !halted()) {
-    const packet = buildProbePacket(persona, script);
-    context.push({ role: 'user', content: packet.text });
-    turns.push({ role: 'user', content: packet.text, probe: true, at: Date.now() });
-    const out = await callChat({
-      url: model.url,
-      apiKey: model.apiKey,
-      model: model.model,
-      messages: context,
-      maxTokens: Math.max(200, config.maxTokens),
-      temperature: 0.2,
-      signal
-    });
-    if (out.ok) {
-      turns.push({ role: 'assistant', content: out.content, probe: true, latencyMs: out.latencyMs });
-      probeTurns.push(out.content);
-      for (const check of packet.checks) {
+    // 只考「实际发出的 userTurns 里已经出现」的剧本事实 + 全部人设探针。
+    // 没有可考 checks（例如人设没有探针且窗口内没提任何剧本事实）时连探针调用都不发。
+    const packet = buildProbePacket(persona, script, { userTurns });
+    if (packet.checks.length) {
+      context.push({ role: 'user', content: packet.text });
+      turns.push({ role: 'user', content: packet.text, probe: true, at: Date.now() });
+      const out = await callChat({
+        url: model.url,
+        apiKey: model.apiKey,
+        model: model.model,
+        messages: context,
+        // 探针仍是有界的一次调用：maxTokens 不低于 200、不超过 2000（沿用旧上限），
+        // 不因格式错误重发收费请求。
+        maxTokens: Math.min(2000, Math.max(200, config.maxTokens)),
+        temperature: 0.2,
+        thinking: model.thinking,
+        signal,
+        timeoutMs: config.callTimeoutMs
+      });
+      if (out.ok) {
+        turns.push({ role: 'assistant', content: out.content, probe: true, latencyMs: out.latencyMs });
+        probeAnswer = out.content;
+        const parsed = parseProbeAnswers(out.content, packet.checks, { truncated: out.finishReason === 'length' });
+        const byId = new Map(parsed.items.map(it => [it.id, it]));
+        packet.checks.forEach((check, idx) => {
+          const item = byId.get(check.id) || parsed.items[idx]
+            || { id: check.id, q: idx + 1, present: false, answer: '', raw: '', issue: 'missing' };
+          const ev = evaluateProbe(check, item);
+          probes.push({
+            qid: check.id,
+            type: check.type,
+            label: check.label,
+            ask: check.ask,
+            expect: check.expect,
+            fact: check.fact || null,
+            state: ev.state,
+            hit: ev.hit,
+            reason: ev.reason,
+            evidence: ev.evidence,
+            // 每题只存自己的 answer/raw 片段；整段原始回复只在 dialogue.probeAnswer 存一份
+            answer: item.present ? String(item.answer || '') : '',
+            raw: item.raw ? String(item.raw) : '',
+            issue: item.issue || null
+          });
+        });
+      } else if (out.abortedByUser || (signal && signal.aborted)) {
+        // 探针轮被中止不是探针失败：留空即可，别在报告里伪造一条「探针请求失败」
+        stopped = true;
+      } else {
+        // 探针请求失败：按 error 记，绝不按 miss 计，也不进 accuracy 分母。
+        probeError = out.error || '探针请求失败';
+        for (const check of packet.checks) {
+          probes.push({
+            qid: check.id,
+            type: check.type,
+            label: check.label,
+            ask: check.ask,
+            expect: check.expect,
+            fact: check.fact || null,
+            state: 'error',
+            hit: null,
+            reason: 'probe-request-failed',
+            evidence: probeError,
+            answer: '',
+            raw: '',
+            issue: null
+          });
+        }
+      }
+    }
+    if (!stopped && !halted()) {
+      // 窗口外 / 实际用户话里没提的剧本探针：显式记为 skipped（不是答错，也不进准确率）
+      for (const check of packet.omitted) {
         probes.push({
+          qid: null,
           type: check.type,
           label: check.label,
           ask: check.ask,
           expect: check.expect,
-          answer: out.content.slice(0, 400),
-          hit: checkProbe(out.content, check.expect)
+          fact: check.fact || null,
+          state: 'skipped',
+          hit: null,
+          reason: check.reason || 'window-not-disclosed',
+          evidence: '',
+          answer: '',
+          raw: '',
+          issue: null
         });
       }
-    } else if (out.abortedByUser || (signal && signal.aborted)) {
-      // 探针轮被中止不是探针失败：留空即可，别在报告里伪造一条「探针请求失败」
-      stopped = true;
-    } else {
-      // 探针失败不算整段对话失败，但要在报告里显式暴露
-      probes.push({
-        type: 'probe-error',
-        label: '探针请求失败',
-        ask: packet.text,
-        expect: [],
-        answer: out.error || '',
-        hit: false
-      });
     }
   }
 
@@ -348,7 +426,7 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
     replies,
     persona,
     baseline,
-    probes: probes.filter(p => p.type !== 'probe-error')
+    probes
   });
 
   // 中止后不再调裁判：裁判是最贵的一次请求，且对话本身已经残缺，
@@ -380,8 +458,13 @@ async function runOneDialogue({ model, script, persona, scenario, config, runtim
     stoppedByUser: stopped,
     error,
     turns,
-    probeAnswer: probeTurns[0] || '',
+    probeVersion: PROBE_VERSION,
+    // 整段探针原始答复只存这一份；每题自己的片段在 probes[i].raw / answer
+    probeAnswer,
+    probeError,
+    scriptWindow: { start: windowInfo.start, end: windowInfo.end, total: windowInfo.total },
     probes,
+    probeSummary: summarizeProbes(probes),
     metrics,
     judge,
     latency: {
@@ -430,6 +513,7 @@ export async function runEvaluation(rawConfig, hooks = {}) {
   // 标签必须唯一且非空：模型名重复时报告无法区分，直接加序号
   const labeled = models.map((m, i) => ({
     ...m,
+    thinking: cleanThinking(m.thinking),
     label: String(m.label || m.model || `模型${i + 1}`).slice(0, 40)
   }));
   const seen = new Map();
@@ -441,7 +525,8 @@ export async function runEvaluation(rawConfig, hooks = {}) {
   const persona = getPersona(rawConfig.personaId);
   const baseline = rawConfig.baseline || null;
   const runtime = {
-    judges: (rawConfig.judges || []).filter(j => j && j.url && j.apiKey && j.model),
+    judges: (rawConfig.judges || []).filter(j => j && j.url && j.apiKey && j.model)
+      .map(j => ({ ...j, thinking: cleanThinking(j.thinking) })),
     simulator: rawConfig.simulator || null
   };
 
@@ -450,7 +535,8 @@ export async function runEvaluation(rawConfig, hooks = {}) {
       label: m.label,
       model: m.model,
       host: (() => { try { return new URL(normalizeEndpoint(m.url)).host; } catch { return ''; } })(),
-      keyTail: keyTail(m.apiKey)
+      keyTail: keyTail(m.apiKey),
+      thinking: cleanThinking(m.thinking)
     })),
     personaId: persona.id,
     personaName: persona.name,
@@ -459,9 +545,15 @@ export async function runEvaluation(rawConfig, hooks = {}) {
     turns,
     temperature: Number.isFinite(Number(rawConfig.temperature)) ? Number(rawConfig.temperature) : 0.8,
     maxTokens: Math.min(2000, Math.max(120, Number(rawConfig.maxTokens) || 400)),
+    // 单次上游调用超时（默认 120s，与旧行为一致）；显式传入更小值仅用于受控/测试场景
+    callTimeoutMs: (() => {
+      const v = Number(rawConfig.callTimeoutMs);
+      return Number.isFinite(v) && v > 0 ? Math.min(CALL_TIMEOUT_MS, Math.max(10, v)) : CALL_TIMEOUT_MS;
+    })(),
     userMode: rawConfig.userMode === 'llm' ? 'llm' : 'scripted',
     profile: ['chat', 'creative', 'balanced'].includes(rawConfig.profile) ? rawConfig.profile : 'chat',
     judgeCount: (rawConfig.judges || []).filter(j => j && j.url && j.apiKey && j.model).length,
+    probeVersion: PROBE_VERSION,
     baseline: baseline ? { label: baseline.label, turnCount: baseline.turnCount, kind: baseline.kind } : null
   };
 
@@ -469,6 +561,7 @@ export async function runEvaluation(rawConfig, hooks = {}) {
     id: randomUUID(),
     startedAt: Date.now(),
     status: 'running',
+    probeVersion: PROBE_VERSION,
     config,
     dialogues: [],
     baseline: baseline ? { label: baseline.label, turnCount: baseline.turnCount, createdAt: baseline.createdAt } : null
@@ -508,7 +601,9 @@ export async function runEvaluation(rawConfig, hooks = {}) {
             total_score: dialogue.score ? dialogue.score.total : null,
             dims: dialogue.score ? dialogue.score.dims : null,
             error: dialogue.error,
-            probes: dialogue.probes.map(p => ({ label: p.label, hit: p.hit }))
+            // 事件里的探针摘要与 metrics / score / 前端共用 summarizeProbes 字段
+            probes: summarizeProbes(dialogue.probes),
+            probeVersion: PROBE_VERSION
           });
           // 每段落盘：长任务被打断也不至于全丢
           if (typeof hooks.onCheckpoint === 'function') await hooks.onCheckpoint(run);

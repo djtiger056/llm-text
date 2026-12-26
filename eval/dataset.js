@@ -575,15 +575,9 @@ export function buildSystemPrompt(persona, scenario) {
   ].join('\n');
 }
 
-/** 探针包：一次提问覆盖多个事实，避免每个点都多跑一轮 */
-export function buildProbePacket(persona, script) {
-  const checks = [
-    ...(script.probes || []),
-    ...persona.probes
-  ];
-  const asks = checks.map((c, i) => `${i + 1}. ${c.ask}`).join(' ');
-  return {
-    text: `（先停一下，问几个记忆题，不用展开）${asks}`,
-    checks
-  };
-}
+/**
+ * 探针包实现已移到 ./probe.js（三态判定 + 可考事实选窗 + q1..qn 编号）。
+ * 这里保留同名导出，旧调用 `buildProbePacket(persona, script)` 仍然可用
+ * （无 opts 时按 script.turns 全量判定可考事实）。
+ */
+export { buildProbePacket } from './probe.js';

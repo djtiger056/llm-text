@@ -29,6 +29,7 @@ import {
 import { buildQueue, calibration, humanProgress, buildPairQueue, pairCalibration } from './human.js';
 import { buildPairs, runPairwise } from './pairwise.js';
 import { DIMS, DIM_META, WEIGHT_PROFILES } from './score.js';
+import { createCompanionRouter } from './companion/router.js';
 
 const DIM_KEYS = DIMS;
 
@@ -60,8 +61,10 @@ function validateLabel(body) {
   };
 }
 
-export function createEvalRouter() {
+export function createEvalRouter(options = {}) {
   const router = express.Router();
+  // 伴侣选型 v1：独立子路由与存储；经典 /options、/run、/pairwise 等路径保持不变。
+  router.use('/companion', createCompanionRouter(options.companion || {}));
   /** @type {Map<string, {aborted: boolean}>} */
   const running = new Map();
 

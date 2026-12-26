@@ -253,6 +253,19 @@
       border: 1px solid var(--glass-border);
     }
     .model-row .rm:hover { color: var(--danger); border-color: rgba(248, 113, 113, 0.35); }
+    .eval-think-row {
+      grid-column: 1 / -1;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+      padding: 7px 9px; border: 1px dashed var(--glass-border); border-radius: 8px;
+      font-size: 11.5px; color: var(--text-secondary);
+    }
+    .eval-think-row label { display: inline-flex; align-items: center; gap: 5px; margin: 0; }
+    .eval-think-row input[type="checkbox"] { accent-color: var(--accent, #32c5d2); }
+    .eval-think-row select, .eval-think-row input[type="number"] {
+      min-height: 30px; padding: 4px 7px; border-radius: 7px; width: auto;
+    }
+    .eval-think-row input[type="number"] { width: 132px; }
+    .eval-think-hint { flex: 1 1 100%; color: var(--text-muted); font-size: 10.5px; line-height: 1.5; }
 
     .scenario-grid { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip {
@@ -549,6 +562,7 @@
 <link rel="stylesheet" href="/ui/tokens.css" data-ui-style="tokens.css">
 <link rel="stylesheet" href="/ui/components.css" data-ui-style="components.css">
 <link rel="stylesheet" href="/ui/shell.css" data-ui-style="shell.css">
+<link rel="stylesheet" href="/pages/eval-companion.css">
 </head>
 <body>
 <div class="bg-effects"></div>
@@ -571,6 +585,19 @@
     </nav>
   </div>
 
+  <!-- 伴侣选型 / 经典评估：模式切换条（两套界面互斥；脚本缺失时经典页仍可用） -->
+  <div class="ce-mode-switch" id="ceModeSwitch" role="group" aria-label="评估模式">
+    <span class="ce-mode-label">评估模式</span>
+    <div class="ce-mode-buttons">
+      <button type="button" class="ce-mode-btn" data-ce-mode="companion" aria-pressed="false" aria-controls="companionRoot">伴侣选型</button>
+      <button type="button" class="ce-mode-btn is-active" data-ce-mode="classic" aria-pressed="true">经典评估</button>
+    </div>
+    <span class="ce-mode-reason" id="ceModeReason" role="status" aria-live="polite"></span>
+  </div>
+
+  <!-- 伴侣选型 v1（独立脚本 /eval-companion.js 初始化；与下方 #tabs + 四个经典 section 互斥） -->
+  <div id="companionRoot" class="ce-root" hidden></div>
+
   <div class="tabs" id="tabs">
     <button data-tab="run" class="active">评测配置</button>
     <button data-tab="result">结果报告</button>
@@ -590,7 +617,7 @@
             <option value="">从已保存渠道载入…</option>
           </select>
         </div>
-        <p class="hint">同一个 Key 下填不同模型名即可横向对比。Key 只存在浏览器与本次请求里，服务端只记录尾 4 位。</p>
+        <p class="hint">同一个 Key 下填不同模型名即可横向对比。Key 只存在浏览器与本次请求里，服务端只记录尾 4 位。每个模型/裁判可单独开启思考并选择强度；开启思考会增加实际 token 用量与耗时，调用次数估算不变。</p>
       </div>
 
       <div class="glass-card">
@@ -647,7 +674,12 @@
     <div class="glass-card">
       <h2>裁判模型 <span class="sub">可留空，只跑客观指标</span></h2>
       <div id="judgeRows"></div>
-      <button class="btn small" id="addJudge" style="margin-top:6px">+ 添加裁判</button>
+      <div class="toolbar" style="margin-top:6px">
+        <button class="btn small" id="addJudge">+ 添加裁判</button>
+        <select id="judgeChannelPick" style="min-width:180px;max-width:260px" aria-label="从已保存渠道载入裁判模型">
+          <option value="">从已保存渠道载入裁判…</option>
+        </select>
+      </div>
       <p class="hint">建议用与<strong>被测模型不同厂商</strong>的模型做裁判，避免自我偏好；多裁判时逐维取中位数。裁判只读对话，不看自动指标。</p>
       <details style="margin-top:10px">
         <summary style="font-size:12px;color:var(--text-secondary);cursor:pointer">LLM 用户模拟器设置（选「LLM 改写」时生效）</summary>
@@ -792,5 +824,6 @@
 <script src="/eval.js"></script>
   <script src="/ui/icons.js" defer></script>
   <script src="/ui/shell.js" defer></script>
+  <script src="/eval-companion.js" defer></script>
 </body>
 </html>

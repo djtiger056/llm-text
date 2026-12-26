@@ -6,7 +6,7 @@
 
 - **十页互通**：顶部导航在「速度测试 / 聊天测试 / 语音合成 / 链路联调 / 语音对话 / 工具调用 / 模型验真 / 并发压测 / 语言评估 / 渠道监控」之间一键切换，渠道配置互通
 - **渠道监控**：给测好的渠道加上持续探测（L1 连通 / L2 模型 / L3 真实生成 / L4 工具调用），按连续失败与恢复次数判定 up / degraded / down，事件时间线 + 大屏 + 企微·飞书·钉钉·Bark 告警；**测速页保存渠道会自动同步监控配置，新增项默认停用，手动启用后才发起探测；顶部导航新增“高可用路由”入口**，监控里的渠道可勾选后导回测速页；高可用中控台通过 `/ha.html` 管理路由与故障转移（详见 `docs/ha-routing.md`）（选择器支持全选 / 反选 / 搜索），列表本身也支持批量启停与删除
-- **语言评估（活人感）**：六维打分（自然度 / 连贯性 / 人设 / 情感 / 多样性 / 文笔），自动指标（轮长分布、语气词、助手腔、列表化、口头禅、过度背设定、探针召回、Distinct-n、MTLD、套话密度）与 LLM 裁判融合，再叠加**人工盲评 + 人工 A/B**校准；支持真人基线导入、成对比较（位置交换 / 长度控制胜率 / Bradley-Terry Elo）、短板降级、bootstrap 置信区间、配对 Wilcoxon 与 Cliff's delta
+- **语言评估（活人感）**：六维打分（自然度 / 连贯性 / 人设 / 情感 / 多样性 / 文笔），自动指标（轮长分布、语气词、助手腔、列表化、口头禅、过度背设定、探针召回、Distinct-n、MTLD、套话密度）与 LLM 裁判融合，再叠加**人工盲评 + 人工 A/B**校准；支持真人基线导入、成对比较（位置交换 / 长度控制胜率 / Bradley-Terry Elo）、短板降级、bootstrap 置信区间、配对 Wilcoxon 与 Cliff's delta。另有**伴侣选型**模式：固定题包、参照 vs 候选匿名成对比较、本地估算→确认→快筛/复选→最多 6 张盲评→揭榜，给出 IM/RP 两条线的 `trial`/`keep`/`insufficient`/`hold` 结论
 - **并发压测**：用极简请求（默认「只回复 OK」、思考关闭）在服务端压真实并发 —— 定压（并发 N / 总请求 M）与阶梯（1→2→4→8→16 逐档加压）两种模式，实时给出成功率、QPS、P50/P95/P99、延迟时间线与阶梯分档表，按 429 / 5xx / 超时 / 连接失败等类型聚合失败原因，并直接判定「上游接住 / 开始掉 / 接不住」。**并发全部由 Node 派发**：浏览器同源 HTTP/1.1 只有 6 条连接，页面里并发会被浏览器排队，测出来是浏览器而不是上游
 - **模型验真**：判断中转站背后是不是它声称的模型 —— 指纹归因（lmfpd 参考库，覆盖 50+ 主流模型）+ 参数化能力抽检（数学 / 指令 / 代码，程序判分，不靠 LLM 裁判）+ 协议取证 + 多轮混流统计；输出「一致 / 疑似替换 / 疑似降级 / 疑似混流 / 参考库未覆盖 / 证据不足」六档结论，附证据时间线与下一步建议
 - **工具调用探测**：逐项验证上游到底支不支持 Function Calling，以及认哪种格式 —— `tools` 基础写法、`tool_choice` 的 auto / required / 对象三种形态、并行调用、流式 `delta.tool_calls` 分片拼接、旧版 `functions`、`role:"tool"` 结果回填、思考+工具共存、Responses API 与 Anthropic Messages 原生格式；判定分「通过 / 待确认 / 被拒绝 / 出错」，能识别**HTTP 200 但静默丢弃 tools** 这种伪装支持；结果逐项流式回传，可对已保存渠道批量跑并导出 JSON / Markdown 报告
@@ -401,6 +401,19 @@ npm run dev
 
 量化「像不像真人在聊天」，不只看单轮文笔。核心判断：**活人感不是一个分数，而是三层证据的合成** —— 可观测的行为痕迹（轮长节奏、语气词、助手腔）、与真人语料的分布对齐、人类盲判。没有真人基线时，分布型指标会退化为启发式区间，报告标 `no-baseline`，不假装有绝对值。
 
+页面顶部「评估模式」提供两套互斥界面，默认经典评估；也可用 `?mode=companion` / `?mode=classic` 直接指定：
+
+- **经典评估**：下文六维打分 + 人工盲评/校准，用于通用语言质量对比。
+- **伴侣选型 v1**（新）：面向「现任伴侣模型该不该换」的小样本决策。同一套固定题包（4 张角色卡、12 个短题、6 段多轮共 48 轮）、2–4 个模型，参照现任 + 候选匿名成对比较；先本地估算调用数与 token（不花钱）→ 用户确认 → 运行快筛/复选 → 最多 6 张人工盲评 → 揭榜给出 IM（日常聊天）/ RP（角色扮演）两条线结论（`trial` 值得小范围试用 / `keep` 暂不替换 / `insufficient` 证据不足 / `hold` 暂缓）。裁判可关：有裁判时先跑 6 次控制题自检；无裁判只做人工盲评与规则定位，不自动选型、不产出 `trial`。无裁判且 3–4 模型跑完整模式时必须手动指定复选对象。停止、断线、刷新页面都不会重发已完成的收费请求；盲评阶段刷新只恢复队列，不重跑评测。
+
+伴侣选型报告还提供**语言分（0–100）**：综合、IM、RP 各一个数，和模型能力测试的分数一样直观。口径是对参照的成对胜率分：`(胜 + 0.5×平) ÷ 已判对数 × 100`；50 = 与参照持平，人工改判后的生效结果计入，invalid / uncertain / position_unstable / 未判不入分母。每张分卡同时显示胜/负/平、已判/计划对数和「参考分」标记（覆盖不足时）；分数只用于展示，不参与 `trial/keep/hold` 判定，风险与结论以判定为准，也不是绝对拟人度。
+
+伴侣选型的详细设计、预算真值表与验收记录见 `docs/lingfeng-companion-eval-plan.md` 与 `docs/lingfeng-companion-eval-implementation-plan.md`；题包单一运行源在 `eval/companion/suites/lingfeng-companion-cases.v1.json`。该模式默认开启，设 `EVAL_COMPANION_ENABLED=0` 可强制回退经典评估。
+
+使用边界：打开页面、改配置、看估算都不会调用模型；只有点「开始测试」并在确认框确认后才产生请求和费用。估算按调用数与字符粗估 token，未填单价时明确显示「费用未知」而不按 0 计，估算不等于账单。人工盲评最多 6 张（可设 0–6），不做全量打分；无裁判或没有人审票时不会自动推荐。停止只关闭后续派发，已在途请求不会撤回、已花费用不退；断线或刷新不会自动重跑。结论仅代表本批固定题包的证据，不会自动修改或切换零风 App 里的模型。
+
+**渠道直选与思考强度**：经典评估的「被测模型」和「裁判模型」都支持从已保存渠道直接载入（各有一个渠道选择器，载入裁判会新增完整裁判行并继承 `url / key / model / thinking`，空白裁判行不计入请求）。两种评估模式都为每个被测模型和裁判提供「开启思考 / 思考强度 / 思考预算」设置。从已保存渠道载入时自动继承该渠道的思考设置，也可逐行修改；强度分极简 / 低 / 中 / 高 / 极高，按厂商自动映射为对应参数（阿里云 `thinking_budget`、DeepSeek `reasoning_effort`、OpenAI `reasoning_effort` 等），预算留空时按强度自动取值。开启思考会改变回复质量、耗时和 token 用量，因此进入计划指纹：改动后必须重新估算并确认；裁判的思考设置变化会使控制题自检缓存失效。调用次数上限不因思考增减，但粗估费用不包含思考 token，开启时会显示 `THINKING_ENABLED` 提示，实际以 usage 与账单为准。
+
 ### 六个维度
 
 | 维度 | 主要客观指标 | 说明 |
@@ -451,8 +464,8 @@ npm run dev
 
 ### 目录与接口
 
-- 数据：`data/eval/runs/YYYY-MM-DD/<runId>.json`、`data/eval/human/<runId>.json`、`data/eval/pairwise/<runId>.json`、`data/eval/human-pairs/<runId>.json`、`data/eval/baseline.json`（已 gitignore）。
-- 接口前缀 `/api/eval`：`options` / `baseline` / `run`（NDJSON）/ `stop` / `runs` / `run/:id` / `human/queue` / `human` / `human/pairs` / `human/pair` / `pairwise` / `calibration` / `export`。
+- 数据：`data/eval/runs/YYYY-MM-DD/<runId>.json`、`data/eval/human/<runId>.json`、`data/eval/pairwise/<runId>.json`、`data/eval/human-pairs/<runId>.json`、`data/eval/baseline.json`（已 gitignore）；伴侣选型运行数据单独在 `data/eval/companion-v1/`（含盲评票/导出，同样 gitignore）。
+- 接口前缀 `/api/eval`：`options` / `baseline` / `run`（NDJSON）/ `stop` / `runs` / `run/:id` / `human/queue` / `human` / `human/pairs` / `human/pair` / `pairwise` / `calibration` / `export`；伴侣选型在 `/api/eval/companion/*`（options / estimate / runs / stop / review / votes / undo / reveal / risks / export / delete）。
 - Key 只在请求里透传，落盘只保留尾 4 位；盲评队列接口不下发模型名。
 - 方法调研与取舍见 `docs/eval-research.md`（CharacterEval / AlpacaEval / DeepEval G-Eval / InCharacter）。
 

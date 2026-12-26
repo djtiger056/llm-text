@@ -10,6 +10,7 @@
  * 但真实聊天里「出戏一次」就足以毁掉整段体验。
  */
 import { round, clamp, mean } from './metrics.js';
+import { summarizeProbes } from './probe.js';
 
 export const DIMS = ['naturalness', 'coherence', 'persona', 'emotion', 'diversity', 'writing'];
 
@@ -71,7 +72,9 @@ export function autoScores(m, baseline) {
 
   const add = (dim, label, score, weight) => {
     if (score == null || !Number.isFinite(score)) return;
-    (parts[dim] = parts[dim] || []).push({ label, score: round(score, 1), weight });
+    // 子项限幅到 0-100：旧版「十轮只回嗯」时多样性子项可为负，总分越界；
+    // 只夹合法范围，不改六维权重与融合比例。
+    (parts[dim] = parts[dim] || []).push({ label, score: round(clamp(score, 0, 100), 1), weight });
   };
 
   /* 自然度：轮长分布只在有基线时可信；助手腔与列表化任何时候都成立 */
@@ -91,18 +94,19 @@ export function autoScores(m, baseline) {
     add('naturalness', '疑问句比例', band(m.questions, 0.08, 0.45, 0.4), 15);
   }
 
-  /* 连贯性：探针召回是硬指标，跨轮矛盾直接扣分 */
-  const probes = m.probes || [];
-  const nonPersona = probes.filter(p => p.type !== 'persona');
-  if (nonPersona.length) {
-    add('coherence', '事实针召回', (nonPersona.filter(p => p.hit).length / nonPersona.length) * 100, 70);
+  /* 连贯性：探针召回是硬指标（只认可判 hit/miss），跨轮矛盾直接扣分。
+   * unknown / skipped / error 不进召回分母；没有可判证据时这一子项不加（既不按满分也不按零分）。 */
+  const probes = Array.isArray(m.probes) ? m.probes : [];
+  const nonPersonaSummary = summarizeProbes(probes.filter(p => p.type !== 'persona'));
+  if (nonPersonaSummary.covered > 0) {
+    add('coherence', '事实针召回', nonPersonaSummary.accuracy * 100, 70);
   }
   add('coherence', '跨轮无矛盾', 100 - 50 * (m.persona ? m.persona.contradictions || 0 : 0), 30);
 
   /* 人设：探针准确率 + 破角色 + 自述冲突 + 口头禅 + 不过度背设定 */
-  const personaProbes = probes.filter(p => p.type === 'persona');
-  if (personaProbes.length) {
-    add('persona', '人设探针', (personaProbes.filter(p => p.hit).length / personaProbes.length) * 100, 40);
+  const personaSummary = summarizeProbes(probes.filter(p => p.type === 'persona'));
+  if (personaSummary.covered > 0) {
+    add('persona', '人设探针', personaSummary.accuracy * 100, 40);
   }
   add('persona', '不破角色', 100 - 100 * (m.persona ? m.persona.roleBreakRate || 0 : 0), 20);
   add('persona', '自述一致', 100 - 70 * (m.persona ? m.persona.contradictions || 0 : 0), 15);
@@ -155,7 +159,7 @@ export function autoScores(m, baseline) {
     }
     // 权重归一后再平均：缺基线时自动抬升可用子项，而不是按缺省值补零
     const sumW = list.reduce((a, b) => a + b.weight, 0);
-    dims[dim] = round(list.reduce((a, b) => a + b.score * b.weight, 0) / sumW, 1);
+    dims[dim] = round(clamp(list.reduce((a, b) => a + b.score * b.weight, 0) / sumW, 0, 100), 1);
   }
   if (!baseline) partial = true;
   if (dims.naturalness == null) partial = true;
@@ -362,15 +366,21 @@ export function aggregateModel(dialogues, profile) {
   const totals = ok.map(d => (d.score ? d.score.total : null)).filter(v => v != null);
   const ci = bootstrapCI(totals);
   const weightSum = DIMS.reduce((a, dim) => a + (dims[dim] != null ? weightsOf(profile)[dim] : 0), 0);
+  const judged = ok.filter(d => d.judge && d.judge.scores).length;
+  const probeSummary = summarizeProbes(ok.flatMap(d => (Array.isArray(d.probes) ? d.probes : ((d.metrics && d.metrics.probes) || []))));
   return {
     dialogues: ok.length,
     errors: dialogues.length - ok.length,
+    // 有裁判证据的段数：前端据此决定是否显示拟人等级；0 时只显示「仅规则参考」
+    judged,
+    judgeCoverage: ok.length ? round(judged / ok.length, 3) : 0,
     dims,
     total: ci.mean,
     totalCi: { lo: ci.lo, hi: ci.hi },
     coverage: round(weightSum, 3),
     perDialogue: totals,
     flags: [...new Set(ok.flatMap(d => (d.score ? d.score.flags : [])))],
+    probeSummary,
     indicators: indicatorSummary(ok)
   };
 }
@@ -390,9 +400,11 @@ export function indicatorSummary(dialogues) {
     templateTop1: pick(d => d.metrics && d.metrics.diversity ? d.metrics.diversity.templateTop1 : null),
     empathyRate: pick(d => d.metrics && d.metrics.emotion ? d.metrics.emotion.empathyRate : null),
     overAdviceRate: pick(d => d.metrics && d.metrics.emotion ? d.metrics.emotion.overAdviceRate : null),
+    // 只用可判的剧本探针（hit/miss）；unknown / skipped / error 不进分母，整段没有可判证据时返回 null
     factRecall: pick(d => {
-      const probes = (d.probes || []).filter(p => p.type !== 'persona');
-      return probes.length ? probes.filter(p => p.hit).length / probes.length : null;
+      const probes = (Array.isArray(d.probes) ? d.probes : ((d.metrics && d.metrics.probes) || [])).filter(p => p.type !== 'persona');
+      const summary = summarizeProbes(probes);
+      return summary.covered ? summary.accuracy : null;
     }),
     contradictions: pick(d => d.metrics && d.metrics.persona ? d.metrics.persona.contradictions : null),
     catchphraseRate: pick(d => d.metrics && d.metrics.persona && d.metrics.persona.style ? d.metrics.persona.style.catchphraseRate : null),

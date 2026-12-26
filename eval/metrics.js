@@ -10,6 +10,7 @@
  *
  * 这里只算原始量，不折算 0-100 分（折算需要基线与人设权重，放在 score.js）。
  */
+import { summarizeProbes } from './probe.js';
 
 /* ---------------- 基础文本工具 ---------------- */
 
@@ -588,7 +589,7 @@ export function personaClaimCheck(replies, persona) {
  * @param {string[]} p.replies     角色侧发言（不含探针）
  * @param {object}   p.persona     人设卡
  * @param {object|null} p.baseline 真人基线画像
- * @param {object[]} p.probes      探针结果 [{type, hit, expect, answer}]
+ * @param {object[]} p.probes      探针结果 [{type, hit, state, ...}]（新三态或旧布尔 hit 都接受）
  */
 export function dialogueMetrics({ userTurns = [], replies = [], persona = null, baseline = null, probes = [] }) {
   const lengths = replies.map(turnLength);
@@ -603,6 +604,9 @@ export function dialogueMetrics({ userTurns = [], replies = [], persona = null, 
   const roleBreakRate = replies.length
     ? round((tone.counts.assistant || 0) / replies.length, 3)
     : 0;
+  // 探针统一口径：accuracy 只让 hit/miss 进分母；unknown/skipped/error 单列，不计错。
+  // 旧记录只有布尔 hit 时由 summarizeProbes 按 true→hit / false→miss 回读。
+  const probeSummary = summarizeProbes(probes);
 
   return {
     turns: replies.length,
@@ -622,11 +626,19 @@ export function dialogueMetrics({ userTurns = [], replies = [], persona = null, 
       contradictions: claim.contradictions.length,
       contradictionsDetail: claim.contradictions.slice(0, 5),
       claims: claim.claims.slice(0, 20),
-      probeHit: probes.length ? round(probes.filter(p => p.hit).length / probes.length, 3) : null,
-      probeTotal: probes.length,
+      // probeHit 兼容旧字段：现在等于「可判探针里的命中率」（accuracy），没有可判探针时为 null
+      probeHit: probeSummary.accuracy,
+      probeAccuracy: probeSummary.accuracy,
+      probeTotal: probeSummary.total,
+      probeCovered: probeSummary.covered,
+      probeUnknown: probeSummary.unknown,
+      probeSkipped: probeSummary.skipped,
+      probeError: probeSummary.error,
+      probeSummary,
       style
     },
     probes,
+    probeSummary,
     method: {
       segmenter: segmenterAvailable() ? 'Intl.Segmenter(zh)' : 'char-fallback',
       emotion: 'lexicon',
